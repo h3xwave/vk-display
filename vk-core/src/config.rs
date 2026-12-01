@@ -92,6 +92,7 @@ pub enum SensorSource {
     Auto,
     Basic,
     Hwinfo,
+    Adlx,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -102,6 +103,8 @@ pub struct Sensors {
     pub lhm_port: u16,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub lhm_gpu_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adlx_gpu_id: Option<i32>,
 }
 fn port_disabled(port: &u16) -> bool {
     *port == 0
@@ -113,6 +116,7 @@ impl Default for Sensors {
             interval_ms: 1000,
             lhm_port: 0,
             lhm_gpu_id: String::new(),
+            adlx_gpu_id: None,
         }
     }
 }
@@ -425,6 +429,16 @@ pub fn atomic_write(p: &Path, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn amd_adlx_source_is_opt_in_and_keeps_exact_id() {
+        let mut c = Config::default();
+        assert_eq!(c.sensor.source, SensorSource::Auto);
+        assert_eq!(c.sensor.adlx_gpu_id, None);
+        c.sensor.source = SensorSource::Adlx;
+        c.sensor.adlx_gpu_id = Some(-15);
+        let restored: Config = toml::from_str(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(restored.sensor, c.sensor);
+    }
     #[test]
     fn lhm_defaults_off_and_never_accepts_an_endpoint_as_an_adapter() {
         let mut config = Config::default();

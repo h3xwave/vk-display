@@ -572,6 +572,8 @@ impl App {
                         SensorSource::Auto,
                         SensorSource::Basic,
                         SensorSource::Hwinfo,
+                        #[cfg(windows)]
+                        SensorSource::Adlx,
                     ] {
                         u.selectable_value(&mut self.draft.sensor.source, s, source(s));
                     }
@@ -634,6 +636,19 @@ impl App {
                 }
             });
         }
+        #[cfg(windows)]
+        if self.draft.sensor.source == SensorSource::Adlx {
+            ui.horizontal_wrapped(|u| {
+                let mut manual = self.draft.sensor.adlx_gpu_id.is_some();
+                if u.checkbox(&mut manual, "按 ADLX 显卡 ID 选择").changed() {
+                    self.draft.sensor.adlx_gpu_id = manual.then_some(0);
+                }
+                if let Some(id) = self.draft.sensor.adlx_gpu_id.as_mut() {
+                    u.add(egui::DragValue::new(id));
+                }
+                u.label("只有一张 AMD 卡时可自动选择；多张卡请按检测结果填写。");
+            });
+        }
         if let Some(s) = &self.state {
             let detail_width = (ui.available_width() - 190.).max(180.);
             egui::Grid::new("doctor-grid")
@@ -666,6 +681,9 @@ impl App {
             ui.label(format!("HWiNFO：{}", s.reading.hwinfo));
             if !s.reading.lhm.is_empty() {
                 ui.label(&s.reading.lhm);
+            }
+            if !s.reading.adlx.is_empty() {
+                ui.label(&s.reading.adlx);
             }
             ui.label(format!("媒体：{}", s.reading.media));
             ui.collapsing("当前采集值", |u| {
@@ -883,6 +901,7 @@ fn source(x: SensorSource) -> &'static str {
         SensorSource::Auto => "自动",
         SensorSource::Basic => "系统基础",
         SensorSource::Hwinfo => "优先 HWiNFO",
+        SensorSource::Adlx => "AMD ADLX（直连）",
     }
 }
 fn worker(

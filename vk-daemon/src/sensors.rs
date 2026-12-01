@@ -16,6 +16,12 @@ pub struct Basic {
     nvml: Option<crate::nvml::Nvml>,
     #[cfg(windows)]
     retry_nvml: Instant,
+    #[cfg(windows)]
+    adlx: Option<crate::adlx::Adlx>,
+    #[cfg(windows)]
+    retry_adlx: Instant,
+    #[cfg(windows)]
+    adlx_error: String,
 }
 impl Basic {
     pub fn new(demo: bool) -> Self {
@@ -41,6 +47,12 @@ impl Basic {
             nvml: None,
             #[cfg(windows)]
             retry_nvml: Instant::now(),
+            #[cfg(windows)]
+            adlx: None,
+            #[cfg(windows)]
+            retry_adlx: Instant::now(),
+            #[cfg(windows)]
+            adlx_error: String::new(),
         }
     }
     pub fn sample_for(&mut self, sensor: &Sensors, music: bool, now: Instant) -> Reading {
@@ -71,6 +83,7 @@ impl Basic {
                 }),
                 hwinfo: "模拟数据，不代表硬件".into(),
                 lhm: String::new(),
+                adlx: String::new(),
                 media: if music {
                     "模拟曲目".into()
                 } else {
@@ -105,6 +118,7 @@ impl Basic {
             down: (!boot).then(|| rate(rx)),
             hwinfo: match source {
                 SensorSource::Basic => "仅基础采集",
+                SensorSource::Adlx => "未使用（ADLX 专用模式）",
                 _ => "HWiNFO 不可用",
             }
             .into(),
@@ -115,7 +129,7 @@ impl Basic {
             },
             ..Reading::default()
         };
-        if *source != SensorSource::Basic {
+        if matches!(source, SensorSource::Auto | SensorSource::Hwinfo) {
             #[cfg(windows)]
             match hwinfo::read() {
                 Ok(values) => {
@@ -146,6 +160,28 @@ impl Basic {
         #[cfg(windows)]
         if *source == SensorSource::Auto && sensor.lhm_port != 0 {
             r.lhm = crate::lhm::fetch_into(sensor.lhm_port, &sensor.lhm_gpu_id, &mut r);
+        }
+        #[cfg(windows)]
+        if *source == SensorSource::Adlx {
+            if self.adlx.is_none() && now >= self.retry_adlx {
+                self.retry_adlx = now + std::time::Duration::from_secs(60);
+                match crate::adlx::Adlx::open() {
+                    Ok(adlx) => self.adlx = Some(adlx),
+                    Err(e) => self.adlx_error = e,
+                }
+            }
+            r.adlx = if let Some(adlx) = &mut self.adlx {
+                adlx.read_into(sensor.adlx_gpu_id, &mut r)
+            } else {
+                self.adlx_error.clone()
+            };
+        } else {
+            self.adlx = None;
+            self.retry_adlx = now;
+        }
+        #[cfg(not(windows))]
+        if *source == SensorSource::Adlx {
+            r.adlx = "AMD ADLX 仅在 Windows 可用".into();
         }
         r
     }

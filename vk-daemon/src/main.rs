@@ -4,6 +4,8 @@ mod sensors;
 mod service;
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("vk-display supports Windows and Linux simulation");
+#[cfg(any(windows, test))]
+mod adlx;
 #[cfg(windows)]
 mod desktop;
 #[cfg(any(windows, test))]

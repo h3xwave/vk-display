@@ -1,0 +1,118 @@
+//! Read-only Radeon telemetry. No settings, tuning or installed-driver changes.
+use vk_core::monitor::Reading;
+
+mod native;
+#[cfg(windows)]
+pub use native::Adlx;
+
+#[derive(Clone, Debug, Default)]
+struct Sample {
+    load: Option<f64>,
+    temperature: Option<f64>,
+    board_power: Option<f64>,
+    gpu_power: Option<f64>,
+    used_mib: Option<i32>,
+    total_mib: Option<u32>,
+}
+
+impl Sample {
+    fn apply(&self, name: &str, reading: &mut Reading) -> bool {
+        let safe = |v: Option<f64>, min: f64, max: f64| {
+            v.filter(|x| (min..=max).contains(x)).map(f64::round)
+        };
+        let load = safe(self.load, 0., 100.).map(|n| n as u8);
+        let temperature = safe(self.temperature, -80., 160.).map(|n| n as i16);
+        let power = safe(self.board_power, 0., 3000.)
+            .or_else(|| safe(self.gpu_power, 0., 3000.))
+            .map(|n| n as u16);
+        let total = self.total_mib.filter(|n| (1..=(1 << 20)).contains(n));
+        let used = self
+            .used_mib
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n <= total.unwrap_or(1 << 20));
+        if load.is_none()
+            && temperature.is_none()
+            && power.is_none()
+            && used.is_none()
+            && total.is_none()
+        {
+            return false;
+        }
+        reading.gpu_name = name.to_owned();
+        reading.gpu_pct = load;
+        reading.gpu_temp = temperature;
+        reading.gpu_watts = power;
+        reading.vram_total = total.map(|n| u64::from(n) << 20);
+        reading.vram_used = used.map(|n| u64::from(n) << 20);
+        true
+    }
+}
+
+fn select(ids: &[i32], target: Option<i32>) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Err("ADLX 未报告 AMD 显卡".into());
+    }
+    if ids
+        .iter()
+        .enumerate()
+        .any(|(index, id)| ids[..index].contains(id))
+    {
+        return Err("ADLX 返回重复显卡 ID，未采集".into());
+    }
+    match target {
+        Some(target) => ids
+            .iter()
+            .position(|id| *id == target)
+            .ok_or_else(|| format!("ADLX 未找到显卡 ID {target}；可用 ID：{ids:?}")),
+        None if ids.len() == 1 => Ok(0),
+        None => Err(format!("ADLX 检测到多张 AMD 显卡；请选择 ID：{ids:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_adapter_selection_is_not_a_list_index() {
+        assert_eq!(select(&[7], None), Ok(0));
+        assert_eq!(select(&[19, -2], Some(-2)), Ok(1));
+        assert!(select(&[19, -2], None).is_err());
+        assert!(select(&[19, -2], Some(1)).is_err());
+        assert!(select(&[7, 7], Some(7)).is_err());
+    }
+    #[test]
+    fn validates_readings_and_never_reuses_other_gpu_samples() {
+        let mut r = Reading::default();
+        assert!(
+            Sample {
+                load: Some(55.7),
+                temperature: Some(71.),
+                board_power: Some(201.2),
+                gpu_power: Some(170.),
+                used_mib: Some(1024),
+                total_mib: Some(8192)
+            }
+            .apply("first", &mut r)
+        );
+        assert_eq!(
+            (r.gpu_pct, r.gpu_watts, r.vram_used),
+            (Some(56), Some(201), Some(1 << 30))
+        );
+        assert!(
+            Sample {
+                load: Some(f64::NAN),
+                temperature: Some(500.),
+                board_power: Some(-1.),
+                gpu_power: Some(81.),
+                used_mib: Some(9000),
+                total_mib: Some(8192)
+            }
+            .apply("second", &mut r)
+        );
+        assert_eq!(
+            (r.gpu_pct, r.gpu_temp, r.gpu_watts, r.vram_used),
+            (None, None, Some(81), None)
+        );
+        assert!(!Sample::default().apply("empty", &mut Reading::default()));
+    }
+}

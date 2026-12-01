@@ -41,6 +41,8 @@ pub struct Reading {
     pub hwinfo: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lhm: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub adlx: String,
     pub media: String,
 }
 pub trait SensorProvider {
