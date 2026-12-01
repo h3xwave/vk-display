@@ -6,6 +6,7 @@ pub mod panel;
 pub mod preview;
 mod protocol;
 pub mod recovery;
+pub mod theme_file;
 
 pub const WIDTH: usize = 960;
 pub const HEIGHT: usize = 360;

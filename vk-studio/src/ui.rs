@@ -98,6 +98,9 @@ struct App {
     sensor_offset: usize,
     sensor_refresh: Option<Instant>,
     theme_filter: u8,
+    theme_path: String,
+    theme_notice: Option<String>,
+    preferences: vk_core::theme_file::Preferences,
     thumbs: Vec<(Preset, TextureHandle)>,
     history: History,
     history_step: bool,
@@ -126,6 +129,7 @@ impl App {
         cfg: PathBuf,
         smoke: Option<PathBuf>,
     ) -> Self {
+        let preferences = vk_core::theme_file::Preferences::load(&cfg);
         Self {
             tx,
             read,
@@ -145,6 +149,9 @@ impl App {
             sensor_offset: 0,
             sensor_refresh: None,
             theme_filter: 0,
+            theme_path: String::new(),
+            theme_notice: None,
+            preferences,
             thumbs: Vec::new(),
             history: History::default(),
             history_step: false,
@@ -1479,7 +1486,7 @@ mod tests {
             for shape in result.shapes {
                 find(&shape.shape, &mut thumbnails);
             }
-            assert_eq!(thumbnails.len(), 4);
+            assert_eq!(thumbnails.len(), 9);
             assert!(
                 thumbnails
                     .iter()

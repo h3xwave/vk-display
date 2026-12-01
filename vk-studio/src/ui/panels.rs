@@ -343,7 +343,7 @@ impl App {
                     let valid = !name.is_empty()
                         && name.len() <= 80
                         && !name.chars().any(char::is_control)
-                        && name != "午夜极光 Pro"
+                        && !Preset::reference_themes().iter().any(|p| p.name == name)
                         && !self.draft.presets.iter().any(|p| p.name == name)
                         && self.draft.presets.len() < 12;
                     if u.add_enabled(valid, egui::Button::new("保存主题"))
@@ -361,11 +361,78 @@ impl App {
                 });
             });
         });
+        ui.menu_button("主题文件…", |u| {
+            u.label("导入／导出 VK Display JSON");
+            u.add(
+                egui::TextEdit::singleline(&mut self.theme_path)
+                    .hint_text("本地 .json 路径")
+                    .desired_width(258.),
+            );
+            u.small("只分享布局和视觉；不打包壁纸，不覆盖已有文件。");
+            u.horizontal(|u| {
+                if u.button("导入").clicked() {
+                    let result =
+                        vk_core::theme_file::import(std::path::Path::new(self.theme_path.trim()))
+                            .and_then(|preset| {
+                                if self.draft.presets.len() >= 12
+                                    || self
+                                        .draft
+                                        .presets
+                                        .iter()
+                                        .chain(Preset::reference_themes().iter())
+                                        .any(|p| p.name == preset.name)
+                                {
+                                    return Err(std::io::Error::other("名称已存在或预设已满"));
+                                }
+                                let mut next = self.draft.clone();
+                                next.presets.push(preset);
+                                next.to_toml()?;
+                                self.draft = next;
+                                self.theme_filter = 0;
+                                self.search.clear();
+                                Ok("已导入主题；在主题库选择应用。")
+                            });
+                    self.theme_notice = Some(
+                        result
+                            .map(str::to_owned)
+                            .unwrap_or_else(|e| format!("导入失败：{e}")),
+                    );
+                    u.close();
+                }
+                if u.button("导出当前主题").clicked() {
+                    let name = self
+                        .selected_theme
+                        .clone()
+                        .unwrap_or_else(|| "分享主题".to_owned());
+                    let p = Preset::capture(name, &self.draft);
+                    self.theme_notice = Some(
+                        vk_core::theme_file::export(
+                            std::path::Path::new(self.theme_path.trim()),
+                            p,
+                        )
+                        .map(|_| "主题已导出。".into())
+                        .unwrap_or_else(|e| format!("导出失败：{e}")),
+                    );
+                    u.close();
+                }
+            });
+        });
+        if let Some(text) = &self.theme_notice {
+            ui.label(eyebrow(text, paint));
+        }
         ui.add_space(8.);
         ui.horizontal_wrapped(|u| {
-            for (i, text) in ["全部", "极简", "监控", "动态", "音乐", "我的主题"]
-                .into_iter()
-                .enumerate()
+            for (i, text) in [
+                "全部",
+                "极简",
+                "监控",
+                "动态",
+                "音乐与时钟",
+                "我的主题",
+                "收藏",
+            ]
+            .into_iter()
+            .enumerate()
             {
                 if u.add(active(text, self.theme_filter == i as u8, paint))
                     .clicked()
@@ -382,7 +449,6 @@ impl App {
             });
         });
         ui.add_space(8.);
-        let reference = Preset::midnight_aurora();
         let mut all: Vec<_> = self
             .draft
             .presets
@@ -390,9 +456,13 @@ impl App {
             .enumerate()
             .map(|(i, p)| (Some(i), p.clone()))
             .collect();
-        if !all.iter().any(|(_, p)| p.name == reference.name) {
-            all.insert(0, (None, reference));
-        }
+        let mut builtins = Preset::reference_themes()
+            .into_iter()
+            .filter(|reference| !all.iter().any(|(_, p)| p.name == reference.name))
+            .map(|p| (None, p))
+            .collect::<Vec<_>>();
+        builtins.append(&mut all);
+        let all = builtins;
         if !self
             .thumbs
             .iter()
@@ -415,8 +485,9 @@ impl App {
                     1 => !music && !motion && p.cards.len() <= 3,
                     2 => !music,
                     3 => motion,
-                    4 => music,
+                    4 => music || p.cards.iter().any(|c| c.metric == Metric::Clock),
                     5 => custom.is_some() && p.visual.is_some(),
+                    6 => self.preferences.favorites.contains(&p.name),
                     _ => true,
                 };
                 matches && p.name.to_lowercase().contains(&query)
@@ -477,7 +548,7 @@ impl App {
                                     .on_hover_text(&p.name);
                                     u.label(eyebrow(
                                         if idx.is_none() {
-                                            "流体极光 · CPU / GPU / 网络"
+                                            "内置主题 · 仅更改画面"
                                         } else if p.visual.is_some() {
                                             "视觉预设 · 保留设备和传感器"
                                         } else {
@@ -500,6 +571,24 @@ impl App {
                                             self.active = 0;
                                             self.selected_theme = Some(p.name.clone());
                                             self.view = View::Canvas;
+                                        }
+                                        let starred = self.preferences.favorites.contains(&p.name);
+                                        if u.button(if starred {
+                                            "★ 已收藏"
+                                        } else {
+                                            "☆ 收藏"
+                                        })
+                                        .clicked()
+                                        {
+                                            let mut next = self.preferences.clone();
+                                            next.toggle(&p.name);
+                                            match next.save(&self.path) {
+                                                Ok(()) => self.preferences = next,
+                                                Err(e) => {
+                                                    self.theme_notice =
+                                                        Some(format!("收藏保存失败：{e}"))
+                                                }
+                                            }
                                         }
                                         if let Some(idx) = idx {
                                             u.menu_button("更多", |u| {

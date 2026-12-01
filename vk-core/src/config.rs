@@ -282,6 +282,96 @@ impl Preset {
             }),
         }
     }
+    pub fn reference_themes() -> Vec<Self> {
+        use {CardStyle::*, Effect::*, Metric::*};
+        let make = |name: &str,
+                    base: [u8; 3],
+                    effect: Effect,
+                    light: bool,
+                    cards: &[(Metric, u8, CardStyle, [u8; 3])]| {
+            let cards = cards
+                .iter()
+                .map(|&(m, span, style, [r, g, b])| Card {
+                    span,
+                    style,
+                    accent: [r, g, b, 255],
+                    show_bar: style != Gauge,
+                    show_divider: style != Minimal,
+                    ..Card::metric(m)
+                })
+                .collect();
+            Self {
+                name: name.into(),
+                cards,
+                visual: Some(PresetVisual {
+                    background: Background {
+                        solid: Some(base),
+                        effect,
+                        light_lcd: light,
+                        dim: if light { 0 } else { 15 },
+                        ..Background::default()
+                    },
+                    flip: false,
+                }),
+            }
+        };
+        vec![
+            Self::midnight_aurora(),
+            make(
+                "Apple 极简银白",
+                [238, 242, 247],
+                Off,
+                true,
+                &[
+                    (Cpu, 1, Glass, [0, 122, 255]),
+                    (Gpu, 1, Glass, [52, 199, 89]),
+                    (Memory, 1, Glass, [175, 82, 222]),
+                ],
+            ),
+            make(
+                "深空黑监控台",
+                [17, 17, 19],
+                Grid,
+                false,
+                &[
+                    (Cpu, 1, Gauge, [0, 122, 255]),
+                    (Gpu, 1, Gauge, [255, 149, 0]),
+                    (Memory, 1, Minimal, [245, 245, 247]),
+                ],
+            ),
+            make(
+                "桌面黑胶唱片机",
+                [22, 17, 24],
+                Wave,
+                false,
+                &[
+                    (Music, 2, Glass, [255, 45, 85]),
+                    (Gpu, 1, Gauge, [255, 149, 0]),
+                ],
+            ),
+            make(
+                "星尘微光",
+                [12, 16, 24],
+                Stars,
+                false,
+                &[
+                    (Cpu, 1, Gauge, [175, 82, 222]),
+                    (Gpu, 1, Gauge, [90, 200, 250]),
+                    (Clock, 1, Minimal, [245, 245, 247]),
+                ],
+            ),
+            make(
+                "纯净数字时钟",
+                [18, 19, 22],
+                Off,
+                false,
+                &[
+                    (Clock, 2, Minimal, [245, 245, 247]),
+                    (Cpu, 1, Glass, [0, 122, 255]),
+                ],
+            ),
+        ]
+    }
     pub fn capture(name: String, config: &Config) -> Self {
         Self {
             name,
