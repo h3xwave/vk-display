@@ -379,11 +379,22 @@ pub fn fonts() -> Vec<PathBuf> {
     .map(PathBuf::from)
     .to_vec()
 }
-fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Pixmap>> {
-    if b.path.is_empty() {
-        return Ok(None);
+pub fn wallpaper_thumbnail(name: &str, root: &Path) -> io::Result<(usize, usize, Vec<u8>)> {
+    let img = load_wallpaper(name, root)?.thumbnail(460, 180).to_rgba8();
+    Ok((img.width() as usize, img.height() as usize, img.into_raw()))
+}
+
+fn load_wallpaper(name: &str, root: &Path) -> io::Result<image::DynamicImage> {
+    if name.is_empty()
+        || name.len() > 2048
+        || name.contains("://")
+        || name.starts_with("//")
+        || name.starts_with("\\\\")
+        || name.contains('\0')
+    {
+        return Err(io::Error::other("背景只支持本地文件"));
     }
-    let path = root.join(&b.path);
+    let path = root.join(name);
     #[cfg(windows)]
     {
         use std::path::Prefix;
@@ -402,7 +413,13 @@ fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Pixmap>> {
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
-    let im = reader.decode().map_err(io::Error::other)?;
+    reader.decode().map_err(io::Error::other)
+}
+fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Pixmap>> {
+    if b.path.is_empty() {
+        return Ok(None);
+    }
+    let im = load_wallpaper(&b.path, root)?;
     let (iw, ih) = (im.width(), im.height());
     let [x, y, w, h] = b.crop.map(u32::from);
     let (left, top) = (x * iw / 10000, y * ih / 10000);

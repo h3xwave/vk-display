@@ -1,18 +1,19 @@
 # vk-display · VK03M 监控工具
 
-面向 Windows 10 / 11 x64 的 VK03 6.2 寸副屏协议原型。M1 协议原型和 M2 常驻监控已有实现，实体屏统一验收留到后续。无需 Web、账号、HTTP 服务或遥测。
+面向 Windows 10 / 11 x64 的 VK03 6.2 寸副屏协议原型。已实现协议原型、常驻监控和原生 Studio 编辑器；实体屏与 Windows 实际桌面体验留待统一验收。无需 Web、账号、HTTP 服务或遥测。
 
 ## 模拟模式（默认不写 USB）
 
 - 在终端运行 `vk-daemon serve --demo`，使用确定性模拟传感器和模拟屏；不传 `--demo` 会采集当前主机的基础指标，但仍用模拟屏。
 - `vk-daemon ctl status` 查看后台、采集和设备状态；`ctl pause`、`ctl resume`、`ctl black`、`ctl quit` 控制后台；`serve --usb` 才会选真实传输，留待统一验收。
-- [M2 常驻端、数据边界与测试](evidence/M2.md)。
+- 启动同目录的 `vk-studio` 即可查看和修改后台配置；也可以在 Studio 里启动模拟后台。如果运行了自定义路径的后台，两边都传同一个 `--config PATH`。
+- [常驻端与数据边界](evidence/M2.md) · [Studio 编辑器与联调](evidence/M3.md)。
 
 ## 已交付
 
 - `vk-core`：VK03 面板识别、分阶段 HID 初始化、帧格式、90°/270°旋转、定点 BT.601 RGBA → UYVY422；编码用调用者预分配的缓冲。Mock Transport 与真机入口解耦。
 - `vk-daemon`：离线导出、Windows 只读枚举及显式短时写屏测试。Windows 写屏路径要求只存在一个目标 USB 父设备和唯一的 MI_00/MI_03，MI_03 已使用 libusb0。先通过 Flash 识别型号与分辨率，再做初始化；检查官方进程、不抢占、不改驱动，不调用 USB Reset。部分写立即停止，不续写；错误时立即释放传输句柄，等待至少 2.5 秒后才退出测试，本版不会循环重连。
-- `vk-studio`：使用同一离线图源的 CLI 预览占位，非原生 GUI 编辑器。
+- `vk-studio`：原生界面编辑布局、背景和设备设置，从后台共享内存读取实时预览。`--export-chart` 保留 M1 离线图，`--snapshot` 从后台取当前帧。
 - `evidence/`：验证报告、960×360 预览和独立校验脚本。原始样本由下列命令生成。
 
 ## 安全试用入口
