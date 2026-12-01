@@ -442,10 +442,21 @@ pub fn production(
             dirty = true;
         }
         if q.quit {
-            if q.clear_on_exit && guard().is_ok() {
-                if let Some(p) = panel.as_mut() {
-                    let _: io::Result<()> = Panel::<Usb>::frame(p, &black);
+            use crate::sink::ShutdownStatus;
+            let status = if !q.clear_on_exit {
+                ShutdownStatus::ClearDisabled
+            } else if guard().is_err() {
+                ShutdownStatus::SkippedUnsafe
+            } else if let Some(p) = panel.as_mut() {
+                match Panel::<Usb>::frame(p, &black) {
+                    Ok(()) => ShutdownStatus::Written,
+                    Err(_) => ShutdownStatus::WriteError,
                 }
+            } else {
+                ShutdownStatus::NoDevice
+            };
+            if let Some(reply) = q.shutdown_reply {
+                let _ = reply.try_send(status);
             }
             return;
         }

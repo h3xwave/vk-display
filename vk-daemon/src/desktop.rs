@@ -34,6 +34,7 @@ pub enum Event {
     Reconnect,
     Preset(usize),
     Quit,
+    SessionEnd(mpsc::SyncSender<()>),
 }
 pub struct Desktop {
     pub events: mpsc::Receiver<Event>,
@@ -172,7 +173,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_QUERYENDSESSION => return 1,
             WM_ENDSESSION => {
                 if wp != 0 {
-                    let _ = d.out.send(Event::Quit);
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    if d.out.send(Event::SessionEnd(tx)).is_ok() {
+                        // Acknowledge only the committed end-session, never hold up Windows indefinitely.
+                        let _ = rx.recv_timeout(std::time::Duration::from_millis(1000));
+                    }
                 }
                 return 0;
             }

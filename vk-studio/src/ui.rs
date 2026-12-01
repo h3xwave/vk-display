@@ -113,6 +113,7 @@ struct App {
     smoke_page: usize,
     smoke_revision: Option<(u64, u64)>,
     confirm_start: bool,
+    descriptor_help: bool,
     wallpaper: Option<(String, TextureHandle)>,
     crop_start: Option<egui::Pos2>,
     #[cfg(windows)]
@@ -159,6 +160,7 @@ impl App {
             smoke_page: 0,
             smoke_revision: None,
             confirm_start: false,
+            descriptor_help: false,
             wallpaper: None,
             crop_start: None,
             #[cfg(windows)]
@@ -649,6 +651,27 @@ impl App {
             });
         });
         ui.add_space(13.);
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.doctor.descriptor_anomaly)
+        {
+            ui.horizontal_wrapped(|u| {
+                u.colored_label(paint.warning, "检测到通用 USB 描述符异常，设备身份未确认");
+                if u.button("查看安全指引").clicked() {
+                    self.descriptor_help = true;
+                }
+            });
+        }
+        if self.descriptor_help {
+            egui::Window::new("USB 描述符异常")
+                .open(&mut self.descriptor_help)
+                .collapsible(false)
+                .show(ui.ctx(), |u| {
+                    u.label("VID_0000&PID_0005 不能证明 VK03M 已锁死。不要用软件复位。");
+                    u.label("仅在确认这条异常对应副屏后，断开副屏全部供电 30 秒，再连接复查。");
+                });
+        }
         ui.label(RichText::new("推流与传感器配置").strong());
         paint.group(14).corner_radius(9).show(ui, |ui| {
             ui.horizontal_wrapped(|u| {

@@ -26,14 +26,33 @@ impl Default for Health {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownStatus {
+    ClearDisabled,
+    Simulated,
+    #[cfg(windows)]
+    Written,
+    #[cfg(windows)]
+    SkippedUnsafe,
+    #[cfg(windows)]
+    NoDevice,
+    #[cfg(windows)]
+    WriteError,
+    #[cfg(windows)]
+    Unconfirmed,
+}
 #[derive(Default)]
 pub struct Reqs {
     pub pause: bool,
     pub reconnect: bool,
     pub probe: bool,
+    #[cfg(windows)]
     pub quit: bool,
     pub black: bool,
+    #[cfg(windows)]
     pub clear_on_exit: bool,
+    #[cfg(windows)]
+    pub shutdown_reply: Option<mpsc::SyncSender<ShutdownStatus>>,
 }
 pub struct Mail {
     pub requests: Reqs,
@@ -113,26 +132,39 @@ impl Sink {
         f(&mut self.mail.lock().unwrap().requests);
         self.notify();
     }
-    pub fn shutdown(&mut self, clear: bool) {
-        self.control(|q| {
-            q.quit = true;
-            q.clear_on_exit = clear;
-        });
+    pub fn shutdown(&mut self, clear: bool) -> ShutdownStatus {
         #[cfg(windows)]
-        if let Some(h) = self.worker.take() {
-            // Give USB worker time for normal black-frame exit without preventing
-            // the UI from closing indefinitely if a driver is hung.
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while !h.is_finished() && std::time::Instant::now() < end {
-                std::thread::sleep(std::time::Duration::from_millis(15));
+        if let Some(worker) = self.worker.take() {
+            let (answer, reply) = mpsc::sync_channel(1);
+            self.control(|q| {
+                q.quit = true;
+                q.clear_on_exit = clear;
+                q.shutdown_reply = Some(answer);
+            });
+            let status = reply
+                .recv_timeout(std::time::Duration::from_millis(800))
+                .unwrap_or(ShutdownStatus::Unconfirmed);
+            if worker.is_finished() {
+                let _ = worker.join();
             }
-            if h.is_finished() {
-                let _ = h.join();
-            }
+            return status;
         }
         #[cfg(not(windows))]
-        {
-            let _ = self.worker.take();
+        let _ = self.worker.take();
+        if clear {
+            ShutdownStatus::Simulated
+        } else {
+            ShutdownStatus::ClearDisabled
         }
+    }
+}
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    #[test]
+    fn simulated_shutdown_never_claims_a_hardware_write() {
+        let mut s = Sink::new(false).unwrap();
+        assert_eq!(s.shutdown(true), ShutdownStatus::Simulated);
+        assert_eq!(s.shutdown(false), ShutdownStatus::ClearDisabled);
     }
 }

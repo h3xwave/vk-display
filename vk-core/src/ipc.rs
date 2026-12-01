@@ -58,6 +58,8 @@ pub struct Doctor {
     pub descriptor: String,
     #[serde(default)]
     pub levels: DoctorLevels,
+    #[serde(default)]
+    pub descriptor_anomaly: bool,
 }
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -111,7 +113,8 @@ impl Doctor {
             ),
         };
         self.levels.descriptor = Attention;
-        self.descriptor = if c.parents == 0 && c.generic > 0 {
+        self.descriptor_anomaly = c.parents == 0 && c.generic > 0;
+        self.descriptor = if self.descriptor_anomaly {
             format!(
                 "未找到预期副屏；系统有 {} 个通用 VID_0000&PID_0005，不能判定是副屏或锁死。不要软件复位；仅在确认是副屏后，可断开其全部供电 30 秒再接回。",
                 c.generic
@@ -121,6 +124,7 @@ impl Doctor {
         };
     }
     pub fn census_unavailable(&mut self, error: impl std::fmt::Display) {
+        self.descriptor_anomaly = false;
         self.levels.usb = CheckLevel::Blocked;
         self.usb = format!("设备枚举失败：{error}；可重新检测。");
         self.levels.bulk = CheckLevel::Pending;
@@ -148,6 +152,7 @@ mod doctor_tests {
         assert_eq!(d.levels.bulk, CheckLevel::Ready);
         assert_eq!(d.levels.descriptor, CheckLevel::Attention);
         assert!(!d.descriptor.contains("断开其全部供电"));
+        assert!(!d.descriptor_anomaly);
     }
 
     #[test]

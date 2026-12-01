@@ -179,6 +179,8 @@ pub fn run(opts: Options) -> io::Result<()> {
     let task_state: Option<bool> = None;
     #[cfg(windows)]
     desktop.presets(cfg.presets.iter().map(|p| p.name.clone()).collect());
+    #[cfg(windows)]
+    let mut session_ack = None;
     while !quit.load(Ordering::Relaxed) {
         let now = Instant::now();
         #[cfg(windows)]
@@ -186,6 +188,12 @@ pub fn run(opts: Options) -> io::Result<()> {
             use crate::desktop::Event;
             match event {
                 Event::Quit => quit.store(true, Ordering::Relaxed),
+                Event::SessionEnd(ack) => {
+                    session_ack = Some(ack);
+                    quit.store(true, Ordering::Relaxed);
+                    break;
+                }
+
                 Event::Wake => {
                     sink.control(|q| q.reconnect = true);
                     updated = true;
@@ -220,6 +228,9 @@ pub fn run(opts: Options) -> io::Result<()> {
                     }
                 }
             }
+        }
+        if quit.load(Ordering::Relaxed) {
+            break;
         }
         if sampling.sync(&cfg, &mut reading) {
             sensor_due = now;
@@ -506,9 +517,13 @@ pub fn run(opts: Options) -> io::Result<()> {
             25
         }));
     }
+    let result = sink.shutdown(cfg.display.clear_on_exit);
+    #[cfg(windows)]
+    if let Some(ack) = session_ack {
+        let _ = ack.try_send(());
+    }
     let save = if version.dirty { cfg.save(&p) } else { Ok(()) };
-    sink.shutdown(cfg.display.clear_on_exit);
-    log_event(ep.root(), "daemon stopped");
+    log_event(ep.root(), &format!("daemon stopped: {result:?}"));
     save
 }
 
