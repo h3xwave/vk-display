@@ -151,10 +151,12 @@ impl App {
                 .and_then(|i| reordered(&self.draft.cards, self.active, i).map(|v| (i, v)));
             let next = reordered(&self.draft.cards, self.active, self.active + 1)
                 .map(|v| (self.active + 1, v));
+            let copies = duplicate(&self.draft.cards, self.active);
             u.horizontal(|u| {
-                for (label, target) in [("↑ 提前", prev), ("↓ 后移", next)] {
-                    if u.add_enabled(target.is_some(), egui::Button::new(label))
-                        .on_disabled_hover_text("已经到边界，或移动后会超过四行")
+                let w = (u.available_width() - 3. * u.spacing().item_spacing.x) / 4.;
+                for (label, target) in [("提前", prev), ("后移", next)] {
+                    if action(u, w, target.is_some(), egui::Button::new(label))
+                        .on_disabled_hover_text("已到边界，或移动后会超过四行")
                         .clicked()
                         && let Some((idx, cards)) = target
                     {
@@ -162,11 +164,7 @@ impl App {
                         self.draft.cards = cards;
                     }
                 }
-            });
-            u.separator();
-            let copies = duplicate(&self.draft.cards, self.active);
-            u.horizontal(|u| {
-                if u.add_enabled(copies.is_some(), egui::Button::new("复制组件"))
+                if action(u, w, copies.is_some(), egui::Button::new("复制"))
                     .on_disabled_hover_text("复制后会超过四行或九个组件")
                     .clicked()
                     && let Some(copies) = copies
@@ -174,19 +172,19 @@ impl App {
                     self.active += 1;
                     self.draft.cards = copies;
                 }
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    if u.add_enabled(
-                        n > 1,
-                        egui::Button::new(RichText::new("移除").color(paint.error)).frame(false),
-                    )
-                    .on_disabled_hover_text("至少保留一个组件")
-                    .on_hover_text("移除所选组件，可撤销")
-                    .clicked()
-                    {
-                        self.draft.cards.remove(self.active);
-                        self.active = self.active.min(n - 2);
-                    }
-                });
+                if action(
+                    u,
+                    w,
+                    n > 1,
+                    egui::Button::new(RichText::new("移除").color(paint.error)).frame(false),
+                )
+                .on_disabled_hover_text("至少保留一个组件")
+                .on_hover_text("移除所选组件，可撤销")
+                .clicked()
+                {
+                    self.draft.cards.remove(self.active);
+                    self.active = self.active.min(n - 2);
+                }
             });
         });
         ui.add_space(5.);
@@ -227,6 +225,15 @@ pub(super) fn segment(label: &str, selected: bool, paint: Paint) -> egui::Button
     } else {
         egui::Button::new(label).frame(false)
     }
+}
+fn action(
+    ui: &mut egui::Ui,
+    width: f32,
+    enabled: bool,
+    button: egui::Button<'_>,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |u| u.add_sized([width.max(1.), 29.], button))
+        .inner
 }
 fn mix(base: u8, accent: u8) -> u8 {
     ((u16::from(base) * 74 + u16::from(accent) * 26) / 100) as u8
