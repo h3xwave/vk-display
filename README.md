@@ -33,9 +33,9 @@
 
 ## 可选的本机传感器备援
 
-Windows 的「设备与自检」页选择「自动」并填写自己的 LibreHardwareMonitor 本机服务端口，`0` 为关闭。只在 HWiNFO 和 NVML 都未提供 GPU 读数时，读取 IPv4 回环地址 `127.0.0.1` 的 `/data.json`；不安装或启动 LibreHardwareMonitor，不需要开启远程访问。使用支持 `HardwareId`、`SensorId`、`RawValue` 的版本，请把上游服务限制在本机。
+Windows 的「设备与自检」页选择「自动」并填写自己的 LibreHardwareMonitor 本机服务端口，`0` 为关闭。当 HWiNFO 未提供任何 CPU 温度／功耗，或者 HWiNFO 与 NVML 都未提供 GPU 数据时，读取 IPv4 回环地址 `127.0.0.1` 的 `/data.json`；不安装或启动 LibreHardwareMonitor，不需要开启远程访问。使用支持 `HardwareId`、`SensorId`、`RawValue` 的版本，请把上游服务限制在本机。
 
-如果出现多张显卡，按提示填写一个完整 ID（例如 `/gpu-amd/0`）。这只选择 LibreHardwareMonitor 备援的显卡，不改变上游采集顺序。没有可核实的值时显示 `--`，不会从另一张卡补数。演示模式不会连接该服务。
+CPU 只读取单个可识别的 AMD 或 Intel 封装温度／功耗；多 CPU 封装不猜，也不会用备援补齐另一个来源的单项缺值。如果出现多张显卡，按提示填写一个完整 ID（例如 `/gpu-amd/0`）。这只选择 LibreHardwareMonitor 备援的显卡，不改变上游采集顺序。没有可核实的值时显示 `--`，不会从另一张卡补数。演示模式不会连接该服务。
 
 需要直接读 AMD 显卡时，在 Windows「设备与自检」选「AMD ADLX（直连）」。只加载系统目录中的现有驱动库，不安装驱动，也不改功耗或风扇设置。只有一张 AMD 卡时自动选中；多卡时填写界面提示的 ADLX 数字 ID。该模式不会改动原有「自动」来源的优先级，也不会在指定 AMD 卡无数据时自动改读另一张卡。详见 [ADLX 验证与限制](evidence/ADLX.md)。
 

@@ -176,14 +176,107 @@ fn children(node: &Value) -> impl Iterator<Item = &Value> {
     node["Children"].as_array().into_iter().flatten()
 }
 
-fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
-    if body.len() > BODY_LIMIT {
-        return "LHM 响应过大".into();
+fn belongs_to(sensor: &Value, id: &str) -> bool {
+    sensor["SensorId"]
+        .as_str()
+        .is_some_and(|s| s.strip_prefix(id).is_some_and(|tail| tail.starts_with('/')))
+}
+
+fn for_sensors(node: &Value, id: &str, mut visit: impl FnMut(&Value)) {
+    let mut stack: Vec<_> = children(node).collect();
+    while let Some(sensor) = stack.pop() {
+        if sensor.get("HardwareId").is_some() {
+            continue;
+        }
+        stack.extend(children(sensor));
+        if belongs_to(sensor, id) {
+            visit(sensor);
+        }
     }
-    let Ok(tree) = serde_json::from_slice::<Value>(body) else {
-        return "LHM JSON 无效".into();
+}
+
+fn needs_cpu(r: &Reading) -> bool {
+    // Don't combine two packages or two providers when an upstream package is
+    // already represented, even if one of its readings is unavailable.
+    r.cpu_temp.is_none() && r.cpu_watts.is_none()
+}
+
+fn needs_gpu(r: &Reading) -> bool {
+    r.gpu_name.is_empty()
+        && r.gpu_pct.is_none()
+        && r.gpu_temp.is_none()
+        && r.gpu_watts.is_none()
+        && r.vram_used.is_none()
+        && r.vram_total.is_none()
+}
+
+fn cpu_kind(id: &str) -> Option<&str> {
+    let (kind, num) = id.strip_prefix('/')?.split_once('/')?;
+    if matches!(kind, "amdcpu" | "intelcpu" | "genericcpu")
+        && (1..=4).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(kind)
+    } else {
+        None
+    }
+}
+
+fn apply_cpu(tree: &Value, reading: &mut Reading) -> String {
+    let mut stack = vec![tree];
+    let mut cpu = None;
+    while let Some(node) = stack.pop() {
+        stack.extend(children(node));
+        if let Some((id, kind)) = node["HardwareId"]
+            .as_str()
+            .and_then(|id| cpu_kind(id).map(|kind| (id, kind)))
+        {
+            if cpu.replace((node, id, kind)).is_some() {
+                return "LHM 检测到多个 CPU 封装，未自动选择".into();
+            }
+        }
+    }
+    let Some((node, id, kind)) = cpu else {
+        return "LHM 未报告可识别的 CPU 封装".into();
     };
-    let mut stack = vec![&tree];
+    let mut temp: Option<(u8, i16)> = None;
+    let mut watts = None;
+    for_sensors(node, id, |sensor| {
+        let Some(n) = sensor["RawValue"].as_f64().filter(|n| n.is_finite()) else {
+            return;
+        };
+        let metric = (sensor["Type"].as_str(), sensor["Text"].as_str());
+        let priority = match (kind, metric) {
+            ("intelcpu", (Some("Temperature"), Some("CPU Package"))) => 1,
+            ("amdcpu", (Some("Temperature"), Some("Core (Tdie)"))) => 2,
+            ("amdcpu", (Some("Temperature"), Some("Core (Tctl/Tdie)"))) => 1,
+            _ => 0,
+        };
+        if priority > 0
+            && (-30.0..=150.0).contains(&n)
+            && temp.is_none_or(|(old, _)| priority > old)
+        {
+            temp = Some((priority, n.round() as i16));
+        }
+        let package_power = matches!(
+            (kind, metric),
+            ("intelcpu", (Some("Power"), Some("CPU Package")))
+                | ("amdcpu", (Some("Power"), Some("Package")))
+        );
+        if package_power && (0.0..=2000.0).contains(&n) {
+            watts.get_or_insert(n.round() as u16);
+        }
+    });
+    if temp.is_none() && watts.is_none() {
+        return "LHM CPU 封装没有可用读数".into();
+    }
+    reading.cpu_temp = temp.map(|(_, n)| n);
+    reading.cpu_watts = watts;
+    format!("LHM CPU：{id}")
+}
+
+fn apply_gpu(tree: &Value, wanted: &str, reading: &mut Reading) -> String {
+    let mut stack = vec![tree];
     let mut choices = std::collections::BTreeMap::new();
     while let Some(node) = stack.pop() {
         stack.extend(children(node));
@@ -224,19 +317,7 @@ fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
     if gpu.name.trim().is_empty() {
         gpu.name = id.to_owned();
     }
-    let mut stack: Vec<_> = children(node).collect();
-    while let Some(sensor) = stack.pop() {
-        if sensor.get("HardwareId").is_some() {
-            continue;
-        }
-        stack.extend(children(sensor));
-        let same_adapter = sensor["SensorId"]
-            .as_str()
-            .is_some_and(|s| s.strip_prefix(id).is_some_and(|tail| tail.starts_with('/')));
-        if same_adapter {
-            gpu.add(sensor);
-        }
-    }
+    for_sensors(node, id, |sensor| gpu.add(sensor));
     if gpu.apply(reading) {
         format!("LHM GPU：{id}")
     } else {
@@ -244,15 +325,29 @@ fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
     }
 }
 
+fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
+    if body.len() > BODY_LIMIT {
+        return "LHM 响应过大".into();
+    }
+    let Ok(tree) = serde_json::from_slice::<Value>(body) else {
+        return "LHM JSON 无效".into();
+    };
+    let cpu = if needs_cpu(reading) {
+        apply_cpu(&tree, reading)
+    } else {
+        "CPU 保留高优先级来源".into()
+    };
+    let gpu = if needs_gpu(reading) {
+        apply_gpu(&tree, wanted, reading)
+    } else {
+        "GPU 保留高优先级来源".into()
+    };
+    format!("{cpu}；{gpu}")
+}
+
 pub fn fetch_into(port: u16, wanted: &str, reading: &mut Reading) -> String {
-    if !reading.gpu_name.is_empty()
-        || reading.gpu_pct.is_some()
-        || reading.gpu_temp.is_some()
-        || reading.gpu_watts.is_some()
-        || reading.vram_used.is_some()
-        || reading.vram_total.is_some()
-    {
-        return "已有更高优先级的 GPU 数据".into();
+    if !needs_gpu(reading) && !needs_cpu(reading) {
+        return "已有更高优先级的 CPU 和 GPU 数据".into();
     }
     match fetch(port) {
         Ok(body) => apply_body(&body, wanted, reading),
@@ -272,6 +367,13 @@ mod tests {
 
     fn fixture() -> Vec<u8> {
         serde_json::to_vec(&json!({"Children":[
+            {"HardwareId":"/amdcpu/0","Children":[{"Children":[
+                sensor("/amdcpu/01/temperature/0","Temperature","Core (Tdie)",json!(100.0)),
+                sensor("/amdcpu/0/temperature/2","Temperature","Core (Tctl/Tdie)",json!(68.0)),
+                sensor("/amdcpu/0/temperature/0","Temperature","Core (Tdie)",json!(61.0)),
+                sensor("/amdcpu/0/power/0","Power","Package",json!(82.0)),
+                sensor("/amdcpu/0/power/1","Power","CPU Core",json!(31.0))
+            ]}]},
             {"HardwareId":"/gpu-amd/0","Text":"AMD fixture","Children":[{"Children":[
                 sensor("/gpu-amd/0/load/0", "Load", "GPU Core", json!(52.0)),
                 sensor("/gpu-amd/0/temperature/0", "Temperature", "GPU Core", json!(63.0)),
@@ -303,9 +405,43 @@ mod tests {
             (Some(52), Some(63), Some(148))
         );
         assert_eq!((r.vram_used, r.vram_total), (Some(3 << 30), Some(12 << 30)));
+        let mut r = Reading::default();
         assert!(apply_body(&body, "/gpu-nvidia/0", &mut r).contains("LHM GPU"));
         assert_eq!((r.gpu_pct, r.gpu_temp, r.gpu_watts), (Some(16), None, None));
         assert_eq!((r.vram_used, r.vram_total), (None, Some(8 << 30)));
+    }
+
+    #[test]
+    fn cpu_and_gpu_fallbacks_are_independent_and_never_mix_cpu_packages() {
+        let mut r = Reading {
+            gpu_name: "NVIDIA native".into(),
+            gpu_temp: Some(50),
+            ..Default::default()
+        };
+        assert!(apply_body(&fixture(), "/gpu-amd/0", &mut r).contains("LHM CPU"));
+        assert_eq!(
+            (r.cpu_temp, r.cpu_watts, r.gpu_temp),
+            (Some(61), Some(82), Some(50))
+        );
+        let intel = json!({"HardwareId":"/intelcpu/0", "Children":[
+            sensor("/intelcpu/0/temperature/4","Temperature","CPU Package",json!(53.0)),
+            sensor("/intelcpu/0/power/0","Power","CPU Package",json!(80.0)),
+            sensor("/intelcpu/0/power/1","Power","CPU Cores",json!(140.0))
+        ]});
+        r = Reading {
+            cpu_temp: Some(42),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&intel).unwrap();
+        assert!(apply_body(&bytes, "", &mut r).contains("CPU 保留"));
+        assert_eq!((r.cpu_temp, r.cpu_watts), (Some(42), None));
+        r = Reading::default();
+        assert!(apply_body(&bytes, "", &mut r).contains("LHM CPU：/intelcpu/0"));
+        assert_eq!((r.cpu_temp, r.cpu_watts), (Some(53), Some(80)));
+        r = Reading::default();
+        let dual = json!({"Children":[intel, {"HardwareId":"/intelcpu/1"}]});
+        assert!(apply_body(&serde_json::to_vec(&dual).unwrap(), "", &mut r).contains("多个 CPU"));
+        assert_eq!((r.cpu_temp, r.cpu_watts), (None, None));
     }
 
     #[test]
@@ -360,6 +496,7 @@ mod tests {
         let mut reading = Reading::default();
         assert!(fetch_into(port, "/gpu-amd/0", &mut reading).contains("LHM GPU"));
         assert_eq!(reading.gpu_temp, Some(63));
+        assert_eq!((reading.cpu_temp, reading.cpu_watts), (Some(61), Some(82)));
         server.join().unwrap();
         assert!(fetch_into(0, "/gpu-nvidia/0", &mut reading).contains("更高优先级"));
         assert_eq!(reading.gpu_name, "AMD fixture");
