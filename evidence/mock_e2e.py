@@ -199,12 +199,15 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             st=state()
             assert request("update",instance=st["instance"],base=st["revision"],config=switch)["ok"]
             subprocess.run([studio,*config_args,"--smoke-screenshot",out],check=True,timeout=30)
-            raw=out.read_bytes()
-            assert raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw)>3000
+            captures = (out, out.with_stem(out.stem+"-themes"), out.with_stem(out.stem+"-device"))
+            frames = [shot.read_bytes() for shot in captures]
+            assert len(set(frames)) == 3, "each Studio page must render a different image"
+            assert all(raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw)>3000 for raw in frames)
+            raw = frames[0]
             assert proc.poll() is None
             with cfg.open("rb") as f:
                 assert tomllib.load(f)["cards"][0]["accent"] == [104,181,250,255]
-            print(f"native Studio edit -> IPC -> persisted revision -> rendered preview, window exit: PASS (PNG SHA256 {hashlib.sha256(raw).hexdigest()[:16]})")
+            print(f"native Studio edit -> IPC -> persisted revision -> rendered preview, three native pages, window exit: PASS (PNG SHA256 {hashlib.sha256(raw).hexdigest()[:16]})")
         if ev and not a.daemon_only:
             (ev/"live-monitor.bmp").write_bytes((d/"restored.bmp").read_bytes())
         wait_until(lambda:not list(d.glob("preview-*.map")),limit=6)

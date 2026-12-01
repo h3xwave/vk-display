@@ -1,5 +1,7 @@
+mod panels;
 #[cfg(windows)]
 pub mod win;
+mod workspace;
 use eframe::egui::{
     self, Color32, ColorImage, FontData, FontDefinitions, FontFamily, RichText, TextureHandle,
     TextureOptions, Vec2,
@@ -16,6 +18,7 @@ use vk_core::{
     ipc::{CheckLevel, Endpoint, FrameReader, Request, State},
     monitor::{column_guides, fonts, tiles, wallpaper_thumbnail},
 };
+use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
 enum Job {
     Request(Request),
 }
@@ -28,10 +31,9 @@ enum Output {
     Retry,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Layout,
-    Visual,
-    Device,
+enum Inspector {
+    Card,
+    Background,
 }
 struct CardDrag {
     from: usize,
@@ -42,8 +44,8 @@ pub const TITLE: &str = "VK Display Studio";
 pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1040., 780.])
-            .with_min_inner_size([620., 530.]),
+            .with_inner_size([1220., 780.])
+            .with_min_inner_size([700., 540.]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -63,7 +65,7 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>) -> eframe::Result<()> {
                 }
             }
             ctx.egui_ctx.set_fonts(defs);
-            ctx.egui_ctx.set_visuals(egui::Visuals::dark());
+            Paint::from(true, 0).apply(&ctx.egui_ctx, true);
             let (tx, rx) = mpsc::sync_channel(12);
             let (out, read) = mpsc::sync_channel(4);
             let notify = ctx.egui_ctx.clone();
@@ -71,31 +73,7 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>) -> eframe::Result<()> {
             thread::Builder::new()
                 .name("vk-studio-ipc".into())
                 .spawn(move || worker(p, rx, out, notify))?;
-            Ok(Box::new(App {
-                tx,
-                read,
-                path: cfg,
-                state: None,
-                draft: Config::default(),
-                texture: None,
-                tab: Tab::Layout,
-                active: 0,
-                name: String::new(),
-                error: None,
-                pending_since: None,
-                inflight: false,
-                online: false,
-                save_next: false,
-                smoke,
-                screenshot_sent: false,
-                smoke_revision: None,
-                confirm_start: false,
-                native_pixels: true,
-                wallpaper: None,
-                crop_start: None,
-                #[cfg(windows)]
-                lhm_gpu_entry: None,
-            }))
+            Ok(Box::new(App::new(tx, read, cfg, smoke)))
         }),
     )
 }
@@ -106,7 +84,16 @@ struct App {
     state: Option<State>,
     draft: Config,
     texture: Option<TextureHandle>,
-    tab: Tab,
+    view: View,
+    inspector: Inspector,
+    zoom: Zoom,
+    clean: bool,
+    appearance: Appearance,
+    accent: usize,
+    search: String,
+    selected_theme: Option<String>,
+    history: History,
+    history_step: bool,
     active: usize,
     name: String,
     error: Option<String>,
@@ -116,15 +103,56 @@ struct App {
     save_next: bool,
     smoke: Option<PathBuf>,
     screenshot_sent: bool,
+    smoke_page: usize,
     smoke_revision: Option<(u64, u64)>,
     confirm_start: bool,
-    native_pixels: bool,
     wallpaper: Option<(String, TextureHandle)>,
     crop_start: Option<egui::Pos2>,
     #[cfg(windows)]
     lhm_gpu_entry: Option<String>,
 }
 impl App {
+    fn new(
+        tx: mpsc::SyncSender<Job>,
+        read: mpsc::Receiver<Output>,
+        cfg: PathBuf,
+        smoke: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            tx,
+            read,
+            path: cfg,
+            state: None,
+            draft: Config::default(),
+            texture: None,
+            view: View::Canvas,
+            inspector: Inspector::Card,
+            zoom: Zoom::Fit,
+            clean: false,
+            appearance: Appearance::Dark,
+            accent: 0,
+            search: String::new(),
+            selected_theme: None,
+            history: History::default(),
+            history_step: false,
+            active: 0,
+            name: String::new(),
+            error: None,
+            pending_since: None,
+            inflight: false,
+            online: false,
+            save_next: false,
+            smoke,
+            screenshot_sent: false,
+            smoke_page: 0,
+            smoke_revision: None,
+            confirm_start: false,
+            wallpaper: None,
+            crop_start: None,
+            #[cfg(windows)]
+            lhm_gpu_entry: None,
+        }
+    }
     fn send(&mut self, r: Request) -> bool {
         if self.tx.try_send(Job::Request(r)).is_ok() {
             true
@@ -138,6 +166,15 @@ impl App {
             match r {
                 Output::Status(s) => {
                     if !self.inflight && self.pending_since.is_none() {
+                        if self
+                            .state
+                            .as_ref()
+                            .is_none_or(|old| old.instance != s.instance)
+                            || Visual::of(&self.draft) != Visual::of(&s.config)
+                        {
+                            self.history = History::default();
+                            self.selected_theme = None;
+                        }
                         self.draft = s.config.clone();
                     }
                     self.state = Some(*s);
@@ -234,23 +271,22 @@ impl App {
         }
     }
     fn preview(&mut self, ui: &mut egui::Ui) {
-        let available = ui.available_width().max(1.);
-        let fit = available / WIDTH as f32;
-        let size = if self.native_pixels {
-            fit.min(1.0 / ui.ctx().pixels_per_point())
-        } else {
-            fit
-        };
+        let size = self.zoom.scale(
+            (ui.available_width() - 18.).max(1.),
+            ui.ctx().pixels_per_point(),
+        );
+        let available = ui.available_width().max(size * WIDTH as f32 + 18.);
 
         let (region, resp) = ui.allocate_exact_size(
-            Vec2::new(available, size * HEIGHT as f32),
+            Vec2::new(available, size * HEIGHT as f32 + 18.),
             egui::Sense::hover(),
         );
         let r = egui::Rect::from_center_size(
             region.center(),
             Vec2::new(size * WIDTH as f32, size * HEIGHT as f32),
         );
-        let painter = ui.painter_at(r);
+        let painter = ui.painter_at(region);
+        painter.rect_filled(r.expand(8.), 10., Color32::from_rgb(6, 7, 10));
         if let Some(t) = &self.texture {
             painter.image(
                 t.id(),
@@ -258,7 +294,7 @@ impl App {
                 egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
                 Color32::WHITE,
             );
-            if self.tab == Tab::Layout && self.online {
+            if !self.clean && self.online {
                 if ui.rect_contains_pointer(r)
                     || egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
                 {
@@ -320,6 +356,7 @@ impl App {
                     }
                     if tile.clicked() {
                         self.active = i;
+                        self.inspector = Inspector::Card;
                     }
                     let released = ui
                         .input(|input| input.pointer.button_released(egui::PointerButton::Primary));
@@ -349,72 +386,16 @@ impl App {
             );
         }
     }
-    fn layout(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|u| {
-            for p in self.draft.presets.clone() {
-                let scope = if p.visual.is_some() {
-                    "恢复卡片、背景、动效和画面方向"
-                } else {
-                    "仅恢复卡片布局，保留当前背景和画面方向"
-                };
-                if u.button(&p.name).on_hover_text(scope).clicked() {
-                    p.apply(&mut self.draft);
-                    self.active = 0;
-                }
-            }
-            u.separator();
-            u.add(
-                egui::TextEdit::singleline(&mut self.name)
-                    .hint_text("新预设名")
-                    .desired_width(105.),
-            );
-            if u.button("存为视觉预设").clicked() {
-                let name = self.name.trim();
-                if !name.is_empty() {
-                    let v = Preset::capture(name.into(), &self.draft);
-                    if let Some(p) = self.draft.presets.iter_mut().find(|p| p.name == name) {
-                        *p = v;
-                    } else if self.draft.presets.len() < 12 {
-                        self.draft.presets.push(v);
-                    }
-                    self.name.clear();
-                }
-            }
-            egui::ComboBox::from_id_salt("remove-preset")
-                .selected_text("删除预设…")
-                .show_ui(u, |u| {
-                    for (i, p) in self.draft.presets.clone().into_iter().enumerate() {
-                        if u.selectable_label(false, p.name).clicked() {
-                            self.draft.presets.remove(i);
-                            u.close();
-                        }
-                    }
-                });
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|u| {
-            let n = self.draft.cards.len();
-            for (i, c) in self.draft.cards.iter().enumerate() {
-                if u.selectable_label(i == self.active, c.metric.label())
-                    .clicked()
-                {
-                    self.active = i;
-                }
-            }
-            if n < 9 {
-                let mut next = self.draft.cards.clone();
-                next.push(Card::metric(Metric::Cpu));
-                if u.add_enabled(layout(&next).1 <= 4, egui::Button::new("+"))
-                    .on_disabled_hover_text("当前布局已满四行")
-                    .clicked()
-                {
-                    self.draft.cards = next;
-                    self.active = n;
-                }
-            }
-        });
+    fn card_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading(
+            self.draft
+                .cards
+                .get(self.active)
+                .map_or("组件", |c| c.metric.label()),
+        );
+        ui.small("组件宽度、显示数据与颜色");
         self.active = self.active.min(self.draft.cards.len().saturating_sub(1));
-        ui.horizontal(|u| {
+        ui.horizontal_wrapped(|u| {
             let n = self.draft.cards.len();
             for (to, label) in [
                 (self.active.checked_sub(1), "↑ 提前"),
@@ -457,7 +438,7 @@ impl App {
             }
         });
         if let Some(c) = self.draft.cards.get_mut(self.active) {
-            ui.horizontal(|u| {
+            ui.horizontal_wrapped(|u| {
                 egui::ComboBox::from_id_salt("metric")
                     .selected_text(c.metric.label())
                     .show_ui(u, |u| {
@@ -482,9 +463,13 @@ impl App {
         let b = &mut self.draft.background;
         let mut load_crop = false;
 
-        ui.horizontal(|u| {
-            u.label("本地背景图");
-            u.add(egui::TextEdit::singleline(&mut b.path).desired_width(390.));
+        ui.label("本地背景图");
+        ui.add(
+            egui::TextEdit::singleline(&mut b.path)
+                .desired_width(ui.available_width())
+                .hint_text("本地图片路径"),
+        );
+        ui.horizontal_wrapped(|u| {
             #[cfg(windows)]
             if u.button("浏览…").clicked() {
                 if let Some(p) = win::choose_image() {
@@ -518,7 +503,9 @@ impl App {
             }
         }
         if let Some((_, tex)) = self.wallpaper.as_ref().filter(|(path, _)| path == &b.path) {
-            let (area, resp) = ui.allocate_exact_size(tex.size_vec2(), egui::Sense::drag());
+            let size = tex.size_vec2();
+            let scale = (ui.available_width() / size.x).min(1.);
+            let (area, resp) = ui.allocate_exact_size(size * scale, egui::Sense::drag());
             let painter = ui.painter_at(area);
             let canvas = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.));
             painter.image(tex.id(), area, canvas, Color32::WHITE);
@@ -552,40 +539,44 @@ impl App {
             u.add(egui::Slider::new(&mut b.blur, 0..=20).text("模糊"));
             u.add(egui::Slider::new(&mut b.dim, 0..=90).text("压暗 %"));
         });
-        ui.horizontal_wrapped(|u| {
-            u.label("裁切（万分比）");
-            u.add(
-                egui::DragValue::new(&mut b.crop[0])
-                    .prefix("X ")
-                    .range(0..=9999)
-                    .speed(25),
-            );
-            u.add(
-                egui::DragValue::new(&mut b.crop[1])
-                    .prefix("Y ")
-                    .range(0..=9999)
-                    .speed(25),
-            );
-            let max_w = 10000 - b.crop[0];
-            let max_h = 10000 - b.crop[1];
-            b.crop[2] = b.crop[2].min(max_w);
-            b.crop[3] = b.crop[3].min(max_h);
-            u.add(
-                egui::DragValue::new(&mut b.crop[2])
-                    .prefix("W ")
-                    .range(1..=max_w)
-                    .speed(25),
-            );
-            u.add(
-                egui::DragValue::new(&mut b.crop[3])
-                    .prefix("H ")
-                    .range(1..=max_h)
-                    .speed(25),
-            );
-            if u.button("重置裁切").clicked() {
-                b.crop = [0, 0, 10000, 10000];
-            }
+        egui::CollapsingHeader::new("精确裁切").show(ui, |ui| {
+            ui.horizontal_wrapped(|u| {
+                u.label("裁切（万分比）");
+                u.add(
+                    egui::DragValue::new(&mut b.crop[0])
+                        .prefix("X ")
+                        .range(0..=9999)
+                        .speed(25),
+                );
+                u.add(
+                    egui::DragValue::new(&mut b.crop[1])
+                        .prefix("Y ")
+                        .range(0..=9999)
+                        .speed(25),
+                );
+                let max_w = 10000 - b.crop[0];
+                let max_h = 10000 - b.crop[1];
+                b.crop[2] = b.crop[2].min(max_w);
+                b.crop[3] = b.crop[3].min(max_h);
+                u.add(
+                    egui::DragValue::new(&mut b.crop[2])
+                        .prefix("W ")
+                        .range(1..=max_w)
+                        .speed(25),
+                );
+                u.add(
+                    egui::DragValue::new(&mut b.crop[3])
+                        .prefix("H ")
+                        .range(1..=max_h)
+                        .speed(25),
+                );
+                if u.button("重置裁切").clicked() {
+                    b.crop = [0, 0, 10000, 10000];
+                }
+            });
         });
+        ui.separator();
+        ui.label("动效");
         ui.horizontal_wrapped(|u| {
             egui::ComboBox::from_id_salt("effect")
                 .selected_text(effect(b.effect))
@@ -600,7 +591,7 @@ impl App {
             u.checkbox(&mut b.pause_fullscreen, "全屏时暂停动效");
         });
     }
-    fn device(&mut self, ui: &mut egui::Ui) {
+    fn device(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal_wrapped(|u| {
             u.add(egui::Slider::new(&mut self.draft.display.fps, 1..=5).text("静态 FPS"));
             u.checkbox(&mut self.draft.display.dirty_check, "跳过相同帧");
@@ -766,10 +757,10 @@ impl App {
                     ] {
                         u.label(a);
                         let (label, color) = match level {
-                            CheckLevel::Pending => ("未检查", Color32::GRAY),
-                            CheckLevel::Ready => ("通过", Color32::LIGHT_GREEN),
-                            CheckLevel::Attention => ("需核对", Color32::YELLOW),
-                            CheckLevel::Blocked => ("阻塞", Color32::LIGHT_RED),
+                            CheckLevel::Pending => ("未检查", paint.secondary),
+                            CheckLevel::Ready => ("通过", paint.success),
+                            CheckLevel::Attention => ("需核对", paint.warning),
+                            CheckLevel::Blocked => ("阻塞", paint.error),
                         };
                         u.colored_label(color, format!("● {label}"));
                         u.add(egui::Label::new(b).wrap());
@@ -815,97 +806,146 @@ impl App {
         }
     }
 }
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+impl App {
+    fn draw_workspace(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
         let before = self.draft.clone();
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.add_space(5.);
-            ui.horizontal_wrapped(|u| {
-                u.label(RichText::new("VK DISPLAY").heading().strong());
-                u.label(
-                    RichText::new(if self.online {
-                        "控制台已连接"
-                    } else {
-                        "后台未连接"
-                    })
-                    .color(if self.online {
-                        Color32::LIGHT_GREEN
-                    } else {
-                        Color32::YELLOW
-                    }),
-                );
-                if self.online {
-                    u.checkbox(&mut self.native_pixels, "1:1 像素");
-                    let paused = self.state.as_ref().is_some_and(|s| s.paused);
-                    if u.button(if paused { "恢复" } else { "暂停" }).clicked() {
-                        self.send(if paused {
-                            Request::Resume
-                        } else {
-                            Request::Pause
-                        });
-                    }
-                    u.checkbox(&mut self.draft.display.flip, "180° 翻转");
-                    if u.button("立即清黑").clicked() {
-                        self.send(Request::Black);
-                    }
-                    if u.button("保存").clicked() {
-                        self.save_next = true;
-                    }
-                } else if u.button("启动模拟后台").clicked() {
-                    self.launch_mock();
-                }
-            });
-            ui.add_space(5.);
-        });
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            if let Some(s) = self.state.as_ref().filter(|_| self.online) {
-                ui.horizontal_wrapped(|u| {
-                    u.label(&s.device);
-                    u.label(format!("推帧 {:.1} FPS", s.effective_fps));
-                    u.label(s.working_set.map_or_else(
-                        || "工作集 --".into(),
-                        |n| format!("工作集 {:.1} MiB", n as f64 / 1_048_576.),
-                    ));
-                    u.label(
-                        s.cpu
-                            .map_or_else(|| "CPU --".into(), |n| format!("CPU {n:.2}%")),
+        let dark = match self.appearance {
+            Appearance::Dark => true,
+            Appearance::Light => false,
+            Appearance::System => ctx.system_theme() != Some(egui::Theme::Light),
+        };
+        let paint = Paint::from(dark, self.accent);
+        let before_style = (self.appearance, self.accent, ctx.style().visuals.dark_mode);
+        if before_style.2 != dark {
+            paint.apply(ctx, dark);
+        }
+        self.history_step = false;
+        if self.online && !ctx.wants_keyboard_input() {
+            let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+            let redo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
+            let redo_alt = egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            );
+            if ctx.input_mut(|i| i.consume_shortcut(&redo) || i.consume_shortcut(&redo_alt)) {
+                self.step_history(true);
+            } else if ctx.input_mut(|i| i.consume_shortcut(&undo)) {
+                self.step_history(false);
+            }
+        }
+        egui::TopBottomPanel::top("studio-title")
+            .frame(paint.panel(paint.inspector, 9))
+            .show(ctx, |ui| {
+                ui.horizontal(|u| {
+                    let (r, _) = u.allocate_exact_size(egui::vec2(24., 24.), egui::Sense::hover());
+                    u.painter().rect_filled(r, 6., paint.blue);
+                    let glyph = egui::Rect::from_center_size(
+                        r.center() - egui::vec2(0., 1.),
+                        egui::vec2(13., 8.),
                     );
-                    u.label(if s.persisted {
-                        "配置已保存"
-                    } else {
-                        "配置待保存"
+                    let ink = egui::Stroke::new(1.35_f32, Color32::WHITE);
+                    u.painter()
+                        .rect_stroke(glyph, 1., ink, egui::StrokeKind::Inside);
+                    u.painter().hline(
+                        (r.center().x - 3.)..=(r.center().x + 3.),
+                        r.center().y + 5.,
+                        ink,
+                    );
+                    u.label(RichText::new("VK Display Studio").strong());
+                    u.label(eyebrow("STUDIO 2.0", paint));
+                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                        if !self.online && u.button("启动模拟后台").clicked() {
+                            self.launch_mock();
+                        }
+                        u.menu_button("应用外观", |u| {
+                            for (option, text) in [
+                                (Appearance::System, "跟随系统"),
+                                (Appearance::Light, "浅色"),
+                                (Appearance::Dark, "深色"),
+                            ] {
+                                if u.selectable_value(&mut self.appearance, option, text)
+                                    .clicked()
+                                {
+                                    u.close();
+                                }
+                            }
+                            u.separator();
+                            u.label("应用强调色");
+                            u.horizontal_wrapped(|u| {
+                                for (i, (name, [r, g, b])) in
+                                    workspace::ACCENTS.into_iter().enumerate()
+                                {
+                                    let color = Color32::from_rgb(r, g, b);
+                                    if u.add(
+                                        egui::Button::new(
+                                            RichText::new(name).color(Color32::WHITE),
+                                        )
+                                        .fill(color)
+                                        .selected(self.accent == i),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.accent = i;
+                                        u.close();
+                                    }
+                                }
+                            });
+                        });
                     });
                 });
-                if let Some(d) = &s.diagnostic {
-                    ui.colored_label(Color32::YELLOW, d);
-                }
-            }
-            if let Some(e) = &self.error {
-                ui.colored_label(Color32::from_rgb(252, 147, 120), e);
-            }
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.preview(ui);
-                ui.add_space(8.);
-                ui.horizontal(|u| {
-                    u.selectable_value(&mut self.tab, Tab::Layout, "卡片与布局");
-                    u.selectable_value(&mut self.tab, Tab::Visual, "背景与视觉");
-                    u.selectable_value(&mut self.tab, Tab::Device, "设备与自检");
-                });
-                ui.separator();
-                if self.online {
-                    match self.tab {
-                        Tab::Layout => self.layout(ui),
-                        Tab::Visual => self.visual(ui),
-                        Tab::Device => self.device(ui),
-                    }
-                } else {
-                    ui.label("预览来自后台的共享内存。可以先启动模拟后台，不会向 USB 写入。");
-                }
             });
-        });
+        if (self.appearance, self.accent) != (before_style.0, before_style.1) {
+            let dark = self.appearance == Appearance::Dark
+                || self.appearance == Appearance::System
+                    && ctx.system_theme() != Some(egui::Theme::Light);
+            Paint::from(dark, self.accent).apply(ctx, dark);
+        }
+        egui::TopBottomPanel::bottom("studio-output")
+            .frame(paint.panel(paint.inspector, 9))
+            .show(ctx, |u| self.output_bar(u, paint));
+        egui::SidePanel::left("studio-sidebar")
+            .resizable(false)
+            .exact_width(186.)
+            .frame(paint.panel(paint.sidebar, 12))
+            .show(ctx, |u| self.sidebar(u, paint));
+        let inspector_right = ctx.screen_rect().width() >= 1040.;
+        if self.view == View::Canvas && inspector_right && !self.clean {
+            egui::SidePanel::right("studio-inspector")
+                .resizable(false)
+                .exact_width(274.)
+                .frame(paint.panel(paint.inspector, 13))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("inspector_scroll")
+                        .show(ui, |ui| self.inspector_ui(ui, paint));
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(paint.panel(paint.canvas, 15))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("workspace_scroll", self.view))
+                    .show(ui, |ui| {
+                        self.workspace_header(ui, paint);
+                        match self.view {
+                            View::Canvas => {
+                                self.canvas(ui, paint);
+                                if !inspector_right && !self.clean {
+                                    ui.add_space(12.);
+                                    paint.group(12).show(ui, |u| self.inspector_ui(u, paint));
+                                }
+                            }
+                            View::Themes => self.themes(ui, paint),
+                            View::Device => {
+                                self.device_overview(ui, paint);
+                                if self.online {
+                                    paint.group(13).show(ui, |ui| self.device(ui, paint));
+                                }
+                            }
+                        }
+                    });
+            });
         if self.confirm_start {
             #[cfg(windows)]
             egui::Window::new("确认登录自启")
@@ -946,7 +986,19 @@ impl eframe::App for App {
             }
         }
         if before != self.draft {
-            self.pending_since = Some(Instant::now());
+            let now = Instant::now();
+            if !self.history_step && self.draft.validate().is_ok() {
+                self.history.record(
+                    Visual::of(&before),
+                    &self.draft,
+                    ctx.input(|i| i.pointer.primary_down()),
+                    now,
+                );
+            }
+            self.pending_since = Some(now);
+        }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.history.end_gesture();
         }
         if let Some(p) = &self.smoke {
             let done =
@@ -973,8 +1025,15 @@ impl eframe::App for App {
                         .iter()
                         .flat_map(|x| x.to_array())
                         .collect::<Vec<_>>();
+                    let shot = if self.smoke_page == 0 {
+                        p.clone()
+                    } else {
+                        let page = ["", "themes", "device"][self.smoke_page];
+                        let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+                        p.with_file_name(format!("{stem}-{page}.png"))
+                    };
                     if let Err(e) = image::save_buffer(
-                        p,
+                        shot,
                         &bytes,
                         image.width() as u32,
                         image.height() as u32,
@@ -982,13 +1041,27 @@ impl eframe::App for App {
                     ) {
                         eprintln!("{e}");
                     }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.smoke_page += 1;
+                    if self.smoke_page == View::ALL.len() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.view = View::ALL[self.smoke_page];
+                        self.screenshot_sent = false;
+                        ctx.request_repaint();
+                    }
+                    break;
                 }
             }
         }
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.draw_workspace(ctx);
+    }
+}
+
 fn effect(x: Effect) -> &'static str {
     match x {
         Effect::Off => "关闭",
@@ -1178,6 +1251,48 @@ fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_views_and_compact_inspector_fit_within_their_viewports() {
+        let (tx, _) = mpsc::sync_channel(4);
+        let (_, read) = mpsc::sync_channel(4);
+        let mut app = App::new(tx, read, PathBuf::new(), None);
+        app.online = true;
+        let ctx = egui::Context::default();
+        app.texture = Some(ctx.load_texture(
+            "mock off-device",
+            ColorImage::filled([960, 360], Color32::RED),
+            TextureOptions::NEAREST,
+        ));
+        for width in [700.0, 1220.0] {
+            for view in View::ALL {
+                app.view = view;
+                for inspector in [Inspector::Card, Inspector::Background] {
+                    app.inspector = inspector;
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 740.),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| app.draw_workspace(ctx),
+                    );
+                    assert!(out.shapes.len() > 20);
+                    let visible = out
+                        .shapes
+                        .iter()
+                        .filter(|p| p.clip_rect.is_finite())
+                        .count();
+                    assert!(
+                        visible > 18,
+                        "{view:?} should have visible surface geometry"
+                    );
+                    assert!(app.draft.validate().is_ok());
+                }
+            }
+        }
+    }
     #[test]
     fn column_guides_match_the_preview_gutters_after_flip() {
         let c = Config {

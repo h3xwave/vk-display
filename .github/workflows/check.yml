@@ -36,4 +36,12 @@ jobs:
         timeout-minutes: 2
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
-        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/release --portable --gui
+        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/release --portable --gui --evidence "${{ runner.temp }}/vk-studio-evidence"
+      - name: Keep native mock Studio screenshots
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7.0.0
+        with:
+          name: vk-studio-native-mock-screenshots
+          path: ${{ runner.temp }}/vk-studio-evidence/studio-live*.png
+          if-no-files-found: error
+          retention-days: 7
