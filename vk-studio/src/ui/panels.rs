@@ -106,25 +106,30 @@ impl App {
             }
             ui.label(eyebrow("点选图层 · 拖动调整顺序", paint));
         }
+        let w = ui.available_width();
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            paint.group(10).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    if ui.button("VK03M  /  MS9132").clicked() {
-                        self.view = View::Device;
-                    }
-                    let (label, color) = self.connection(paint);
-                    ui.horizontal(|u| {
-                        dot(u, color);
-                        u.label(RichText::new(label).size(12.));
-                    });
-                    if let Some(s) = self.state.as_ref().filter(|_| self.online) {
-                        ui.label(eyebrow("vk-daemon", paint));
-                        ui.label(s.working_set.map_or("工作集 --".into(), |n| {
-                            format!("工作集  {:.1} MiB", n as f64 / 1_048_576.0)
-                        }));
-                    }
-                });
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, 0.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    paint.group(10).show(ui, |ui| {
+                        ui.set_width((w - 22.).max(1.));
+                        if ui.button("VK03M  /  MS9132").clicked() {
+                            self.view = View::Device;
+                        }
+                        let (label, color) = self.connection(paint);
+                        ui.horizontal(|u| {
+                            dot(u, color);
+                            u.label(RichText::new(label).size(12.));
+                        });
+                        if let Some(s) = self.state.as_ref().filter(|_| self.online) {
+                            ui.label(s.working_set.map_or("工作集 --".into(), |n| {
+                                format!("工作集  {:.1} MiB", n as f64 / 1_048_576.0)
+                            }));
+                        }
+                    })
+                },
+            );
         });
     }
     pub(super) fn workspace_header(&mut self, ui: &mut egui::Ui, paint: Paint) {
@@ -330,69 +335,80 @@ impl App {
         } else {
             1
         };
-        let width = ((wall_width - 8. * (cols as f32 - 1.)) / cols as f32 - 24.).max(125.);
+        let spacing = ui.spacing().item_spacing.x;
+        let outer = ((wall_width - spacing * (cols as f32 - 1.)) / cols as f32).floor();
+        let width = (outer - 22.).max(1.);
         let mut remove = None;
         for row in results.chunks(cols) {
             ui.horizontal_top(|u| {
                 for (idx, p) in row {
-                    paint.group(10).show(u, |u| {
-                        u.set_width(width);
-                        let (r, _) =
-                            u.allocate_exact_size(egui::vec2(width, 65.), egui::Sense::hover());
-                        u.painter()
-                            .rect_filled(r, 8., Color32::from_rgb(18, 24, 37));
-                        let c = Config {
-                            cards: p.cards.clone(),
-                            ..Config::default()
-                        };
-                        let sz = r.size() / egui::vec2(WIDTH as f32, HEIGHT as f32);
-                        for (tile, card) in tiles(&c).into_iter().zip(&c.cards) {
-                            let tile = if p.visual.as_ref().is_some_and(|v| v.flip) {
-                                tile.flipped()
-                            } else {
-                                tile
-                            };
-                            let q = egui::Rect::from_min_size(
-                                r.min + egui::vec2(tile.x as f32, tile.y as f32) * sz,
-                                egui::vec2(tile.w as f32, tile.h as f32) * sz,
-                            );
-                            let [r, g, b, a] = card.border.unwrap_or(card.accent);
-                            u.painter().rect_filled(
-                                q,
-                                4.,
-                                Color32::from_rgba_unmultiplied(r, g, b, a / 3),
-                            );
-                            u.painter().rect_stroke(
-                                q,
-                                4.,
-                                egui::Stroke::new(1.0_f32, Color32::from_rgb(r, g, b)),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        u.label(RichText::new(&p.name).strong());
-                        u.label(eyebrow(
-                            if p.visual.is_some() {
-                                "视觉预设 · 布局示意"
-                            } else {
-                                "仅布局 · 保留背景"
-                            },
-                            paint,
-                        ));
-                        u.horizontal_wrapped(|u| {
-                            if u.button("应用").clicked() {
-                                p.apply(&mut self.draft);
-                                self.active = 0;
-                                self.selected_theme = Some(p.name.clone());
-                                self.view = View::Canvas;
-                            }
-                            u.menu_button("更多", |u| {
-                                if u.button("删除此预设").clicked() {
-                                    remove = Some(*idx);
-                                    u.close();
+                    u.allocate_ui_with_layout(
+                        egui::vec2(outer, 0.),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |u| {
+                            paint.group(10).show(u, |u| {
+                                u.set_width(width);
+                                let (r, _) = u.allocate_exact_size(
+                                    egui::vec2(width, 65.),
+                                    egui::Sense::hover(),
+                                );
+                                u.painter()
+                                    .rect_filled(r, 8., Color32::from_rgb(18, 24, 37));
+                                let c = Config {
+                                    cards: p.cards.clone(),
+                                    ..Config::default()
+                                };
+                                let sz = r.size() / egui::vec2(WIDTH as f32, HEIGHT as f32);
+                                for (tile, card) in tiles(&c).into_iter().zip(&c.cards) {
+                                    let tile = if p.visual.as_ref().is_some_and(|v| v.flip) {
+                                        tile.flipped()
+                                    } else {
+                                        tile
+                                    };
+                                    let q = egui::Rect::from_min_size(
+                                        r.min + egui::vec2(tile.x as f32, tile.y as f32) * sz,
+                                        egui::vec2(tile.w as f32, tile.h as f32) * sz,
+                                    );
+                                    let [r, g, b, a] = card.border.unwrap_or(card.accent);
+                                    u.painter().rect_filled(
+                                        q,
+                                        4.,
+                                        Color32::from_rgba_unmultiplied(r, g, b, a / 3),
+                                    );
+                                    u.painter().rect_stroke(
+                                        q,
+                                        4.,
+                                        egui::Stroke::new(1.0_f32, Color32::from_rgb(r, g, b)),
+                                        egui::StrokeKind::Inside,
+                                    );
                                 }
-                            });
-                        });
-                    });
+                                u.add(egui::Label::new(RichText::new(&p.name).strong()).truncate())
+                                    .on_hover_text(&p.name);
+                                u.label(eyebrow(
+                                    if p.visual.is_some() {
+                                        "视觉预设 · 布局示意"
+                                    } else {
+                                        "仅布局 · 保留背景"
+                                    },
+                                    paint,
+                                ));
+                                u.horizontal_wrapped(|u| {
+                                    if u.button("应用").clicked() {
+                                        p.apply(&mut self.draft);
+                                        self.active = 0;
+                                        self.selected_theme = Some(p.name.clone());
+                                        self.view = View::Canvas;
+                                    }
+                                    u.menu_button("更多", |u| {
+                                        if u.button("删除此预设").clicked() {
+                                            remove = Some(*idx);
+                                            u.close();
+                                        }
+                                    });
+                                });
+                            })
+                        },
+                    );
                 }
             });
         }

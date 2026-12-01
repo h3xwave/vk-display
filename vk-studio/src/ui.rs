@@ -329,8 +329,12 @@ impl App {
                             resp.id.with(("preview-card", i)),
                             egui::Sense::click_and_drag(),
                         )
-                        .on_hover_cursor(egui::CursorIcon::Grab)
-                        .on_hover_text("点选卡片；拖到另一张卡片上可调整顺序");
+                        .on_hover_cursor(egui::CursorIcon::Grab);
+                    let tile = if self.smoke.is_none() {
+                        tile.on_hover_text("点选卡片；拖到另一张卡片上可调整顺序")
+                    } else {
+                        tile
+                    };
                     if tile.drag_started_by(egui::PointerButton::Primary) {
                         egui::DragAndDrop::set_payload(
                             ui.ctx(),
@@ -447,16 +451,18 @@ impl App {
                         }
                     });
             });
-            ui.horizontal_wrapped(|u| {
-                color_override(u, "边框色", &mut c.border, c.accent);
-                color_override(u, "进度条色", &mut c.progress, c.accent);
-                color_override(u, "数值高亮色", &mut c.highlight, [242, 246, 253, 255]);
-                if u.button("恢复默认配色").clicked() {
-                    c.border = None;
-                    c.progress = None;
-                    c.highlight = None;
-                }
-            });
+            for (label, value, fallback) in [
+                ("边框色", &mut c.border, c.accent),
+                ("进度条色", &mut c.progress, c.accent),
+                ("数值高亮色", &mut c.highlight, [242, 246, 253, 255]),
+            ] {
+                ui.horizontal(|u| color_override(u, label, value, fallback));
+            }
+            if ui.button("恢复默认配色").clicked() {
+                c.border = None;
+                c.progress = None;
+                c.highlight = None;
+            }
         }
     }
     fn visual(&mut self, ui: &mut egui::Ui) {
@@ -1251,6 +1257,51 @@ fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gallery_thumbnails_stay_in_bounds_and_reflow_on_narrow_windows() {
+        use egui::Shape;
+        fn find(s: &Shape, r: &mut Vec<egui::Rect>) {
+            match s {
+                Shape::Rect(shape) if shape.fill == Color32::from_rgb(18, 24, 37) => {
+                    r.push(shape.rect)
+                }
+                Shape::Vec(children) => children.iter().for_each(|child| find(child, r)),
+                _ => {}
+            }
+        }
+        for width in [700.0, 1220.0] {
+            let (tx, _) = mpsc::sync_channel(4);
+            let (_, rx) = mpsc::sync_channel(4);
+            let mut app = App::new(tx, rx, PathBuf::new(), None);
+            app.online = true;
+            app.view = View::Themes;
+            let ctx = egui::Context::default();
+            Paint::from(true, 0).apply(&ctx, true);
+            let result = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 780.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            );
+            let mut thumbnails = Vec::new();
+            for shape in result.shapes {
+                find(&shape.shape, &mut thumbnails);
+            }
+            assert_eq!(thumbnails.len(), 3);
+            assert!(
+                thumbnails
+                    .iter()
+                    .all(|r| r.left() > 190. && r.right() < width - 5.),
+                "{thumbnails:?}"
+            );
+            assert_eq!(thumbnails[0].top(), thumbnails[1].top());
+            assert_eq!(thumbnails[0].top() == thumbnails[2].top(), width >= 1000.);
+        }
+    }
     #[test]
     fn native_views_and_compact_inspector_fit_within_their_viewports() {
         let (tx, _) = mpsc::sync_channel(4);

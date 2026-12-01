@@ -154,6 +154,14 @@ impl Paint {
         style.spacing.button_padding = Vec2::new(9., 5.);
         style.spacing.interact_size.y = 26.;
         style.spacing.slider_width = 102.;
+        let ink = if dark {
+            Color32::from_rgb(237, 238, 245)
+        } else {
+            Color32::from_rgb(31, 32, 40)
+        };
+        style.visuals.widgets.noninteractive.fg_stroke.color = ink;
+        style.visuals.widgets.inactive.fg_stroke.color = ink;
+        style.visuals.widgets.hovered.fg_stroke.color = ink;
         style.visuals.panel_fill = self.canvas;
         style.visuals.window_fill = self.inspector;
         style.visuals.selection.bg_fill = self.blue;
