@@ -163,7 +163,9 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             raw=out.read_bytes()
             assert raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw)>3000
             assert proc.poll() is None
-            print(f"native egui window rendered live preview and exited; daemon still running: PASS (PNG SHA256 {hashlib.sha256(raw).hexdigest()[:16]})")
+            with cfg.open("rb") as f:
+                assert tomllib.load(f)["cards"][0]["accent"] == [104,181,250,255]
+            print(f"native Studio edit -> IPC -> persisted revision -> rendered preview, window exit: PASS (PNG SHA256 {hashlib.sha256(raw).hexdigest()[:16]})")
         if ev and not a.daemon_only:
             (ev/"live-monitor.bmp").write_bytes((d/"restored.bmp").read_bytes())
         wait_until(lambda:not list(d.glob("preview-*.map")),limit=6)

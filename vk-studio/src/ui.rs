@@ -84,6 +84,7 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>) -> eframe::Result<()> {
                 save_next: false,
                 smoke,
                 screenshot_sent: false,
+                smoke_revision: None,
                 confirm_start: false,
                 native_pixels: true,
                 wallpaper: None,
@@ -109,6 +110,7 @@ struct App {
     save_next: bool,
     smoke: Option<PathBuf>,
     screenshot_sent: bool,
+    smoke_revision: Option<(u64, u64)>,
     confirm_start: bool,
     native_pixels: bool,
     wallpaper: Option<(String, TextureHandle)>,
@@ -697,11 +699,35 @@ impl eframe::App for App {
                     });
                 });
         }
+        const SMOKE_ACCENT: [u8; 4] = [104, 181, 250, 255];
+        // The GUI regression drives the same edit queue as a color-picker action,
+        // then waits for both the saved revision and the newly rendered frame.
+        if self.smoke.is_some() && self.texture.is_some() && self.smoke_revision.is_none() {
+            if let Some(st) = self.state.as_ref().filter(|_| self.online) {
+                if let Some(card) = self.draft.cards.first_mut() {
+                    self.smoke_revision = Some((st.revision, st.frame_no));
+                    card.accent = SMOKE_ACCENT;
+                }
+            }
+        }
         if before != self.draft {
             self.pending_since = Some(Instant::now());
         }
         if let Some(p) = &self.smoke {
-            if self.texture.is_some() && !self.screenshot_sent {
+            let done =
+                self.smoke_revision
+                    .zip(self.state.as_ref())
+                    .is_some_and(|((rev, frame), st)| {
+                        st.revision > rev
+                            && st.frame_no > frame
+                            && st.persisted
+                            && st
+                                .config
+                                .cards
+                                .first()
+                                .is_some_and(|c| c.accent == SMOKE_ACCENT)
+                    });
+            if done && !self.screenshot_sent {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 self.screenshot_sent = true;
             }
