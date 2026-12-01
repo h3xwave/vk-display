@@ -25,6 +25,7 @@ enum Job {
 }
 enum Output {
     Status(Box<State>),
+    Sensors(vk_core::ipc::SensorPage),
     Ack(Box<State>),
     Frame(Box<[u8]>),
     Bad(String),
@@ -93,6 +94,9 @@ struct App {
     accent: usize,
     search: String,
     selected_theme: Option<String>,
+    sensor_page: Option<vk_core::ipc::SensorPage>,
+    sensor_offset: usize,
+    sensor_refresh: Option<Instant>,
     theme_filter: u8,
     thumbs: Vec<(Preset, TextureHandle)>,
     history: History,
@@ -136,6 +140,9 @@ impl App {
             accent: 0,
             search: String::new(),
             selected_theme: None,
+            sensor_page: None,
+            sensor_offset: 0,
+            sensor_refresh: None,
             theme_filter: 0,
             thumbs: Vec::new(),
             history: History::default(),
@@ -169,6 +176,12 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(r) = self.read.try_recv() {
             match r {
+                Output::Sensors(v) => {
+                    if v.offset == self.sensor_offset || v.total <= self.sensor_offset {
+                        self.sensor_offset = v.offset;
+                        self.sensor_page = Some(v);
+                    }
+                }
                 Output::Status(s) => {
                     if !self.inflight && self.pending_since.is_none() {
                         if self
@@ -200,6 +213,8 @@ impl App {
                 }
                 Output::Offline => {
                     self.online = false;
+                    self.sensor_page = None;
+                    self.sensor_refresh = None;
                     self.inflight = false;
                     self.texture = None;
                 }
@@ -789,33 +804,67 @@ impl App {
                     ui.label(&s.reading.adlx);
                 }
                 ui.label(format!("媒体：{}", s.reading.media));
-                ui.collapsing("当前采集值", |u| {
-                    use std::fmt::Debug;
-                    fn row<T: Debug>(a: &str, v: Option<T>) -> String {
-                        format!(
-                            "{}: {}",
-                            a,
-                            v.map_or_else(|| "--".into(), |x| format!("{x:?}"))
-                        )
-                    }
-                    u.monospace(format!(
-                        "CPU {}   {}   {}    {}\nGPU {}   {}   {}    {}\n{}   {}   {}   {}",
-                        s.reading.cpu_name,
-                        row("CPU %", s.reading.cpu_pct),
-                        row("°C", s.reading.cpu_temp),
-                        row("W", s.reading.cpu_watts),
-                        s.reading.gpu_name,
-                        row("GPU %", s.reading.gpu_pct),
-                        row("°C", s.reading.gpu_temp),
-                        row("W", s.reading.gpu_watts),
-                        row("RAM bytes", s.reading.ram_used),
-                        row("VRAM bytes", s.reading.vram_used),
-                        row("Up B/s", s.reading.up),
-                        row("Down B/s", s.reading.down)
-                    ));
-                });
             }
         });
+        ui.add_space(12.);
+        ui.label(RichText::new("实时传感器读数").strong());
+        ui.small("上方配置决定卡片使用的数据源；HWiNFO 原始项另列。");
+        if self
+            .sensor_refresh
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+            && self.send(Request::SensorPage {
+                offset: self.sensor_offset,
+            })
+        {
+            self.sensor_refresh = Some(Instant::now());
+        }
+        let Some(page) = &self.sensor_page else {
+            ui.label("等待传感器快照…");
+            return;
+        };
+        let mut jump = None;
+        ui.horizontal(|u| {
+            let size = vk_core::ipc::SensorPage::SIZE;
+            if u.add_enabled(page.offset > 0, egui::Button::new("上一页"))
+                .clicked()
+            {
+                jump = Some(page.offset.saturating_sub(size));
+            }
+            u.label(format!(
+                "{}–{} / {}",
+                if page.total == 0 { 0 } else { page.offset + 1 },
+                page.offset + page.rows.len(),
+                page.total
+            ));
+            if u.add_enabled(
+                page.offset + page.rows.len() < page.total,
+                egui::Button::new("下一页"),
+            )
+            .clicked()
+            {
+                jump = Some(page.offset + size);
+            }
+        });
+        egui::Grid::new("raw_sensor_table")
+            .striped(true)
+            .num_columns(4)
+            .show(ui, |u| {
+                for h in ["来源", "分组", "指标", "读数"] {
+                    u.strong(h);
+                }
+                u.end_row();
+                for row in &page.rows {
+                    u.label(&row.source);
+                    u.add(egui::Label::new(&row.group).wrap());
+                    u.add(egui::Label::new(&row.name).wrap());
+                    u.monospace(format!("{} {}", row.value, row.unit));
+                    u.end_row();
+                }
+            });
+        if let Some(offset) = jump {
+            self.sensor_offset = offset;
+            self.sensor_refresh = None;
+        }
     }
 }
 impl App {
@@ -1219,6 +1268,9 @@ fn worker(
             let save = matches!(r, Request::Save);
             match ep.send(r) {
                 Ok(v) if v.ok => {
+                    if let Some(sensors) = v.sensors {
+                        notify(Output::Sensors(sensors));
+                    }
                     if let Some(s) = v.state {
                         if tx.send(Output::Ack(Box::new(s))).is_err() {
                             return;

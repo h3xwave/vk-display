@@ -158,6 +158,7 @@ impl App {
                 u.label(RichText::new(label).size(12.));
             });
             if let Some(s) = self.state.as_ref().filter(|_| self.online) {
+                ui.label(eyebrow(&daemon_cpu_label(s.cpu), paint));
                 ui.label(s.working_set.map_or("工作集 --".into(), |n| {
                     format!("工作集  {:.1} MiB", n as f64 / 1_048_576.0)
                 }));
@@ -622,7 +623,14 @@ impl App {
             }) {
                 u.label(egui::RichText::new(error).size(11.).color(paint.error));
             }
+            if let Some(s) = self.state.as_ref().filter(|_| self.online) {
+                u.add(egui::Label::new(eyebrow(&s.device, paint)).truncate())
+                    .on_hover_text(&s.device);
+            }
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                if let Some(s) = self.state.as_ref().filter(|_| self.online) {
+                    u.label(eyebrow(&daemon_cpu_label(s.cpu), paint));
+                }
                 u.label(eyebrow("VK03M · 960 × 360 · 本地共享内存", paint));
             });
         });
@@ -664,5 +672,20 @@ impl App {
                 });
             });
         });
+    }
+}
+
+fn daemon_cpu_label(cpu: Option<f32>) -> String {
+    cpu.filter(|n| n.is_finite() && *n >= 0.)
+        .map_or_else(|| "后台 CPU --".into(), |n| format!("后台 CPU {n:.2}%"))
+}
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    #[test]
+    fn daemon_cpu_only_shows_valid_samples() {
+        assert_eq!(daemon_cpu_label(Some(0.314)), "后台 CPU 0.31%");
+        assert_eq!(daemon_cpu_label(None), "后台 CPU --");
+        assert_eq!(daemon_cpu_label(Some(f32::NAN)), "后台 CPU --");
     }
 }

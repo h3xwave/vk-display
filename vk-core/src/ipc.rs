@@ -31,6 +31,9 @@ pub struct Envelope {
 pub enum Request {
     State,
     Probe,
+    SensorPage {
+        offset: usize,
+    },
     Frame,
     Update {
         instance: String,
@@ -203,12 +206,33 @@ pub struct State {
     pub effective_fps: f32,
     pub autostart: Option<bool>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SensorPage {
+    pub rows: Vec<crate::monitor::SensorRow>,
+    pub offset: usize,
+    pub total: usize,
+}
+impl SensorPage {
+    pub const SIZE: usize = 32;
+    pub fn from_rows(rows: &[crate::monitor::SensorRow], offset: usize) -> Self {
+        let total = rows.len();
+        let last = total.saturating_sub(1) / Self::SIZE * Self::SIZE;
+        let offset = (offset / Self::SIZE * Self::SIZE).min(last);
+        Self {
+            rows: rows.iter().skip(offset).take(Self::SIZE).cloned().collect(),
+            offset,
+            total,
+        }
+    }
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
     pub error: Option<String>,
     pub state: Option<State>,
     pub frame_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensors: Option<SensorPage>,
 }
 impl Response {
     pub fn ok() -> Self {
@@ -217,6 +241,7 @@ impl Response {
             error: None,
             state: None,
             frame_id: None,
+            sensors: None,
         }
     }
     pub fn err(msg: impl ToString) -> Self {
@@ -529,5 +554,27 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(read.unwrap().error, Some(expected));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod sensor_page_tests {
+    use super::*;
+    #[test]
+    fn huge_offsets_clamp_to_the_last_page() {
+        let rows = vec![
+            crate::monitor::SensorRow {
+                source: "test".into(),
+                group: String::new(),
+                name: String::new(),
+                value: "1".into(),
+                unit: String::new(),
+            };
+            65
+        ];
+        let p = SensorPage::from_rows(&rows, usize::MAX);
+        assert_eq!((p.offset, p.total, p.rows.len()), (64, 65, 1));
+        assert!(SensorPage::from_rows(&[], 99).rows.is_empty());
+        assert_eq!(SensorPage::from_rows(&rows, 35).offset, 32);
     }
 }

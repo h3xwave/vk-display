@@ -355,6 +355,14 @@ pub fn run(opts: Options) -> io::Result<()> {
             let mut state = true;
             match rq {
                 Request::State => {}
+                Request::SensorPage { offset } => {
+                    state = false;
+                    response.sensors = Some(vk_core::ipc::SensorPage::from_rows(
+                        &reading.sensor_rows,
+                        offset,
+                    ));
+                }
+
                 Request::Frame => {
                     state = false;
                     last_preview = Some(Instant::now());

@@ -110,6 +110,10 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         base=state()
         assert base["mock"] and base["reading"]["ram_total"] == 32*(1<<30)
         assert base["doctor"]["levels"] == dict.fromkeys(("usb","bulk","official","descriptor"),"pending")
+        sensors = request("sensor_page", offset=0)["sensors"]
+        assert sensors["total"] >= 12 and sensors["offset"] == 0
+        assert all(row["source"] == "演示" for row in sensors["rows"])
+        assert request("sensor_page", offset=999999)["sensors"]["offset"] == 0
         print("service discovery, mock sensor snapshot and status: PASS")
 
         config=base["config"]

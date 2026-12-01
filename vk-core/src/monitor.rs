@@ -26,6 +26,14 @@ pub struct NvmlAdapter {
     pub uuid: String,
     pub name: String,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensorRow {
+    pub source: String,
+    pub group: String,
+    pub name: String,
+    pub value: String,
+    pub unit: String,
+}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub cpu_name: String,
@@ -53,6 +61,8 @@ pub struct Reading {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nvml_adapters: Vec<NvmlAdapter>,
     pub media: String,
+    #[serde(skip)]
+    pub sensor_rows: Vec<SensorRow>,
 }
 pub trait SensorProvider {
     fn sample(&mut self) -> Reading;

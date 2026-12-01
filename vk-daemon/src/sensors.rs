@@ -2,7 +2,7 @@ use std::time::Instant;
 use sysinfo::{Networks, System};
 use vk_core::{
     config::{SensorSource, Sensors},
-    monitor::{Music, Reading, SensorProvider},
+    monitor::{Music, Reading, SensorProvider, SensorRow},
 };
 
 pub struct Basic {
@@ -72,7 +72,7 @@ impl Basic {
         if self.demo {
             let n = self.sample_no;
             self.sample_no += 1;
-            return Reading {
+            let mut r = Reading {
                 cpu_name: "演示 CPU".into(),
                 cpu_pct: Some(22 + (n % 12) as u8),
                 cpu_temp: Some(54),
@@ -102,6 +102,8 @@ impl Basic {
                 },
                 ..Reading::default()
             };
+            finish_rows(&mut r, "演示", "演示", "演示");
+            return r;
         }
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
@@ -140,12 +142,34 @@ impl Basic {
             },
             ..Reading::default()
         };
+        #[allow(unused_mut)]
+        let mut cpu_source = "未读取";
+        #[allow(unused_mut)]
+        let mut gpu_source = "未读取";
         if *source != SensorSource::Basic {
             #[cfg(windows)]
             match hwinfo::read() {
                 Ok(values) => {
                     let gpu = matches!(source, SensorSource::Auto | SensorSource::Hwinfo);
                     apply_hw(&mut r, &values, gpu);
+                    if r.cpu_temp.is_some() || r.cpu_watts.is_some() {
+                        cpu_source = "HWiNFO";
+                    }
+                    if !r.gpu_name.is_empty() {
+                        gpu_source = "HWiNFO";
+                    }
+                    r.sensor_rows = values
+                        .iter()
+                        .filter(|v| v.value.is_finite())
+                        .map(|v| SensorRow {
+                            source: "HWiNFO 原始".into(),
+                            group: clean_column(&v.group, 58),
+                            name: clean_column(&v.label, 58),
+                            unit: clean_column(&v.unit, 16),
+                            value: v.value.to_string(),
+                        })
+                        .collect();
+
                     r.hwinfo = format!(
                         "HWiNFO：{} 个可解析读数{}",
                         values.len(),
@@ -184,8 +208,12 @@ impl Basic {
                         r.nvml =
                             nvml.read_selected(cards, *complete, &sensor.nvml_gpu_uuid, &mut r);
                         r.nvml_adapters.clone_from(cards);
+                        if !r.gpu_name.is_empty() {
+                            gpu_source = "NVIDIA NVML";
+                        }
                     } else if nvml.apply(&mut r) {
                         r.hwinfo.push_str("；GPU 使用 NVIDIA NVML");
+                        gpu_source = "NVIDIA NVML";
                     }
                 } else if direct {
                     r.nvml.clone_from(&self.nvml_error);
@@ -206,6 +234,12 @@ impl Basic {
         #[cfg(windows)]
         if *source == SensorSource::Auto && sensor.lhm_port != 0 {
             r.lhm = crate::lhm::fetch_into(sensor.lhm_port, &sensor.lhm_gpu_id, &mut r);
+            if cpu_source == "未读取" && (r.cpu_temp.is_some() || r.cpu_watts.is_some()) {
+                cpu_source = "LibreHardwareMonitor";
+            }
+            if gpu_source == "未读取" && !r.gpu_name.is_empty() {
+                gpu_source = "LibreHardwareMonitor";
+            }
         }
         #[cfg(windows)]
         if *source == SensorSource::Adlx {
@@ -221,6 +255,9 @@ impl Basic {
             } else {
                 self.adlx_error.clone()
             };
+            if !r.gpu_name.is_empty() {
+                gpu_source = "AMD ADLX";
+            }
         } else {
             self.adlx = None;
             self.retry_adlx = now;
@@ -229,8 +266,50 @@ impl Basic {
         if *source == SensorSource::Adlx {
             r.adlx = "AMD ADLX 仅在 Windows 可用".into();
         }
+        finish_rows(&mut r, "系统 API", cpu_source, gpu_source);
         r
     }
+}
+#[cfg(windows)]
+fn clean_column(s: &str, n: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(n).collect()
+}
+fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
+    let mut rows = Vec::with_capacity(12 + r.sensor_rows.len());
+    let mut add = |source: &str, group: &str, name: &str, value: Option<String>, unit: &str| {
+        rows.push(SensorRow {
+            source: source.into(),
+            group: group.into(),
+            name: name.into(),
+            value: value.unwrap_or_else(|| "--".into()),
+            unit: unit.into(),
+        })
+    };
+    macro_rules! row {
+        ($source:expr,$group:expr,$name:expr,$field:ident,$unit:expr) => {
+            add(
+                $source,
+                $group,
+                $name,
+                r.$field.map(|n| n.to_string()),
+                $unit,
+            )
+        };
+    }
+    row!(system, "CPU", "使用率", cpu_pct, "%");
+    row!(cpu, "CPU", "温度", cpu_temp, "°C");
+    row!(cpu, "CPU", "功耗", cpu_watts, "W");
+    row!(gpu, "GPU", "使用率", gpu_pct, "%");
+    row!(gpu, "GPU", "温度", gpu_temp, "°C");
+    row!(gpu, "GPU", "功耗", gpu_watts, "W");
+    row!(gpu, "GPU", "已用显存", vram_used, "B");
+    row!(gpu, "GPU", "总显存", vram_total, "B");
+    row!(system, "内存", "已用", ram_used, "B");
+    row!(system, "内存", "总计", ram_total, "B");
+    row!(system, "网络", "上传", up, "B/s");
+    row!(system, "网络", "下载", down, "B/s");
+    rows.append(&mut r.sensor_rows);
+    r.sensor_rows = rows;
 }
 impl SensorProvider for Basic {
     fn sample(&mut self) -> Reading {
