@@ -1,0 +1,488 @@
+use std::time::Instant;
+use sysinfo::{Networks, System};
+use vk_core::{
+    config::SensorSource,
+    monitor::{Music, Reading, SensorProvider},
+};
+
+pub struct Basic {
+    sys: System,
+    net: Networks,
+    last: Instant,
+    sample_no: u64,
+    demo: bool,
+    cpu_name: String,
+}
+impl Basic {
+    pub fn new(demo: bool) -> Self {
+        let mut sys = System::new();
+        sys.refresh_cpu_list(sysinfo::CpuRefreshKind::everything());
+        let cpu_name = sys
+            .cpus()
+            .first()
+            .map(|p| p.brand().to_owned())
+            .unwrap_or_default();
+        Self {
+            sys,
+            net: if demo {
+                Networks::new()
+            } else {
+                Networks::new_with_refreshed_list()
+            },
+            last: Instant::now(),
+            sample_no: 0,
+            demo,
+            cpu_name,
+        }
+    }
+    pub fn sample_for(&mut self, source: SensorSource, music: bool, now: Instant) -> Reading {
+        if self.demo {
+            let n = self.sample_no;
+            self.sample_no += 1;
+            return Reading {
+                cpu_name: "演示 CPU".into(),
+                cpu_pct: Some(22 + (n % 12) as u8),
+                cpu_temp: Some(54),
+                cpu_watts: Some(47),
+                gpu_name: "演示 GPU".into(),
+                gpu_pct: Some(55 + (n % 18) as u8),
+                gpu_temp: Some(58),
+                gpu_watts: Some(137),
+                vram_used: Some(4 << 30),
+                vram_total: Some(12 << 30),
+                ram_used: Some(7 << 30),
+                ram_total: Some(32 << 30),
+                up: Some(73_216),
+                down: Some(2_400_000),
+                music: music.then(|| Music {
+                    title: "霓虹轨道 · 演示".into(),
+                    artist: "VK Display".into(),
+                    playing: true,
+                    cover: vec![],
+                }),
+                hwinfo: "模拟数据，不代表硬件".into(),
+                media: if music {
+                    "模拟曲目".into()
+                } else {
+                    "已停用".into()
+                },
+            };
+        }
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.net.refresh(true);
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        let rate = |n: u64| (n as f64 / elapsed.max(0.1)).round() as u64;
+        let (tx, rx) = self
+            .net
+            .iter()
+            .filter(|(name, _)| name.as_str() != "lo" && !name.to_lowercase().contains("loopback"))
+            .fold((0u64, 0u64), |(tx, rx), (_, n)| {
+                (
+                    tx.saturating_add(n.transmitted()),
+                    rx.saturating_add(n.received()),
+                )
+            });
+        let boot = self.sample_no == 0;
+        self.sample_no += 1;
+        let mut r = Reading {
+            cpu_name: self.cpu_name.clone(),
+            cpu_pct: (!boot).then(|| self.sys.global_cpu_usage().round().clamp(0., 100.) as u8),
+            ram_used: Some(self.sys.used_memory()),
+            ram_total: Some(self.sys.total_memory()),
+            up: (!boot).then(|| rate(tx)),
+            down: (!boot).then(|| rate(rx)),
+            hwinfo: match source {
+                SensorSource::Basic => "仅基础采集",
+                _ => "HWiNFO 不可用",
+            }
+            .into(),
+            media: if music {
+                "等待媒体采集".into()
+            } else {
+                "已停用".into()
+            },
+            ..Reading::default()
+        };
+        if source != SensorSource::Basic {
+            #[cfg(windows)]
+            match hwinfo::read() {
+                Ok(values) => {
+                    apply_hw(&mut r, &values);
+                    r.hwinfo = format!("HWiNFO：{} 个可解析读数", values.len());
+                }
+                Err(e) => r.hwinfo = e.to_string(),
+            }
+            #[cfg(not(windows))]
+            {
+                r.hwinfo = "HWiNFO 仅在 Windows 可用".into();
+            }
+        }
+        r
+    }
+}
+impl SensorProvider for Basic {
+    fn sample(&mut self) -> Reading {
+        self.sample_for(SensorSource::Auto, false, Instant::now())
+    }
+}
+
+pub fn process_health() -> (Option<u64>, Option<f64>) {
+    #[cfg(windows)]
+    {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::{
+                ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+                Threading::{GetCurrentProcess, GetProcessTimes},
+            },
+        };
+        let mut m: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+        m.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) };
+        let (mut create, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let time = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut create,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        let sec = |f: FILETIME| {
+            (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) as f64 / 10_000_000.
+        };
+        (
+            (ok != 0).then_some(m.WorkingSetSize as u64),
+            (time != 0).then(|| sec(kernel) + sec(user)),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let value = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            })
+            .map(|k| k * 1024);
+        let sec = std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|s| {
+                let (_, fields) = s.rsplit_once(')')?;
+                let f: Vec<_> = fields.split_whitespace().collect();
+                let ticks = f
+                    .get(11)?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_add(f.get(12)?.parse::<u64>().ok()?)?;
+                let units = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+                (units > 0).then_some(ticks as f64 / units as f64)
+            });
+        (value, sec)
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct HwReading {
+    group: String,
+    label: String,
+    unit: String,
+    value: f64,
+}
+
+#[cfg(any(windows, test))]
+fn apply_hw(r: &mut Reading, h: &[HwReading]) {
+    // Bind matching metrics to a single GPU group, never mix two adapters.
+    let gpu = h
+        .iter()
+        .find(|x| x.group.to_ascii_lowercase().starts_with("gpu "))
+        .map(|x| x.group.as_str());
+    if let Some(gpu) = gpu {
+        r.gpu_name = gpu.into();
+    }
+    for x in h {
+        let label = x.label.to_ascii_lowercase();
+        let group = x.group.to_ascii_lowercase();
+        let temp = x.unit.contains("°C") || x.unit.eq_ignore_ascii_case("c");
+        let watts = x.unit.eq_ignore_ascii_case("w");
+        let pct = x.unit == "%";
+        let memory_factor = match x.unit.to_ascii_lowercase().as_str() {
+            "mb" | "mib" => Some(1_048_576.),
+            "gb" | "gib" => Some(1_073_741_824.),
+            _ => None,
+        };
+        let v = x.value;
+        if !v.is_finite() {
+            continue;
+        }
+        if group.starts_with("cpu ") {
+            if temp
+                && (-30. ..=150.).contains(&v)
+                && matches!(
+                    label.as_str(),
+                    "cpu package" | "cpu (tctl/tdie)" | "cpu die (average)"
+                )
+            {
+                r.cpu_temp.get_or_insert(v.round() as i16);
+            }
+            if watts
+                && (0. ..=2000.).contains(&v)
+                && matches!(
+                    label.as_str(),
+                    "cpu package power" | "cpu package power (smu)"
+                )
+            {
+                r.cpu_watts.get_or_insert(v.round() as u16);
+            }
+        }
+        if gpu == Some(x.group.as_str()) {
+            if temp && (-30. ..=150.).contains(&v) && label == "gpu temperature" {
+                r.gpu_temp.get_or_insert(v.round() as i16);
+            }
+            if watts
+                && (0. ..=2000.).contains(&v)
+                && matches!(
+                    label.as_str(),
+                    "gpu power" | "total board power" | "gpu total board power"
+                )
+            {
+                r.gpu_watts.get_or_insert(v.round() as u16);
+            }
+            if pct
+                && (0. ..=100.).contains(&v)
+                && matches!(label.as_str(), "gpu core load" | "gpu utilization")
+            {
+                r.gpu_pct.get_or_insert(v.round() as u8);
+            }
+            if let Some(f) = memory_factor.filter(|_| (0. ..=1_000_000.).contains(&v)) {
+                if matches!(
+                    label.as_str(),
+                    "gpu memory allocated" | "gpu memory usage" | "gpu memory used"
+                ) {
+                    r.vram_used.get_or_insert((v * f) as u64);
+                }
+                if matches!(label.as_str(), "gpu memory total" | "gpu memory size") {
+                    r.vram_total.get_or_insert((v * f) as u64);
+                }
+            }
+        }
+    }
+}
+#[cfg(any(windows, test))]
+mod hwinfo {
+    use super::HwReading;
+    use std::io;
+    const MAX: usize = 16 * 1024 * 1024;
+    fn bad() -> io::Error {
+        io::Error::other("不支持或损坏的 HWiNFO 共享内存")
+    }
+    fn u32_at(d: &[u8], i: usize) -> io::Result<usize> {
+        Ok(u32::from_le_bytes(d.get(i..i + 4).ok_or_else(bad)?.try_into().unwrap()) as usize)
+    }
+    pub fn boundary(d: &[u8]) -> io::Result<usize> {
+        if d.get(..4) != Some(b"HWiS") || u32_at(d, 4)? != 2 {
+            return Err(bad());
+        }
+        let ((a, b, c), (x, y, z)) = (
+            (u32_at(d, 20)?, u32_at(d, 24)?, u32_at(d, 28)?),
+            (u32_at(d, 32)?, u32_at(d, 36)?, u32_at(d, 40)?),
+        );
+        if a < 44
+            || x < 44
+            || !(392..=1024).contains(&b)
+            || !(460..=1024).contains(&y)
+            || c > 4096
+            || z > 8192
+        {
+            return Err(bad());
+        }
+        let end = a
+            .checked_add(b.checked_mul(c).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        let e = x
+            .checked_add(y.checked_mul(z).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        if end > x || e > MAX {
+            return Err(bad());
+        }
+        Ok(e)
+    }
+    fn string(d: &[u8]) -> &str {
+        let n = d.iter().position(|v| *v == 0).unwrap_or(d.len());
+        std::str::from_utf8(&d[..n]).unwrap_or("").trim()
+    }
+    fn epoch(d: &[u8]) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(
+            d.get(12..20).ok_or_else(bad)?.try_into().unwrap(),
+        ))
+    }
+    pub fn decode(d: &[u8], now: u64) -> io::Result<Vec<HwReading>> {
+        let n = boundary(d)?;
+        if n > d.len() {
+            return Err(bad());
+        }
+        let t = epoch(d)?;
+        if t > now.saturating_add(5) || now.saturating_sub(t) > 15 {
+            return Err(io::Error::other("HWiNFO 读数已过期"));
+        }
+        let (a, b, c) = (u32_at(d, 20)?, u32_at(d, 24)?, u32_at(d, 28)?);
+        let (x, y, z) = (u32_at(d, 32)?, u32_at(d, 36)?, u32_at(d, 40)?);
+        let group = |i| {
+            if i < c {
+                let base = a + i * b;
+                string(&d[base + 264..base + 392])
+            } else {
+                ""
+            }
+        };
+        let mut out = Vec::new();
+        for row in d[x..x + y * z].chunks_exact(y) {
+            let group = group(u32_at(row, 4)?);
+            let label = string(&row[316..444]);
+            let unit = string(&row[444..460]);
+            let value = f64::from_le_bytes(row[284..292].try_into().unwrap());
+            if !group.is_empty() && !label.is_empty() && value.is_finite() {
+                out.push(HwReading {
+                    group: group.into(),
+                    label: label.into(),
+                    unit: unit.into(),
+                    value,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(windows)]
+    pub fn read() -> io::Result<Vec<HwReading>> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::Memory::{
+                FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW,
+                UnmapViewOfFile,
+            },
+        };
+        struct H(HANDLE);
+        impl Drop for H {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for View {
+            fn drop(&mut self) {
+                unsafe {
+                    UnmapViewOfFile(self.0);
+                }
+            }
+        }
+        fn map(h: HANDLE, len: usize) -> io::Result<View> {
+            let p = unsafe { MapViewOfFile(h, FILE_MAP_READ, 0, 0, len) };
+            if p.Value.is_null() {
+                Err(bad())
+            } else {
+                Ok(View(p))
+            }
+        }
+        impl View {
+            fn snapshot(&self, n: usize) -> Vec<u8> {
+                // Foreign process can update asynchronously. Copy its bytes and
+                // check the documented timestamp and header before publishing.
+                (0..n)
+                    .map(|i| unsafe { std::ptr::read_volatile(self.0.Value.cast::<u8>().add(i)) })
+                    .collect()
+            }
+        }
+        let w = "Global\\HWiNFO_SENS_SM2"
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<_>>();
+        let h = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, w.as_ptr()) };
+        if h.is_null() {
+            return Err(io::Error::other("HWiNFO 未开启共享内存或不可读取"));
+        }
+        let h = H(h);
+        let head = map(h.0, 44)?;
+        let a = head.snapshot(44);
+        let size = boundary(&a)?;
+        let full = map(h.0, size)?;
+        let data = full.snapshot(size);
+        if data.get(..44) != Some(&a) || head.snapshot(44) != a {
+            return Err(io::Error::other("HWiNFO 正更新，跳过本次采样"));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        decode(&data, now)
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn v2_snapshot_checked() {
+            let mut d = vec![0; 44 + 392 + 460];
+            d[..4].copy_from_slice(b"HWiS");
+            d[12..20].copy_from_slice(&1000u64.to_le_bytes());
+            for (i, v) in [
+                (4, 2u32),
+                (20, 44),
+                (24, 392),
+                (28, 1),
+                (32, 436),
+                (36, 460),
+                (40, 1),
+            ] {
+                d[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            d[308..315].copy_from_slice(b"GPU AMD");
+            let o = 436;
+            d[o + 316..o + 329].copy_from_slice(b"GPU Core Load");
+            d[o + 444] = b'%';
+            d[o + 284..o + 292].copy_from_slice(&43f64.to_le_bytes());
+            let list = decode(&d, 1003).unwrap();
+            assert_eq!(list.len(), 1);
+            let mut r = vk_core::monitor::Reading::default();
+            crate::sensors::apply_hw(&mut r, &list);
+            assert_eq!(r.gpu_pct, Some(43));
+            assert!(decode(&d, 1020).is_err());
+            assert!(decode(&d[..50], 1000).is_err());
+            d[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(decode(&d, 1000).is_err());
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct HealthSampler {
+    previous: Option<(Instant, f64)>,
+}
+impl HealthSampler {
+    pub fn read(&mut self, now: Instant) -> (Option<u64>, Option<f32>) {
+        let (work, total_cpu) = process_health();
+        let cpu = total_cpu.and_then(|t| {
+            let old = self.previous.replace((now, t));
+            let (at, last) = old?;
+            let processors = std::thread::available_parallelism().map_or(1, usize::from);
+            Some(
+                ((t - last).max(0.) * 100.
+                    / (now.saturating_duration_since(at).as_secs_f64().max(0.001)
+                        * processors as f64)) as f32,
+            )
+        });
+        (work, cpu)
+    }
+}

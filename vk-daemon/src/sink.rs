@@ -1,0 +1,137 @@
+use std::{
+    io,
+    sync::{Arc, Mutex, mpsc},
+    thread::JoinHandle,
+};
+use vk_core::{RGBA_BYTES, ipc::Doctor};
+#[derive(Clone, Debug)]
+pub struct Health {
+    pub desc: String,
+    pub doctor: Doctor,
+    pub count: u64,
+}
+impl Default for Health {
+    fn default() -> Self {
+        Self {
+            desc: "模拟屏（不会发送 USB）".into(),
+            doctor: Doctor {
+                usb: "模拟模式，未读真实设备".into(),
+                bulk: "模拟模式".into(),
+                official: "模拟模式".into(),
+                descriptor: "未检查".into(),
+            },
+            count: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Reqs {
+    pub pause: bool,
+    pub reconnect: bool,
+    pub probe: bool,
+    pub quit: bool,
+    pub black: bool,
+    pub clear_on_exit: bool,
+}
+pub struct Mail {
+    pub requests: Reqs,
+    pub next: Option<Vec<u8>>,
+    pub spare: Vec<u8>,
+}
+pub struct Sink {
+    pub health: Arc<Mutex<Health>>,
+    pub mail: Arc<Mutex<Mail>>,
+    signal: Option<mpsc::SyncSender<()>>,
+    worker: Option<JoinHandle<()>>,
+    pub hard: bool,
+}
+impl Sink {
+    pub fn new(hard: bool) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        if hard {
+            return Err(io::Error::other(
+                "USB 推送仅支持 Windows；Linux 可运行模拟屏",
+            ));
+        }
+        let health = Arc::new(Mutex::new(Health::default()));
+        let mail = Arc::new(Mutex::new(Mail {
+            requests: Reqs::default(),
+            next: None,
+            spare: vec![0; RGBA_BYTES],
+        }));
+        #[cfg(windows)]
+        if hard {
+            health.lock().unwrap().desc = "等待初始化设备".into();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let h = health.clone();
+            let m = mail.clone();
+            let worker = std::thread::Builder::new()
+                .name("vk-device".into())
+                .spawn(move || crate::windows_usb::production(m, h, rx))?;
+            return Ok(Self {
+                health,
+                mail,
+                signal: Some(tx),
+                worker: Some(worker),
+                hard,
+            });
+        }
+        Ok(Self {
+            health,
+            mail,
+            signal: None,
+            worker: None,
+            hard,
+        })
+    }
+    pub fn notify(&self) {
+        if let Some(s) = &self.signal {
+            let _ = s.try_send(());
+        }
+    }
+    pub fn latest(&self, rgba: &[u8]) {
+        if !self.hard {
+            self.health.lock().unwrap().count += 1;
+            return;
+        }
+        let mut q = self.mail.lock().unwrap();
+        let mut v = q
+            .next
+            .take()
+            .unwrap_or_else(|| std::mem::take(&mut q.spare));
+        if v.len() != RGBA_BYTES {
+            v.resize(RGBA_BYTES, 0);
+        }
+        v.copy_from_slice(rgba);
+        q.next = Some(v);
+        drop(q);
+        self.notify();
+    }
+    pub fn control(&self, f: impl FnOnce(&mut Reqs)) {
+        f(&mut self.mail.lock().unwrap().requests);
+        self.notify();
+    }
+    pub fn shutdown(&mut self, clear: bool) {
+        self.control(|q| {
+            q.quit = true;
+            q.clear_on_exit = clear;
+        });
+        #[cfg(windows)]
+        if let Some(h) = self.worker.take() {
+            // Give USB worker time for normal black-frame exit without preventing
+            // the UI from closing indefinitely if a driver is hung.
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !h.is_finished() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.worker.take();
+        }
+    }
+}

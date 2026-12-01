@@ -1,0 +1,291 @@
+mod shared;
+use crate::{
+    config::{Config, MAX_CONFIG, random_id},
+    monitor::Reading,
+};
+use interprocess::local_socket::{
+    GenericNamespaced, Listener, ListenerNonblockingMode, ListenerOptions, Stream, prelude::*,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+pub use shared::{FrameReader, FrameWriter};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const IO_LIMIT: usize = MAX_CONFIG * 2;
+const TIMEOUT: Duration = Duration::from_millis(650);
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Envelope {
+    pub key: String,
+    pub cmd: Request,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    State,
+    Probe,
+    Frame,
+    Update {
+        instance: String,
+        base: u64,
+        config: Box<Config>,
+    },
+    Save,
+    Pause,
+    Resume,
+    Black,
+    Reconnect,
+    Quit,
+    Autostart {
+        enable: bool,
+    },
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Doctor {
+    pub usb: String,
+    pub bulk: String,
+    pub official: String,
+    pub descriptor: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct State {
+    pub instance: String,
+    pub revision: u64,
+    pub persisted: bool,
+    pub config: Config,
+    pub reading: Reading,
+    pub device: String,
+    pub frame_no: u64,
+    pub paused: bool,
+    pub mock: bool,
+    pub diagnostic: Option<String>,
+    pub doctor: Doctor,
+    pub working_set: Option<u64>,
+    pub cpu: Option<f32>,
+    pub effective_fps: f32,
+    pub autostart: Option<bool>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub state: Option<State>,
+    pub frame_id: Option<String>,
+}
+impl Response {
+    pub fn ok() -> Self {
+        Self {
+            ok: true,
+            error: None,
+            state: None,
+            frame_id: None,
+        }
+    }
+    pub fn err(msg: impl ToString) -> Self {
+        Self {
+            ok: false,
+            error: Some(msg.to_string()),
+            ..Self::ok()
+        }
+    }
+}
+pub struct Endpoint {
+    root: PathBuf,
+    key: String,
+}
+impl Endpoint {
+    pub fn server(config: &Path) -> io::Result<(Self, Listener)> {
+        let root = config.parent().unwrap_or(Path::new("."));
+        let root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
+        let mut d = fs::DirBuilder::new();
+        d.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            d.mode(0o700);
+        }
+        d.create(root)?;
+        let p = key_path(config);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&p) {
+            Ok(mut f) => {
+                f.write_all(random_id()?.as_bytes())?;
+                f.sync_all()?;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let e = Self::client(config)?;
+        let name = e.name().to_ns_name::<GenericNamespaced>()?;
+        let listen = ListenerOptions::new().name(name).create_sync()?;
+        listen.set_nonblocking(ListenerNonblockingMode::Accept)?;
+        Ok((e, listen))
+    }
+    pub fn client(config: &Path) -> io::Result<Self> {
+        let root = config
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let p = key_path(config);
+        let md = fs::symlink_metadata(&p)?;
+        if !md.is_file() || md.len() != 32 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid IPC key file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "IPC key is not private",
+                ));
+            }
+        }
+        let key = fs::read_to_string(p)?;
+        if !valid_id(&key) {
+            return Err(io::Error::new(ErrorKind::InvalidData, "invalid IPC key"));
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            key,
+        })
+    }
+    fn name(&self) -> String {
+        format!("vk_display_ctl_{}", self.key)
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn send(&self, cmd: Request) -> io::Result<Response> {
+        let mut f = Stream::connect(self.name().to_ns_name::<GenericNamespaced>()?)?;
+        f.set_nonblocking(true)?;
+        let mut f = Deadline::new(&mut f, TIMEOUT);
+        write_packet(
+            &mut f,
+            &Envelope {
+                key: self.key.clone(),
+                cmd,
+            },
+        )?;
+        read_packet(&mut f)
+    }
+    pub fn request(&self, s: &mut Stream) -> io::Result<Request> {
+        s.set_nonblocking(true)?;
+        let v: Envelope = read_packet(&mut Deadline::new(s, Duration::from_millis(120)))?;
+        if v.key != self.key {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "IPC access denied",
+            ));
+        }
+        Ok(v.cmd)
+    }
+    pub fn reply(&self, s: &mut Stream, r: &Response) -> io::Result<()> {
+        write_packet(&mut Deadline::new(s, Duration::from_millis(120)), r)
+    }
+}
+struct Deadline<'a> {
+    inner: &'a mut Stream,
+    end: Instant,
+}
+impl<'a> Deadline<'a> {
+    fn new(inner: &'a mut Stream, duration: Duration) -> Self {
+        Self {
+            inner,
+            end: Instant::now() + duration,
+        }
+    }
+    fn transfer(
+        &mut self,
+        mut f: impl FnMut(&mut Stream) -> io::Result<usize>,
+        write: bool,
+    ) -> io::Result<usize> {
+        loop {
+            match f(self.inner) {
+                Ok(0) if write => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                other => return other,
+            }
+            if Instant::now() >= self.end {
+                return Err(io::Error::new(ErrorKind::TimedOut, "IPC timeout"));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+impl Read for Deadline<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        if b.is_empty() {
+            return Ok(0);
+        }
+        self.transfer(|s| s.read(b), false)
+    }
+}
+impl Write for Deadline<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if b.is_empty() {
+            return Ok(0);
+        }
+        self.transfer(|s| s.write(b), true)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn key_path(c: &Path) -> PathBuf {
+    c.with_extension("ipc-key")
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+fn write_packet<T: Serialize>(out: &mut impl Write, data: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(data).map_err(io::Error::other)?;
+    if bytes.len() > IO_LIMIT {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "IPC packet too large",
+        ));
+    }
+    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    out.write_all(&bytes)
+}
+fn read_packet<T: DeserializeOwned>(input: &mut impl Read) -> io::Result<T> {
+    let mut h = [0; 4];
+    input.read_exact(&mut h)?;
+    let l = u32::from_le_bytes(h) as usize;
+    if l == 0 || l > IO_LIMIT {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "bad IPC packet length",
+        ));
+    }
+    let mut bytes = vec![0; l];
+    input.read_exact(&mut bytes)?;
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn declared_size_must_be_bounded() {
+        assert!(read_packet::<Envelope>(&mut &u32::MAX.to_le_bytes()[..]).is_err());
+        assert!(read_packet::<Envelope>(&mut &[0; 4][..]).is_err());
+    }
+}

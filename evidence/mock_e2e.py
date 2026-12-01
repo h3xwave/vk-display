@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Drive two real processes. Linux's abstract Unix socket and file mmap are used."""
+import argparse
+import hashlib
+import json
+import mmap
+import sys
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import tomllib
+
+p = argparse.ArgumentParser()
+p.add_argument("--bin", required=True, type=Path)
+p.add_argument("--evidence", type=Path)
+p.add_argument("--gui", action="store_true")
+p.add_argument("--daemon-only", action="store_true")
+a = p.parse_args()
+bin_dir = a.bin.resolve()
+win = sys.platform == "win32"
+suffix = ".exe" if win else ""
+daemon, studio = bin_dir / ("vk-daemon"+suffix), bin_dir / ("vk-studio"+suffix)
+ev = a.evidence.resolve() if a.evidence else None
+if ev:
+    ev.mkdir(parents=True, exist_ok=True)
+
+with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
+    d = Path(d)
+    cfg = d / "config.toml"
+    proc = subprocess.Popen([daemon, "serve", "--demo", "--no-tray", "--config", cfg],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            result = subprocess.run([daemon,"ctl","--config",cfg,"status"],capture_output=True)
+            if result.returncode == 0:
+                break
+            if proc.poll() is not None:
+                raise RuntimeError(proc.communicate())
+            time.sleep(.04)
+        else:
+            raise RuntimeError("daemon not ready: " + result.stderr.decode())
+        # Synthetic IPC only: no TCP or USB.
+        key = cfg.with_suffix(".ipc-key").read_text()
+        path = (r"\\.\pipe" + "\\" if win else "\0") + "vk_display_ctl_" + key
+        def exact(conn, n):
+            buf = bytearray()
+            while len(buf) != n:
+                b = (conn.read if win else conn.recv)(n-len(buf))
+                if not b:
+                    raise EOFError("incomplete IPC response")
+                buf.extend(b)
+            return buf
+        def request(op, **fields):
+            if win:
+                for i in range(15):
+                    try:
+                        conn = open(path,"r+b",buffering=0)
+                        break
+                    except OSError:
+                        if i == 14:
+                            raise
+                        time.sleep(.02)
+            else:
+                conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                conn.settimeout(2.0)
+                conn.connect(path)
+            with conn:
+                obj = json.dumps({"key": key, "cmd": {"op":op, **fields}}).encode()
+                pkt = struct.pack("<I",len(obj))+obj
+                if win:
+                    while pkt:
+                        written = conn.write(pkt)
+                        assert written
+                        pkt = pkt[written:]
+                else:
+                    conn.sendall(pkt)
+                length = struct.unpack("<I", exact(conn,4))[0]
+                return json.loads(exact(conn,length))
+        def state():
+            return request("state")["state"]
+        def wait_until(check, sleep=.025, limit=5.0):
+            now=time.monotonic()
+            while time.monotonic()-now<limit:
+                val=check()
+                if val:
+                    return val
+                time.sleep(sleep)
+            raise AssertionError("condition timed out")
+        wait_until(lambda: state()["reading"]["gpu_pct"] is not None)
+        base=state()
+        assert base["mock"] and base["reading"]["ram_total"] == 32*(1<<30)
+        print("service discovery, mock sensor snapshot and status: PASS")
+
+        config=base["config"]
+        config["sensor"]["interval_ms"]=5000
+        config["cards"]=[{"metric":"music","span":2,"accent":[255,110,172,255]},
+                         {"metric":"memory","span":1,"accent":[114,228,169,255]}]
+        config["display"]["flip"]=True
+        change=time.monotonic()
+        ok=request("update",instance=base["instance"],base=base["revision"],config=config)
+        assert ok["ok"] and not ok["state"]["persisted"]
+        assert not request("update",instance=base["instance"],base=base["revision"],config=config)["ok"]
+        assert not request("update",instance="old_instance",base=ok["state"]["revision"],config=config)["ok"]
+        invalid=json.loads(json.dumps(config))
+        invalid["cards"][0]["span"]=99
+        assert not request("update",instance=base["instance"],base=ok["state"]["revision"],config=invalid)["ok"]
+        fresh=wait_until(lambda: state()["frame_no"] > base["frame_no"])
+        print(f"config hot update, stale/invalid edit rejection: PASS (new frame within {(time.monotonic()-change)*1000:.1f} ms in this sample)")
+        wait_until(lambda: cfg.exists() and state()["persisted"])
+        with cfg.open("rb") as f:
+            saved=tomllib.load(f)
+        assert saved["cards"]==config["cards"] and saved["display"]["flip"]
+        assert not list(d.glob(".vk-*.tmp"))
+        print("debounced TOML save and atomic replace: PASS")
+
+        def snap(name):
+            out=d/name
+            if not a.daemon_only:
+                subprocess.run([studio,"--config",cfg,"--snapshot",out],check=True)
+                data=out.read_bytes()
+                assert data[:2]==b"BM" and struct.unpack_from("<ii",data,18)==(960,360)
+                return data[54:]
+            frame=request("frame")
+            assert frame["ok"] and frame["frame_id"]
+            path=d/f'preview-{frame["frame_id"]}.map'
+            size=8+960*360*4
+            if win:
+                with mmap.mmap(-1,size,tagname="Local\\vk_display_fb_"+frame["frame_id"],access=mmap.ACCESS_READ) as m:
+                    data=m[:]
+            else:
+                data=path.read_bytes()
+            assert len(data)==size
+            assert (seq:=struct.unpack_from("<Q",data)[0]) != 0 and seq % 2 == 0
+            return bytes(x for i,x in enumerate(data[8:]) if i%4!=3)
+
+        before=snap("shown.bmp")
+        assert any(before)
+        assert request("pause")["state"]["paused"]
+        bstatus=request("black")
+        assert bstatus["ok"]
+        wait_until(lambda: state()["frame_no"]>bstatus["state"]["frame_no"])
+        black=snap("black.bmp")
+        assert not any(black)
+        rstatus=request("resume")
+        assert rstatus["ok"]
+        wait_until(lambda: state()["frame_no"]>rstatus["state"]["frame_no"])
+        after=snap("restored.bmp")
+        assert any(after) and before!=black
+        src="CLI from separate studio process" if not a.daemon_only else "read-only mapping"
+        print(f"shared framebuffer ({src}), pause, black, resume: PASS")
+
+        if a.gui:
+            out=(ev or d)/"studio-live.png"
+            switch=json.loads(json.dumps(config))
+            switch["display"]["flip"]=False
+            st=state()
+            assert request("update",instance=st["instance"],base=st["revision"],config=switch)["ok"]
+            subprocess.run([studio,"--config",cfg,"--smoke-screenshot",out],check=True,timeout=30)
+            raw=out.read_bytes()
+            assert raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw)>3000
+            assert proc.poll() is None
+            print(f"native egui window rendered live preview and exited; daemon still running: PASS (PNG SHA256 {hashlib.sha256(raw).hexdigest()[:16]})")
+        if ev and not a.daemon_only:
+            (ev/"live-monitor.bmp").write_bytes((d/"restored.bmp").read_bytes())
+        wait_until(lambda:not list(d.glob("preview-*.map")),limit=6)
+        assert request("quit")["ok"]
+        assert proc.wait(timeout=5)==0
+        assert not list(d.glob("preview-*.map"))
+        print("preview mapping reclaimed after inactivity; controlled daemon exit: PASS")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try: proc.wait(timeout=4)
+            except subprocess.TimeoutExpired: proc.kill();proc.wait()

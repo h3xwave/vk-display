@@ -20,3 +20,6 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace --release
+      - name: Mock daemon service and framebuffer
+        timeout-minutes: 2
+        run: python evidence/mock_e2e.py --bin target/release --daemon-only

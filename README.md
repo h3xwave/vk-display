@@ -1,6 +1,12 @@
-# vk-display · Milestone 1
+# vk-display · VK03M 监控工具
 
-面向 Windows 10 / 11 x64 的 VK03 6.2 寸副屏协议原型。此交付按 PRD 最后一段推进第一阶段，不是整个常驻监控产品。无需 Web、账号、HTTP 服务或遥测。
+面向 Windows 10 / 11 x64 的 VK03 6.2 寸副屏协议原型。M1 协议原型和 M2 常驻监控已有实现，实体屏统一验收留到后续。无需 Web、账号、HTTP 服务或遥测。
+
+## 模拟模式（默认不写 USB）
+
+- 在终端运行 `vk-daemon serve --demo`，使用确定性模拟传感器和模拟屏；不传 `--demo` 会采集当前主机的基础指标，但仍用模拟屏。
+- `vk-daemon ctl status` 查看后台、采集和设备状态；`ctl pause`、`ctl resume`、`ctl black`、`ctl quit` 控制后台；`serve --usb` 才会选真实传输，留待统一验收。
+- [M2 常驻端、数据边界与测试](evidence/M2.md)。
 
 ## 已交付
 

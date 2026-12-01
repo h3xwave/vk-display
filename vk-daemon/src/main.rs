@@ -1,4 +1,14 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![deny(unsafe_op_in_unsafe_fn)]
+mod sensors;
+mod service;
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("vk-display supports Windows and Linux simulation");
+#[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
+mod media;
+mod sink;
 use std::{env, error::Error, fs::File, io::BufWriter, path::Path, process::ExitCode};
 use vk_core::{
     FRAME_BYTES, RGBA_BYTES, Rotation, encode,
@@ -9,6 +19,21 @@ use vk_core::{
 mod windows_usb;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("serve")) {
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            System::Console::{
+                ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+            },
+        };
+        let h = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            unsafe {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
     if let Err(e) = run() {
         eprintln!("vk-daemon: {e}");
         ExitCode::FAILURE
@@ -19,6 +44,49 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     match args.next().as_deref().and_then(|x| x.to_str()) {
+        Some("serve") => {
+            let mut options = service::Options::default();
+            while let Some(x) = args.next() {
+                match x.to_str() {
+                    Some("--config") => {
+                        options.config = Some(args.next().ok_or("missing config path")?.into())
+                    }
+                    Some("--usb") => options.usb = true,
+                    Some("--demo") => options.demo = true,
+                    Some("--no-tray") => options.tray = false,
+                    _ => return Err("unknown serve option".into()),
+                }
+            }
+            service::run(options)?;
+        }
+        Some("ctl") => {
+            use vk_core::ipc::{Endpoint, Request};
+            let mut config = vk_core::config::default_path()?;
+            let mut cmd = args.next().ok_or("missing control operation")?;
+            if cmd == "--config" {
+                config = args.next().ok_or("missing config path")?.into();
+                cmd = args.next().ok_or("missing control operation")?;
+            }
+            let request = match cmd.to_str() {
+                Some("status") => Request::State,
+                Some("probe") => Request::Probe,
+                Some("pause") => Request::Pause,
+                Some("resume") => Request::Resume,
+                Some("black") => Request::Black,
+                Some("reconnect") => Request::Reconnect,
+                Some("save") => Request::Save,
+                Some("quit") => Request::Quit,
+                _ => return Err("unknown control operation".into()),
+            };
+            if args.next().is_some() {
+                return Err("unexpected extra arguments".into());
+            }
+            let r = Endpoint::client(&config)?.send(request)?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            if !r.ok {
+                return Err("control request was rejected".into());
+            }
+        }
         Some("render") => {
             let bmp = args.next().ok_or("missing output BMP")?;
             let binary = args.next().ok_or("missing output wire frame")?;
@@ -66,7 +134,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Err("actual USB test only supports Windows".into());
         }
         None | Some("--help") => println!(
-            "vk-daemon (Milestone 1)\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
+            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
         ),
         _ => return Err("unknown invocation; use --help".into()),
     }

@@ -97,7 +97,7 @@ fn inventory() -> io::Result<Inventory> {
     let raw = unsafe {
         SetupDiGetClassDevsW(null(), null(), null_mut(), DIGCF_ALLCLASSES | DIGCF_PRESENT)
     };
-    if raw == INVALID_HANDLE_VALUE as _ {
+    if raw == INVALID_HANDLE_VALUE as isize {
         return Err(io::Error::last_os_error());
     }
     let list = Pnp(raw);
@@ -366,4 +366,179 @@ pub fn light_test(secs: u64) -> io::Result<()> {
         thread::sleep(COOLDOWN);
     }
     result
+}
+
+pub fn doctor() -> vk_core::ipc::Doctor {
+    let mut q = vk_core::ipc::Doctor::default();
+    match inventory() {
+        Ok(t) => {
+            q.usb = format!(
+                "匹配父设备 {} / MI_00 {} / MI_03 {}",
+                t.parents, t.hid, t.bulk
+            );
+            q.bulk = if t.bulk == 1 && t.libusb0 == 1 {
+                "MI_03 绑定 libusb0"
+            } else {
+                "未确认唯一的 MI_03 / libusb0"
+            }
+            .into();
+            q.descriptor = if t.parents > 0 {
+                "能枚举候选设备"
+            } else {
+                "未枚举到候选设备；VID_0000&PID_0005 不能单独确认型号，请勿软件复位"
+            }
+            .into();
+        }
+        Err(e) => {
+            q.usb = format!("设备枚举失败：{e}");
+            q.bulk = "未知".into();
+            q.descriptor = "未知".into();
+        }
+    }
+    q.official = match guard() {
+        Ok(()) => "未检测到官方进程".into(),
+        Err(e) => e.to_string(),
+    };
+    q
+}
+
+pub fn production(
+    mail: std::sync::Arc<std::sync::Mutex<crate::sink::Mail>>,
+    health: std::sync::Arc<std::sync::Mutex<crate::sink::Health>>,
+    rx: std::sync::mpsc::Receiver<()>,
+) {
+    use vk_core::recovery::ReconnectGate;
+    let mut gate = ReconnectGate::default();
+    let mut panel = None;
+    let mut wire = vec![0; FRAME_BYTES];
+    let mut black = vec![0; FRAME_BYTES];
+    let mut rgb = vec![0; RGBA_BYTES];
+    let _ = encode(&rgb, &mut black, Rotation::Cw90);
+    let mut dirty = false;
+    let mut has_frame = false;
+    let mut alive_due = Instant::now();
+    let mut check_due = Instant::now();
+    let mut resend_due = Instant::now();
+    let mut last_check_ok = false;
+    let mut had_payload = false;
+    let _lock = match mutex() {
+        Ok(h) => h,
+        Err(e) => {
+            health.lock().unwrap().desc = e.to_string();
+            return;
+        }
+    };
+    loop {
+        let (q, buf) = {
+            let mut m = mail.lock().unwrap();
+            let paused = m.requests.pause;
+            let q = std::mem::replace(
+                &mut m.requests,
+                crate::sink::Reqs {
+                    pause: paused,
+                    ..Default::default()
+                },
+            );
+            (q, m.next.take())
+        };
+        if let Some(b) = buf {
+            rgb.copy_from_slice(&b);
+            mail.lock().unwrap().spare = b;
+            has_frame = true;
+            dirty = true;
+        }
+        if q.quit {
+            if q.clear_on_exit && guard().is_ok() {
+                if let Some(p) = panel.as_mut() {
+                    let _: io::Result<()> = Panel::<Usb>::frame(p, &black);
+                }
+            }
+            return;
+        }
+        let now = Instant::now();
+        if q.probe {
+            health.lock().unwrap().doctor = doctor();
+        }
+        if q.reconnect {
+            panel = None;
+            gate.lost(now);
+            had_payload = false;
+            health.lock().unwrap().desc = "正在安全重连（2.5 秒冷却）".into();
+        }
+        if now >= check_due {
+            match guard() {
+                Ok(()) => last_check_ok = true,
+                Err(e) => {
+                    last_check_ok = false;
+                    if panel.take().is_some() {
+                        gate.lost(now);
+                        had_payload = false;
+                    }
+                    health.lock().unwrap().desc = format!("已暂停：{e}");
+                }
+            }
+            check_due = now + Duration::from_millis(200);
+        }
+        if panel.is_none() && gate.allow(now, !last_check_ok) && !q.pause {
+            match Usb::open().and_then(Panel::connect) {
+                Ok(p) => {
+                    panel = Some(p);
+                    dirty = true;
+                    had_payload = false;
+                    health.lock().unwrap().desc = "设备已初始化，等待图像".into();
+                }
+                Err(e) => {
+                    gate.lost(now);
+                    health.lock().unwrap().desc = format!("等待设备／冷却：{e}");
+                }
+            }
+        }
+        if let Some(p) = panel.as_mut() {
+            let send = q.black || (has_frame && !q.pause && (dirty || now >= resend_due));
+            let mut confirmed = false;
+            let result = if send {
+                guard().and_then(|_| {
+                    if q.black {
+                        p.frame(&black)?;
+                    } else {
+                        encode(&rgb, &mut wire, Rotation::Cw90).map_err(ioerr)?;
+                        p.frame(&wire)?;
+                    }
+                    confirmed = true;
+                    Ok(())
+                })
+            } else if had_payload && now >= alive_due {
+                p.keepalive()
+            } else {
+                Ok(())
+            };
+            match result {
+                Ok(()) => {
+                    if confirmed {
+                        had_payload = true;
+                        dirty = false;
+                        resend_due = Instant::now() + Duration::from_secs(1);
+                        let mut h = health.lock().unwrap();
+                        h.count += 1;
+                        h.desc = "已发送到 MS9132".into();
+                    }
+                    if had_payload && now >= alive_due || confirmed {
+                        alive_due = Instant::now() + KEEPALIVE;
+                    }
+                }
+                Err(e) => {
+                    panel = None;
+                    gate.lost(Instant::now());
+                    had_payload = false;
+                    health.lock().unwrap().desc = format!("传输停止／冷却：{e}");
+                }
+            }
+        }
+        if matches!(
+            rx.recv_timeout(Duration::from_millis(40)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ) {
+            return;
+        }
+    }
 }

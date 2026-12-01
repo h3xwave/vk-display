@@ -1,0 +1,510 @@
+use crate::{
+    HEIGHT, WIDTH,
+    config::{Background, Config, Effect, Metric, layout},
+};
+use cosmic_text::{
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+use tiny_skia::{IntSize, Paint, Pixmap, Rect, Transform};
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Music {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    #[serde(skip)]
+    pub cover: Vec<u8>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    pub cpu_name: String,
+    pub cpu_pct: Option<u8>,
+    pub cpu_temp: Option<i16>,
+    pub cpu_watts: Option<u16>,
+    pub gpu_name: String,
+    pub gpu_pct: Option<u8>,
+    pub gpu_temp: Option<i16>,
+    pub gpu_watts: Option<u16>,
+    pub vram_used: Option<u64>,
+    pub vram_total: Option<u64>,
+    pub ram_used: Option<u64>,
+    pub ram_total: Option<u64>,
+    pub up: Option<u64>,
+    pub down: Option<u64>,
+    pub music: Option<Music>,
+    pub hwinfo: String,
+    pub media: String,
+}
+pub trait SensorProvider {
+    fn sample(&mut self) -> Reading;
+}
+fn bytes_to_gb(b: u64) -> f64 {
+    b as f64 / 1_073_741_824.0
+}
+fn bytes_label(u: Option<u64>, t: Option<u64>) -> String {
+    match (u, t) {
+        (Some(u), Some(t)) => format!("{:.1} / {:.1} GiB", bytes_to_gb(u), bytes_to_gb(t)),
+        _ => "--".into(),
+    }
+}
+fn optional<T: std::fmt::Display>(v: Option<T>, unit: &str) -> String {
+    v.map_or_else(|| "--".into(), |x| format!("{x}{unit}"))
+}
+fn stats(t: Option<i16>, w: Option<u16>) -> String {
+    format!("{}  ·  {}", optional(t, " °C"), optional(w, " W"))
+}
+fn ratio(a: Option<u64>, b: Option<u64>) -> Option<u8> {
+    a.zip(b)
+        .filter(|(_, b)| *b != 0)
+        .map(|(a, b)| ((a as f64 / b as f64 * 100.).round().clamp(0., 100.)) as u8)
+}
+fn rate(x: Option<u64>) -> String {
+    x.map_or_else(
+        || "--".into(),
+        |n| {
+            if n >= 1_048_576 {
+                format!("{:.1} MiB/s", n as f64 / 1_048_576.)
+            } else {
+                format!("{:.0} KiB/s", n as f64 / 1024.)
+            }
+        },
+    )
+}
+fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
+    match m {
+        Metric::Cpu => (
+            optional(r.cpu_pct, "%"),
+            format!("{}  |  {}", r.cpu_name, stats(r.cpu_temp, r.cpu_watts)),
+            r.cpu_pct,
+        ),
+        Metric::Gpu => (
+            optional(r.gpu_pct, "%"),
+            format!(
+                "{}  |  {}  |  {}",
+                if r.gpu_name.is_empty() {
+                    "--"
+                } else {
+                    &r.gpu_name
+                },
+                stats(r.gpu_temp, r.gpu_watts),
+                bytes_label(r.vram_used, r.vram_total)
+            ),
+            r.gpu_pct,
+        ),
+        Metric::Memory => (
+            bytes_label(r.ram_used, r.ram_total),
+            optional(ratio(r.ram_used, r.ram_total), "%"),
+            ratio(r.ram_used, r.ram_total),
+        ),
+        Metric::Network => (
+            format!("↓ {}", rate(r.down)),
+            format!("↑ {}", rate(r.up)),
+            None,
+        ),
+        Metric::Music => r.music.as_ref().map_or_else(
+            || ("无正在播放的音乐".into(), "--".into(), None),
+            |m| {
+                (
+                    m.title.clone(),
+                    format!(
+                        "{}  ·  {}",
+                        m.artist,
+                        if m.playing { "播放中" } else { "已暂停" }
+                    ),
+                    None,
+                )
+            },
+        ),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+pub fn tiles(c: &Config) -> Vec<Tile> {
+    let (entries, rows) = layout(&c.cards);
+    let col = (WIDTH as u32 - 4 * 12) / 3;
+    let row =
+        (HEIGHT as u32 - 52 - u32::from(rows.saturating_sub(1)) * 10) / u32::from(rows.max(1));
+    entries
+        .into_iter()
+        .map(|(y, x, s)| Tile {
+            x: 12 + u32::from(x) * (col + 12),
+            y: 39 + u32::from(y) * (row + 10),
+            w: u32::from(s) * col + u32::from(s - 1) * 12,
+            h: row,
+        })
+        .collect()
+}
+impl Tile {
+    pub fn flipped(self) -> Self {
+        Self {
+            x: WIDTH as u32 - self.x - self.w,
+            y: HEIGHT as u32 - self.y - self.h,
+            ..self
+        }
+    }
+}
+pub struct Renderer {
+    frame: Pixmap,
+    wallpaper: Option<Pixmap>,
+    cached: Option<Background>,
+    font: FontSystem,
+    swash: SwashCache,
+    small: Buffer,
+    medium: Buffer,
+    big: Buffer,
+    pub wallpaper_warning: Option<String>,
+}
+impl Renderer {
+    pub fn new() -> Self {
+        let mut font = FontSystem::new();
+        Self {
+            frame: Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap(),
+            wallpaper: None,
+            cached: None,
+            swash: SwashCache::new(),
+            small: Buffer::new(&mut font, Metrics::new(14., 19.)),
+            medium: Buffer::new(&mut font, Metrics::new(19., 24.)),
+            big: Buffer::new(&mut font, Metrics::new(32., 40.)),
+            font,
+            wallpaper_warning: None,
+        }
+    }
+    pub fn render(&mut self, c: &Config, r: &Reading, root: &Path, frame_no: u64) -> &[u8] {
+        if self.cached.as_ref().is_none_or(|b| {
+            b.path != c.background.path
+                || b.crop != c.background.crop
+                || b.blur != c.background.blur
+                || b.dim != c.background.dim
+        }) {
+            self.cached = Some(c.background.clone());
+            match read_wallpaper(&c.background, root) {
+                Ok(p) => {
+                    self.wallpaper = p;
+                    self.wallpaper_warning = None;
+                }
+                Err(e) => {
+                    self.wallpaper = None;
+                    self.wallpaper_warning = Some(e.to_string());
+                }
+            }
+        }
+        if let Some(b) = &self.wallpaper {
+            self.frame.data_mut().copy_from_slice(b.data());
+        } else {
+            for (y, row) in self
+                .frame
+                .data_mut()
+                .chunks_exact_mut(WIDTH * 4)
+                .enumerate()
+            {
+                for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                    p.copy_from_slice(&[
+                        11 + (x * 13 / WIDTH) as u8,
+                        17 + (y * 13 / HEIGHT) as u8,
+                        27 + ((x + y) * 21 / (WIDTH + HEIGHT)) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        effects(&mut self.frame, &c.background, frame_no);
+        self.txt(15, 9, 0, "VK / DISPLAY", 500, [211, 222, 241]);
+        self.txt(790, 9, 0, "SYSTEM MONITOR", 155, [163, 182, 210]);
+        for (card, b) in c.cards.iter().zip(tiles(c)) {
+            rect(&mut self.frame, b.x, b.y, b.w, b.h, [9, 17, 30, 218]);
+            rect(&mut self.frame, b.x, b.y, 3, b.h, card.accent);
+            let t = card.metric;
+            let (main, detail, activity) = value(t, r);
+            let art = if t == Metric::Music {
+                r.music
+                    .as_ref()
+                    .filter(|m| m.cover.len() == 48 * 48 * 4 && b.h >= 58)
+            } else {
+                None
+            };
+            if let Some(m) = art {
+                let x = b.x + b.w - 62;
+                let y = b.y + (b.h - 48) / 2;
+                for (dy, src) in m.cover.chunks_exact(48 * 4).enumerate() {
+                    let start = ((y as usize + dy) * WIDTH + x as usize) * 4;
+                    self.frame.data_mut()[start..start + 48 * 4].copy_from_slice(src);
+                }
+            }
+            let max = b.w.saturating_sub(if art.is_some() { 82 } else { 26 });
+            self.txt(b.x + 13, b.y + 6, 0, t.label(), max, [165, 184, 211]);
+            self.txt(
+                b.x + 13,
+                b.y + 23,
+                if b.h > 90 { 2 } else { 1 },
+                &main,
+                max,
+                [242, 246, 253],
+            );
+            if b.h > 64 {
+                self.txt(
+                    b.x + 13,
+                    b.y + if b.h > 90 { 63 } else { 42 },
+                    0,
+                    &detail,
+                    max,
+                    [165, 184, 211],
+                );
+            }
+            if let Some(p) = activity {
+                rect(
+                    &mut self.frame,
+                    b.x + 13,
+                    b.y + b.h - 8,
+                    max,
+                    3,
+                    [73, 94, 120, 155],
+                );
+                rect(
+                    &mut self.frame,
+                    b.x + 13,
+                    b.y + b.h - 8,
+                    max * u32::from(p) / 100,
+                    3,
+                    card.accent,
+                );
+            }
+        }
+        if c.display.flip {
+            let data = self.frame.data_mut();
+            for i in 0..WIDTH * HEIGHT / 2 {
+                for j in 0..4 {
+                    data.swap(i * 4 + j, (WIDTH * HEIGHT - 1 - i) * 4 + j);
+                }
+            }
+        }
+        self.frame.data()
+    }
+
+    fn txt(&mut self, x: u32, y: u32, s: u8, text: &str, max: u32, rgb: [u8; 3]) {
+        let buffer = match s {
+            1 => &mut self.medium,
+            2 => &mut self.big,
+            _ => &mut self.small,
+        };
+        let f = &mut self.font;
+        let attr = Attrs::new().family(Family::SansSerif).weight(if s == 2 {
+            Weight::BOLD
+        } else {
+            Weight::NORMAL
+        });
+        buffer.set_wrap(f, Wrap::None);
+        buffer.set_size(f, None, None);
+        let cleaned: String = text.chars().filter(|c| !c.is_control()).take(180).collect();
+        let measured = |buffer: &mut Buffer, font: &mut FontSystem, s: &str| {
+            buffer.set_text(font, s, &attr, Shaping::Advanced);
+            buffer.layout_runs().next().map_or(0., |r| r.line_w)
+        };
+        if measured(buffer, f, &cleaned) > max as f32 {
+            let mut ends = cleaned
+                .grapheme_indices(true)
+                .map(|(a, _)| a)
+                .collect::<Vec<_>>();
+            ends.push(cleaned.len());
+            let mut lo = 0;
+            let mut hi = ends.len() - 1;
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let s = format!("{}…", &cleaned[..ends[mid]]);
+                if measured(buffer, f, &s) <= max as f32 {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            measured(buffer, f, &format!("{}…", &cleaned[..ends[lo]]));
+        }
+        let data = self.frame.data_mut();
+        buffer.draw(
+            f,
+            &mut self.swash,
+            Color::rgb(rgb[0], rgb[1], rgb[2]),
+            |px, py, w, h, color| {
+                for dy in 0..h as i32 {
+                    for dx in 0..w as i32 {
+                        let (sx, sy) = (px + dx, py + dy);
+                        if sx < 0 || sy < 0 || sx >= max as i32 {
+                            continue;
+                        }
+                        let (a, b) = (x + sx as u32, y + sy as u32);
+                        if a < WIDTH as u32 && b < HEIGHT as u32 {
+                            let i = (b as usize * WIDTH + a as usize) * 4;
+                            let aa = u16::from(color.a());
+                            for (p, c) in
+                                data[i..i + 3]
+                                    .iter_mut()
+                                    .zip([color.r(), color.g(), color.b()])
+                            {
+                                *p = ((u16::from(c) * aa + u16::from(*p) * (255 - aa)) / 255) as u8;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
+}
+impl Default for Renderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+pub fn fonts() -> Vec<PathBuf> {
+    if let Some(w) = std::env::var_os("WINDIR") {
+        let p = PathBuf::from(w).join("Fonts");
+        return ["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "seguiemj.ttf"]
+            .map(|f| p.join(f))
+            .to_vec();
+    }
+    [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    .map(PathBuf::from)
+    .to_vec()
+}
+fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Pixmap>> {
+    if b.path.is_empty() {
+        return Ok(None);
+    }
+    let path = root.join(&b.path);
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if let Some(std::path::Component::Prefix(p)) = path.components().next() {
+            if !matches!(p.kind(), Prefix::Disk(_)) {
+                return Err(io::Error::other("背景只支持本机磁盘路径"));
+            }
+        }
+    }
+    if std::fs::metadata(&path)?.len() > 32 * 1024 * 1024 {
+        return Err(io::Error::other("背景文件最大 32 MiB"));
+    }
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let im = reader.decode().map_err(io::Error::other)?;
+    let (iw, ih) = (im.width(), im.height());
+    let [x, y, w, h] = b.crop.map(u32::from);
+    let (left, top) = (x * iw / 10000, y * ih / 10000);
+    let (w, h) = (
+        (w * iw / 10000).max(1).min(iw - left),
+        (h * ih / 10000).max(1).min(ih - top),
+    );
+    let im = im.crop_imm(left, top, w, h).resize_to_fill(
+        WIDTH as u32,
+        HEIGHT as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    let im = if b.blur == 0 {
+        im.to_rgba8()
+    } else {
+        im.blur(f32::from(b.blur)).to_rgba8()
+    };
+    let mut data = im.into_raw();
+    for p in data.chunks_exact_mut(4) {
+        let a = u32::from(p[3]);
+        for x in &mut p[..3] {
+            *x = (u32::from(*x) * a * (100 - u32::from(b.dim)) / 25500) as u8;
+        }
+        p[3] = 255;
+    }
+    Ok(Pixmap::from_vec(
+        data,
+        IntSize::from_wh(WIDTH as u32, HEIGHT as u32).unwrap(),
+    ))
+}
+fn rect(p: &mut Pixmap, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
+    let Some(rect) = Rect::from_xywh(x as f32, y as f32, w as f32, h as f32) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    p.fill_rect(rect, &paint, Transform::identity(), None);
+}
+fn effects(p: &mut Pixmap, b: &Background, n: u64) {
+    let alpha = (u16::from(b.effect_opacity) * 120 / 100) as u8;
+    let color = [100, 170, 242, alpha];
+    let motion = n * u64::from(b.effect_speed);
+    match b.effect {
+        Effect::Off => {}
+        Effect::Grid => {
+            for x in ((motion % 40) as u32..WIDTH as u32).step_by(40) {
+                rect(p, x, 0, 1, HEIGHT as u32, color);
+            }
+            for y in ((motion % 36) as u32..HEIGHT as u32).step_by(36) {
+                rect(p, 0, y, WIDTH as u32, 1, color);
+            }
+        }
+        Effect::Stars => {
+            for i in 0..72 {
+                let x = ((i * 97 + motion / 2) % WIDTH as u64) as u32;
+                let y = ((i * 149 + 41) % HEIGHT as u64) as u32;
+                rect(p, x, y, 2, 2, color);
+            }
+        }
+        Effect::Wave => {
+            for x in (0..WIDTH as u32).step_by(2) {
+                let k = (f64::from(x) * 0.012 + motion as f64 * 0.08).sin();
+                let y = (180. + 100. * k) as u32;
+                rect(p, x, y, 2, 3, color);
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn layout_and_render() {
+        let mut c = Config::default();
+        let mut r = Renderer::new();
+        let read = Reading {
+            cpu_pct: Some(33),
+            ..Reading::default()
+        };
+        let a = r.render(&c, &read, Path::new("."), 0).to_vec();
+        assert_eq!(a.len(), crate::RGBA_BYTES);
+        assert!(a.chunks_exact(4).all(|p| p[3] == 255));
+        let b = r.render(&c, &read, Path::new("."), 5);
+        assert_eq!(a, b);
+        c.display.flip = true;
+        let b = r.render(&c, &read, Path::new("."), 5);
+        assert!(a.chunks_exact(4).rev().eq(b.chunks_exact(4)));
+        assert!(
+            tiles(&c)
+                .iter()
+                .all(|b| b.x + b.w <= WIDTH as u32 && b.y + b.h <= HEIGHT as u32)
+        );
+    }
+    #[test]
+    fn background_failure_and_effect_are_explicit() {
+        let mut c = Config::default();
+        let mut renderer = Renderer::new();
+        let r = Reading::default();
+        c.background.path = "missing-wallpaper-xyz.png".into();
+        c.background.effect = Effect::Grid;
+        let a = renderer.render(&c, &r, Path::new("."), 0).to_vec();
+        assert!(renderer.wallpaper_warning.is_some());
+        assert_ne!(a, renderer.render(&c, &r, Path::new("."), 7));
+    }
+}
