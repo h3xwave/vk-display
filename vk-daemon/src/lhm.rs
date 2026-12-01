@@ -1,0 +1,386 @@
+use serde_json::Value;
+use std::{
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream},
+    time::{Duration, Instant},
+};
+use vk_core::{config::lhm_id_valid, monitor::Reading};
+
+const HEADER_LIMIT: usize = 12 * 1024;
+const BODY_LIMIT: usize = 512 * 1024;
+const TIME_LIMIT: Duration = Duration::from_millis(350);
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "LHM 读取超时"));
+    }
+    Ok(left)
+}
+
+fn content_length(header: &[u8]) -> io::Result<usize> {
+    let text = std::str::from_utf8(header).map_err(|_| invalid("LHM 响应头无效"))?;
+    let mut lines = text.split("\r\n");
+    let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
+        return Err(invalid("LHM 未返回 HTTP 200（不跟随重定向）"));
+    }
+    let mut size = None;
+    for line in lines {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| invalid("LHM 响应头无效"))?;
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || (name.eq_ignore_ascii_case("content-encoding")
+                && !value.trim().eq_ignore_ascii_case("identity"))
+        {
+            return Err(invalid("LHM 响应必须是未压缩、已知长度的 JSON"));
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let len = value.trim();
+            if size.is_some() || len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("LHM 内容长度不明确"));
+            }
+            size = len.parse::<usize>().ok();
+            if !size.is_some_and(|n| (1..=BODY_LIMIT).contains(&n)) {
+                return Err(invalid("LHM 内容长度超限"));
+            }
+        }
+    }
+    size.ok_or_else(|| invalid("LHM 未提供内容长度"))
+}
+
+fn fetch(port: u16) -> io::Result<Vec<u8>> {
+    if port == 0 {
+        return Err(invalid("LHM 未启用"));
+    }
+    let deadline = Instant::now() + TIME_LIMIT;
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let mut stream = TcpStream::connect_timeout(&addr.into(), remaining(deadline)?)?;
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
+    let request = format!(
+        "GET /data.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut bytes = Vec::with_capacity(4096);
+    let mut buffer = [0u8; 4096];
+    let mut end = None;
+    loop {
+        let want = end.map_or(buffer.len(), |n: usize| (n - bytes.len()).min(buffer.len()));
+        if want == 0 {
+            return Ok(bytes);
+        }
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let n = stream.read(&mut buffer[..want])?;
+        if n == 0 {
+            return Err(invalid("LHM 响应提前结束"));
+        }
+        let old_len = bytes.len();
+        bytes.extend_from_slice(&buffer[..n]);
+        if end.is_none() {
+            if let Some(i) = bytes[old_len.saturating_sub(3)..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                let i = i + old_len.saturating_sub(3);
+                if i > HEADER_LIMIT {
+                    return Err(invalid("LHM 响应头超限"));
+                }
+                let len = content_length(&bytes[..i])?;
+                bytes.drain(..i + 4);
+                if bytes.len() > len {
+                    return Err(invalid("LHM 响应长度不符"));
+                }
+                end = Some(len);
+            } else if bytes.len() > HEADER_LIMIT + 3 {
+                return Err(invalid("LHM 响应头超限"));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Gpu {
+    name: String,
+    load: Option<u8>,
+    temperature: Option<i16>,
+    power: Option<(u8, u16)>,
+    used: Option<u64>,
+    total: Option<u64>,
+}
+
+impl Gpu {
+    fn add(&mut self, node: &Value) {
+        let Some(v) = node["RawValue"].as_f64().filter(|n| n.is_finite()) else {
+            return;
+        };
+        let kind = node["Type"].as_str().unwrap_or_default();
+        let name = node["Text"].as_str().unwrap_or_default();
+        match (kind, name) {
+            ("Load", "GPU Core") if (0.0..=100.0).contains(&v) => {
+                self.load.get_or_insert(v.round() as u8);
+            }
+            ("Temperature", "GPU Core") if (-80.0..=160.0).contains(&v) => {
+                self.temperature.get_or_insert(v.round() as i16);
+            }
+            ("Power", _) if (0.0..=3000.0).contains(&v) => {
+                let priority = match name {
+                    "GPU Board Power" | "GPU Total Board Power" => 3,
+                    "GPU Total" => 2,
+                    "GPU Package" | "GPU Power" => 1,
+                    _ => 0,
+                };
+                if priority > 0 && self.power.is_none_or(|(p, _)| priority > p) {
+                    self.power = Some((priority, v.round() as u16));
+                }
+            }
+            ("Data", "GPU Memory Used") if (0.0..=(1u64 << 40) as f64).contains(&v) => {
+                self.used.get_or_insert(v.round() as u64);
+            }
+            ("Data", "GPU Memory Total")
+                if ((1u64 << 20) as f64..=(1u64 << 40) as f64).contains(&v) =>
+            {
+                self.total.get_or_insert(v.round() as u64);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply(self, reading: &mut Reading) -> bool {
+        let used = self
+            .used
+            .filter(|used| self.total.is_some_and(|total| *used <= total));
+        if self.load.is_none()
+            && self.temperature.is_none()
+            && self.power.is_none()
+            && used.is_none()
+            && self.total.is_none()
+        {
+            return false;
+        }
+        reading.gpu_name = self.name;
+        reading.gpu_pct = self.load;
+        reading.gpu_temp = self.temperature;
+        reading.gpu_watts = self.power.map(|(_, value)| value);
+        reading.vram_used = used;
+        reading.vram_total = self.total;
+        true
+    }
+}
+
+fn children(node: &Value) -> impl Iterator<Item = &Value> {
+    node["Children"].as_array().into_iter().flatten()
+}
+
+fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
+    if body.len() > BODY_LIMIT {
+        return "LHM 响应过大".into();
+    }
+    let Ok(tree) = serde_json::from_slice::<Value>(body) else {
+        return "LHM JSON 无效".into();
+    };
+    let mut stack = vec![&tree];
+    let mut choices = std::collections::BTreeMap::new();
+    while let Some(node) = stack.pop() {
+        stack.extend(children(node));
+        if let Some(id) = node["HardwareId"].as_str().filter(|s| lhm_id_valid(s)) {
+            if choices.insert(id, node).is_some() {
+                return "LHM 返回重复显卡 ID".into();
+            }
+        }
+    }
+    let id = if !wanted.is_empty() {
+        wanted
+    } else if choices.len() == 1 {
+        *choices.keys().next().expect("one adapter")
+    } else if choices.is_empty() {
+        return "LHM 未报告可识别的显卡".into();
+    } else {
+        let ids = choices
+            .keys()
+            .take(8)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("、");
+        return format!("LHM 检测到多张显卡，请填写一个显卡 ID：{ids}");
+    };
+    let Some(node) = choices.get(id) else {
+        return "LHM 未找到指定显卡".into();
+    };
+    let mut gpu = Gpu {
+        name: node["Text"]
+            .as_str()
+            .unwrap_or(id)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect(),
+        ..Gpu::default()
+    };
+    if gpu.name.trim().is_empty() {
+        gpu.name = id.to_owned();
+    }
+    let mut stack: Vec<_> = children(node).collect();
+    while let Some(sensor) = stack.pop() {
+        if sensor.get("HardwareId").is_some() {
+            continue;
+        }
+        stack.extend(children(sensor));
+        let same_adapter = sensor["SensorId"]
+            .as_str()
+            .is_some_and(|s| s.strip_prefix(id).is_some_and(|tail| tail.starts_with('/')));
+        if same_adapter {
+            gpu.add(sensor);
+        }
+    }
+    if gpu.apply(reading) {
+        format!("LHM GPU：{id}")
+    } else {
+        "LHM 指定显卡没有可用的读数".into()
+    }
+}
+
+pub fn fetch_into(port: u16, wanted: &str, reading: &mut Reading) -> String {
+    if !reading.gpu_name.is_empty()
+        || reading.gpu_pct.is_some()
+        || reading.gpu_temp.is_some()
+        || reading.gpu_watts.is_some()
+        || reading.vram_used.is_some()
+        || reading.vram_total.is_some()
+    {
+        return "已有更高优先级的 GPU 数据".into();
+    }
+    match fetch(port) {
+        Ok(body) => apply_body(&body, wanted, reading),
+        Err(e) => format!("LHM 本机读取失败：{e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{io::BufRead, net::TcpListener, thread};
+
+    fn sensor(id: &str, kind: &str, label: &str, value: Value) -> Value {
+        json!({"SensorId":id,"Type":kind,"Text":label,"RawValue":value})
+    }
+
+    fn fixture() -> Vec<u8> {
+        serde_json::to_vec(&json!({"Children":[
+            {"HardwareId":"/gpu-amd/0","Text":"AMD fixture","Children":[{"Children":[
+                sensor("/gpu-amd/0/load/0", "Load", "GPU Core", json!(52.0)),
+                sensor("/gpu-amd/0/temperature/0", "Temperature", "GPU Core", json!(63.0)),
+                sensor("/gpu-amd/0/power/0", "Power", "GPU Package", json!(110.0)),
+                sensor("/gpu-amd/0/power/1", "Power", "GPU Board Power", json!(148.0)),
+                sensor("/gpu-amd/0/data/0", "Data", "GPU Memory Used", json!(3u64 << 30)),
+                sensor("/gpu-amd/0/data/2", "Data", "GPU Memory Total", json!(12u64 << 30)),
+                sensor("/gpu-amd/01/load/0", "Load", "GPU Core", json!(100.0))
+            ]}]},
+            {"HardwareId":"/gpu-nvidia/0","Text":"NVIDIA fixture","Children":[
+                sensor("/gpu-nvidia/0/load/0", "Load", "GPU Core", json!(16.0)),
+                sensor("/gpu-nvidia/0/temperature/0", "Temperature", "GPU Core", Value::Null),
+                sensor("/gpu-nvidia/0/data/0", "Data", "GPU Memory Used", json!(10u64 << 30)),
+                sensor("/gpu-nvidia/0/data/2", "Data", "GPU Memory Total", json!(8u64 << 30))
+            ]}
+        ]}))
+        .unwrap()
+    }
+
+    #[test]
+    fn selects_one_exact_adapter_without_filling_gaps_from_another() {
+        let body = fixture();
+        let mut r = Reading::default();
+        assert!(apply_body(&body, "", &mut r).contains("多张显卡"));
+        assert!(r.gpu_name.is_empty());
+        assert!(apply_body(&body, "/gpu-amd/0", &mut r).contains("LHM GPU"));
+        assert_eq!(
+            (r.gpu_pct, r.gpu_temp, r.gpu_watts),
+            (Some(52), Some(63), Some(148))
+        );
+        assert_eq!((r.vram_used, r.vram_total), (Some(3 << 30), Some(12 << 30)));
+        assert!(apply_body(&body, "/gpu-nvidia/0", &mut r).contains("LHM GPU"));
+        assert_eq!((r.gpu_pct, r.gpu_temp, r.gpu_watts), (Some(16), None, None));
+        assert_eq!((r.vram_used, r.vram_total), (None, Some(8 << 30)));
+    }
+
+    #[test]
+    fn accepts_only_one_bounded_uncompressed_200_body() {
+        assert_eq!(
+            content_length(b"HTTP/1.1 200 OK\r\ncontent-length: 13").unwrap(),
+            13
+        );
+        for invalid in [
+            "HTTP/1.1 302 Found\r\nContent-Length: 2",
+            "HTTP/1.1 200 OK\r\nContent-Length: 524289",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3",
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Encoding: gzip",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked",
+            "HTTP/1.1 200 OK\r\nContent-Length: +3",
+        ] {
+            assert!(content_length(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn fetches_from_ephemeral_loopback_and_keeps_higher_priority_source() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, peer) = listener.accept().unwrap();
+            assert!(peer.ip().is_loopback());
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            let mut reader = io::BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            assert!(request.starts_with("GET /data.json HTTP/1.1\r\n"));
+            assert!(request.contains("Accept-Encoding: identity\r\n"));
+            let body = fixture();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let mut reading = Reading::default();
+        assert!(fetch_into(port, "/gpu-amd/0", &mut reading).contains("LHM GPU"));
+        assert_eq!(reading.gpu_temp, Some(63));
+        server.join().unwrap();
+        assert!(fetch_into(0, "/gpu-nvidia/0", &mut reading).contains("更高优先级"));
+        assert_eq!(reading.gpu_name, "AMD fixture");
+        assert_eq!(reading.gpu_temp, Some(63));
+    }
+
+    #[test]
+    fn slow_partial_body_fails_closed_with_a_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{")
+                .unwrap();
+            thread::sleep(Duration::from_millis(600));
+        });
+        let started = Instant::now();
+        let result = fetch(port);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(result.is_err());
+        server.join().unwrap();
+    }
+}

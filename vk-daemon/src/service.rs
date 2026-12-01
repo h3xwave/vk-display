@@ -88,7 +88,7 @@ pub fn run(opts: Options) -> io::Result<()> {
         .spawn(move || {
             let mut s = Basic::new(opts.demo);
             while let Ok((mode, music)) = rx.recv() {
-                let _ = read_tx.try_send(s.sample_for(mode, music, Instant::now()));
+                let _ = read_tx.try_send(s.sample_for(&mode, music, Instant::now()));
             }
         })?;
     let mut reading = vk_core::monitor::Reading::default();
@@ -164,7 +164,7 @@ pub fn run(opts: Options) -> io::Result<()> {
         }
         if now >= sensor_due {
             let music = cfg.cards.iter().any(|c| c.metric == Metric::Music);
-            let _ = tx.try_send((cfg.sensor.source, music));
+            let _ = tx.try_send((cfg.sensor.clone(), music));
             sensor_due = now + Duration::from_millis(u64::from(cfg.sensor.interval_ms));
             #[cfg(windows)]
             media.request(music && !opts.demo);

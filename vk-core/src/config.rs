@@ -98,12 +98,21 @@ pub enum SensorSource {
 pub struct Sensors {
     pub source: SensorSource,
     pub interval_ms: u16,
+    #[serde(skip_serializing_if = "port_disabled")]
+    pub lhm_port: u16,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lhm_gpu_id: String,
+}
+fn port_disabled(port: &u16) -> bool {
+    *port == 0
 }
 impl Default for Sensors {
     fn default() -> Self {
         Self {
             source: SensorSource::Auto,
             interval_ms: 1000,
+            lhm_port: 0,
+            lhm_gpu_id: String::new(),
         }
     }
 }
@@ -278,6 +287,9 @@ impl Config {
         {
             return Err(invalid("配置数值超出范围"));
         }
+        if !self.sensor.lhm_gpu_id.is_empty() && !lhm_id_valid(&self.sensor.lhm_gpu_id) {
+            return Err(invalid("LibreHardwareMonitor 显卡 ID 无效"));
+        }
         let valid_cards = |c: &[Card]| {
             !c.is_empty()
                 && c.len() <= 9
@@ -327,6 +339,20 @@ impl Config {
         }
         Ok(text)
     }
+}
+pub fn lhm_id_valid(id: &str) -> bool {
+    let mut parts = id.split('/');
+    parts.next() == Some("")
+        && matches!(
+            parts.next(),
+            Some("gpu-amd" | "gpu-nvidia" | "gpu-intel" | "gpu-intel-integrated")
+        )
+        && parts.next().is_some_and(|s| {
+            (1..=32).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        && parts.next().is_none()
 }
 pub fn layout(cards: &[Card]) -> (Vec<(u8, u8, u8)>, u8) {
     let (mut row, mut col) = (0, 0);
@@ -399,6 +425,25 @@ pub fn atomic_write(p: &Path, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lhm_defaults_off_and_never_accepts_an_endpoint_as_an_adapter() {
+        let mut config = Config::default();
+        assert_eq!(config.sensor.lhm_port, 0);
+        assert!(!config.to_toml().unwrap().contains("lhm_port"));
+        config.sensor.lhm_port = 8085;
+        config.sensor.lhm_gpu_id = "/gpu-intel-integrated/22".into();
+        let roundtrip: Config = toml::from_str(&config.to_toml().unwrap()).unwrap();
+        assert_eq!(roundtrip, config);
+        for invalid_id in [
+            "http://127.0.0.1/",
+            "/gpu-amd/0/../1",
+            "/gpu-amd/",
+            "/gpu-amd/含",
+        ] {
+            config.sensor.lhm_gpu_id = invalid_id.into();
+            assert!(config.validate().is_err());
+        }
+    }
     #[test]
     fn visual_preset_persists_and_applies_only_visual_fields() {
         let mut c = Config::default();

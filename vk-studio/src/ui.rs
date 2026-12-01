@@ -93,6 +93,8 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>) -> eframe::Result<()> {
                 native_pixels: true,
                 wallpaper: None,
                 crop_start: None,
+                #[cfg(windows)]
+                lhm_gpu_entry: None,
             }))
         }),
     )
@@ -119,6 +121,8 @@ struct App {
     native_pixels: bool,
     wallpaper: Option<(String, TextureHandle)>,
     crop_start: Option<egui::Pos2>,
+    #[cfg(windows)]
+    lhm_gpu_entry: Option<String>,
 }
 impl App {
     fn send(&mut self, r: Request) -> bool {
@@ -594,6 +598,42 @@ impl App {
                 self.send(Request::Quit);
             }
         });
+        #[cfg(windows)]
+        if self.draft.sensor.source == SensorSource::Auto {
+            ui.horizontal_wrapped(|u| {
+                u.label("LibreHardwareMonitor 本机备援");
+                u.add(egui::DragValue::new(&mut self.draft.sensor.lhm_port).range(0..=65535))
+                    .on_hover_text("填 LHM 已配置的本机端口；0 为关闭，不会自动启动 LHM。");
+                u.label("端口（0 = 关闭）");
+                if self.draft.sensor.lhm_port != 0 {
+                    let mut id = self
+                        .lhm_gpu_entry
+                        .clone()
+                        .unwrap_or_else(|| self.draft.sensor.lhm_gpu_id.clone());
+                    if u.add(
+                        egui::TextEdit::singleline(&mut id)
+                            .char_limit(64)
+                            .hint_text("例如 /gpu-amd/0")
+                            .desired_width(145.),
+                    )
+                    .changed()
+                    {
+                        self.lhm_gpu_entry = Some(id.clone());
+                    }
+                    let value = id.trim();
+                    let valid = value.is_empty() || vk_core::config::lhm_id_valid(value);
+                    if u.add_enabled(
+                        valid && self.lhm_gpu_entry.is_some(),
+                        egui::Button::new("应用显卡 ID"),
+                    )
+                    .clicked()
+                    {
+                        self.draft.sensor.lhm_gpu_id = value.to_owned();
+                        self.lhm_gpu_entry = None;
+                    }
+                }
+            });
+        }
         if let Some(s) = &self.state {
             let detail_width = (ui.available_width() - 190.).max(180.);
             egui::Grid::new("doctor-grid")
@@ -624,6 +664,9 @@ impl App {
                     }
                 });
             ui.label(format!("HWiNFO：{}", s.reading.hwinfo));
+            if !s.reading.lhm.is_empty() {
+                ui.label(&s.reading.lhm);
+            }
             ui.label(format!("媒体：{}", s.reading.media));
             ui.collapsing("当前采集值", |u| {
                 use std::fmt::Debug;

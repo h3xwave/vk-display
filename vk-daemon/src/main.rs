@@ -6,6 +6,8 @@ mod service;
 compile_error!("vk-display supports Windows and Linux simulation");
 #[cfg(windows)]
 mod desktop;
+#[cfg(any(windows, test))]
+mod lhm;
 #[cfg(windows)]
 mod media;
 #[cfg(any(windows, test))]

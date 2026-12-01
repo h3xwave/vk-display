@@ -1,7 +1,7 @@
 use std::time::Instant;
 use sysinfo::{Networks, System};
 use vk_core::{
-    config::SensorSource,
+    config::{SensorSource, Sensors},
     monitor::{Music, Reading, SensorProvider},
 };
 
@@ -43,7 +43,8 @@ impl Basic {
             retry_nvml: Instant::now(),
         }
     }
-    pub fn sample_for(&mut self, source: SensorSource, music: bool, now: Instant) -> Reading {
+    pub fn sample_for(&mut self, sensor: &Sensors, music: bool, now: Instant) -> Reading {
+        let source = &sensor.source;
         if self.demo {
             let n = self.sample_no;
             self.sample_no += 1;
@@ -69,6 +70,7 @@ impl Basic {
                     cover: vec![],
                 }),
                 hwinfo: "模拟数据，不代表硬件".into(),
+                lhm: String::new(),
                 media: if music {
                     "模拟曲目".into()
                 } else {
@@ -113,7 +115,7 @@ impl Basic {
             },
             ..Reading::default()
         };
-        if source != SensorSource::Basic {
+        if *source != SensorSource::Basic {
             #[cfg(windows)]
             match hwinfo::read() {
                 Ok(values) => {
@@ -128,7 +130,7 @@ impl Basic {
             }
         }
         #[cfg(windows)]
-        if source == SensorSource::Auto && r.gpu_name.is_empty() {
+        if *source == SensorSource::Auto && r.gpu_name.is_empty() {
             if self.nvml.is_none() && now >= self.retry_nvml {
                 self.retry_nvml = now + std::time::Duration::from_secs(60);
                 self.nvml = crate::nvml::Nvml::init().ok();
@@ -141,12 +143,16 @@ impl Basic {
         } else {
             self.nvml = None;
         }
+        #[cfg(windows)]
+        if *source == SensorSource::Auto && sensor.lhm_port != 0 {
+            r.lhm = crate::lhm::fetch_into(sensor.lhm_port, &sensor.lhm_gpu_id, &mut r);
+        }
         r
     }
 }
 impl SensorProvider for Basic {
     fn sample(&mut self) -> Reading {
-        self.sample_for(SensorSource::Auto, false, Instant::now())
+        self.sample_for(&Sensors::default(), false, Instant::now())
     }
 }
 

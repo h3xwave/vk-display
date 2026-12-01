@@ -39,6 +39,8 @@ pub struct Reading {
     pub down: Option<u64>,
     pub music: Option<Music>,
     pub hwinfo: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lhm: String,
     pub media: String,
 }
 pub trait SensorProvider {
