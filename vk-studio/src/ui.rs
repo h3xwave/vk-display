@@ -14,7 +14,7 @@ use vk_core::{
     HEIGHT, RGBA_BYTES, WIDTH,
     config::{Card, Config, Effect, Metric, Preset, SensorSource, layout},
     ipc::{CheckLevel, Endpoint, FrameReader, Request, State},
-    monitor::{fonts, tiles, wallpaper_thumbnail},
+    monitor::{column_guides, fonts, tiles, wallpaper_thumbnail},
 };
 enum Job {
     Request(Request),
@@ -234,16 +234,21 @@ impl App {
         }
     }
     fn preview(&mut self, ui: &mut egui::Ui) {
-        let fit = (ui.available_width() / WIDTH as f32).max(0.2);
+        let available = ui.available_width().max(1.);
+        let fit = available / WIDTH as f32;
         let size = if self.native_pixels {
             fit.min(1.0 / ui.ctx().pixels_per_point())
         } else {
             fit
         };
 
-        let (r, resp) = ui.allocate_exact_size(
-            Vec2::new(size * WIDTH as f32, size * HEIGHT as f32),
+        let (region, resp) = ui.allocate_exact_size(
+            Vec2::new(available, size * HEIGHT as f32),
             egui::Sense::hover(),
+        );
+        let r = egui::Rect::from_center_size(
+            region.center(),
+            Vec2::new(size * WIDTH as f32, size * HEIGHT as f32),
         );
         let painter = ui.painter_at(r);
         if let Some(t) = &self.texture {
@@ -254,6 +259,23 @@ impl App {
                 Color32::WHITE,
             );
             if self.tab == Tab::Layout && self.online {
+                if ui.rect_contains_pointer(r)
+                    || egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
+                {
+                    for x in column_guides() {
+                        let x = if self.draft.display.flip {
+                            WIDTH as u32 - x
+                        } else {
+                            x
+                        };
+                        let x = r.min.x + x as f32 * size;
+                        painter.vline(
+                            x,
+                            r.y_range(),
+                            egui::Stroke::new(1.0_f32, Color32::from_white_alpha(115)),
+                        );
+                    }
+                }
                 let mut dropped = None;
                 for (i, b) in tiles(&self.draft).into_iter().enumerate() {
                     let b = if self.draft.display.flip {
@@ -379,9 +401,16 @@ impl App {
                     self.active = i;
                 }
             }
-            if n < 9 && u.button("+").clicked() {
-                self.draft.cards.push(Card::metric(Metric::Cpu));
-                self.active = n;
+            if n < 9 {
+                let mut next = self.draft.cards.clone();
+                next.push(Card::metric(Metric::Cpu));
+                if u.add_enabled(layout(&next).1 <= 4, egui::Button::new("+"))
+                    .on_disabled_hover_text("当前布局已满四行")
+                    .clicked()
+                {
+                    self.draft.cards = next;
+                    self.active = n;
+                }
             }
         });
         self.active = self.active.min(self.draft.cards.len().saturating_sub(1));
@@ -408,6 +437,25 @@ impl App {
                 self.active = self.active.min(n - 2);
             }
         });
+        ui.horizontal_wrapped(|u| {
+            u.label("所选卡片宽度");
+            for span in 1..=3 {
+                let Some(card) = self.draft.cards.get(self.active) else {
+                    break;
+                };
+                let next = with_span(&self.draft.cards, self.active, span);
+                if u.add_enabled(
+                    next.is_some(),
+                    egui::Button::selectable(card.span == span, format!("{span} 栏")),
+                )
+                .on_disabled_hover_text("此宽度会超出四行布局")
+                .clicked()
+                    && let Some(next) = next
+                {
+                    self.draft.cards = next;
+                }
+            }
+        });
         if let Some(c) = self.draft.cards.get_mut(self.active) {
             ui.horizontal(|u| {
                 egui::ComboBox::from_id_salt("metric")
@@ -417,7 +465,6 @@ impl App {
                             u.selectable_value(&mut c.metric, m, m.label());
                         }
                     });
-                u.add(egui::Slider::new(&mut c.span, 1..=3).text("列宽"));
             });
             ui.horizontal_wrapped(|u| {
                 color_override(u, "边框色", &mut c.border, c.accent);
@@ -1093,6 +1140,15 @@ fn move_card(cards: &mut Vec<Card>, item: &CardDrag, to: usize) -> bool {
     *cards = next;
     true
 }
+fn with_span(cards: &[Card], index: usize, span: u8) -> Option<Vec<Card>> {
+    if !(1..=3).contains(&span) {
+        return None;
+    }
+    let mut next = cards.to_vec();
+    next.get_mut(index)?.span = span;
+    (layout(&next).1 <= 4).then_some(next)
+}
+
 fn reordered(cards: &[Card], from: usize, to: usize) -> Option<Vec<Card>> {
     if from >= cards.len() || to >= cards.len() || from == to {
         return None;
@@ -1122,6 +1178,36 @@ fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn column_guides_match_the_preview_gutters_after_flip() {
+        let c = Config {
+            cards: vec![Card::metric(Metric::Cpu); 3],
+            ..Default::default()
+        };
+        let bounds = tiles(&c);
+        let expected = [
+            (bounds[0].x + bounds[0].w + bounds[1].x) / 2,
+            (bounds[1].x + bounds[1].w + bounds[2].x) / 2,
+        ];
+        assert_eq!(column_guides(), expected);
+        let left = bounds[2].flipped();
+        let middle = bounds[1].flipped();
+        assert_eq!(WIDTH as u32 - expected[1], (left.x + left.w + middle.x) / 2);
+    }
+    #[test]
+    fn width_buttons_reject_overflow_without_mutating_the_layout() {
+        let mut cards = vec![Card::metric(Metric::Cpu); 5];
+        for card in &mut cards[1..] {
+            card.span = 2;
+        }
+        assert_eq!(layout(&cards).1, 4);
+        assert!(with_span(&cards, 0, 2).is_none());
+        assert!(with_span(&cards, 0, 3).is_none());
+        assert!(with_span(&cards, 9, 1).is_none());
+        assert_eq!(cards[0].span, 1);
+        let next = with_span(&cards, 1, 1).unwrap();
+        assert_eq!(next[1].span, 1);
+    }
     #[test]
     fn reordering_cannot_create_a_fifth_row() {
         let cards: Vec<_> = [2, 1, 2, 1, 2, 1, 2, 1]

@@ -155,17 +155,22 @@ pub struct Tile {
     pub w: u32,
     pub h: u32,
 }
+const TILE_GUTTER: u32 = 12;
+const TILE_COLUMN: u32 = (WIDTH as u32 - 4 * TILE_GUTTER) / 3;
+
+pub fn column_guides() -> [u32; 2] {
+    [1, 2].map(|i| i * (TILE_COLUMN + TILE_GUTTER) + TILE_GUTTER / 2)
+}
 pub fn tiles(c: &Config) -> Vec<Tile> {
     let (entries, rows) = layout(&c.cards);
-    let col = (WIDTH as u32 - 4 * 12) / 3;
     let row =
         (HEIGHT as u32 - 52 - u32::from(rows.saturating_sub(1)) * 10) / u32::from(rows.max(1));
     entries
         .into_iter()
         .map(|(y, x, s)| Tile {
-            x: 12 + u32::from(x) * (col + 12),
+            x: TILE_GUTTER + u32::from(x) * (TILE_COLUMN + TILE_GUTTER),
             y: 39 + u32::from(y) * (row + 10),
-            w: u32::from(s) * col + u32::from(s - 1) * 12,
+            w: u32::from(s) * TILE_COLUMN + u32::from(s - 1) * TILE_GUTTER,
             h: row,
         })
         .collect()
