@@ -21,6 +21,11 @@ pub struct Music {
     #[serde(skip)]
     pub cover: Vec<u8>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvmlAdapter {
+    pub uuid: String,
+    pub name: String,
+}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub cpu_name: String,
@@ -43,6 +48,10 @@ pub struct Reading {
     pub lhm: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub adlx: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nvml: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nvml_adapters: Vec<NvmlAdapter>,
     pub media: String,
 }
 pub trait SensorProvider {

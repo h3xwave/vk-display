@@ -17,6 +17,12 @@ pub struct Basic {
     #[cfg(windows)]
     retry_nvml: Instant,
     #[cfg(windows)]
+    nvml_error: String,
+    #[cfg(windows)]
+    nvml_catalog: (Vec<vk_core::monitor::NvmlAdapter>, bool),
+    #[cfg(windows)]
+    refresh_nvml: Instant,
+    #[cfg(windows)]
     adlx: Option<crate::adlx::Adlx>,
     #[cfg(windows)]
     retry_adlx: Instant,
@@ -47,6 +53,12 @@ impl Basic {
             nvml: None,
             #[cfg(windows)]
             retry_nvml: Instant::now(),
+            #[cfg(windows)]
+            nvml_error: String::new(),
+            #[cfg(windows)]
+            nvml_catalog: Default::default(),
+            #[cfg(windows)]
+            refresh_nvml: Instant::now(),
             #[cfg(windows)]
             adlx: None,
             #[cfg(windows)]
@@ -82,13 +94,13 @@ impl Basic {
                     cover: vec![],
                 }),
                 hwinfo: "模拟数据，不代表硬件".into(),
-                lhm: String::new(),
-                adlx: String::new(),
+
                 media: if music {
                     "模拟曲目".into()
                 } else {
                     "已停用".into()
                 },
+                ..Reading::default()
             };
         }
         self.sys.refresh_cpu_usage();
@@ -118,7 +130,6 @@ impl Basic {
             down: (!boot).then(|| rate(rx)),
             hwinfo: match source {
                 SensorSource::Basic => "仅基础采集",
-                SensorSource::Adlx => "未使用（ADLX 专用模式）",
                 _ => "HWiNFO 不可用",
             }
             .into(),
@@ -129,12 +140,21 @@ impl Basic {
             },
             ..Reading::default()
         };
-        if matches!(source, SensorSource::Auto | SensorSource::Hwinfo) {
+        if *source != SensorSource::Basic {
             #[cfg(windows)]
             match hwinfo::read() {
                 Ok(values) => {
-                    apply_hw(&mut r, &values);
-                    r.hwinfo = format!("HWiNFO：{} 个可解析读数", values.len());
+                    let gpu = matches!(source, SensorSource::Auto | SensorSource::Hwinfo);
+                    apply_hw(&mut r, &values, gpu);
+                    r.hwinfo = format!(
+                        "HWiNFO：{} 个可解析读数{}",
+                        values.len(),
+                        if gpu {
+                            ""
+                        } else {
+                            "（仅采集 CPU，不覆盖指定显卡）"
+                        }
+                    );
                 }
                 Err(e) => r.hwinfo = e.to_string(),
             }
@@ -144,18 +164,44 @@ impl Basic {
             }
         }
         #[cfg(windows)]
-        if *source == SensorSource::Auto && r.gpu_name.is_empty() {
-            if self.nvml.is_none() && now >= self.retry_nvml {
-                self.retry_nvml = now + std::time::Duration::from_secs(60);
-                self.nvml = crate::nvml::Nvml::init().ok();
-            }
-            if let Some(nvml) = &self.nvml {
-                if nvml.apply(&mut r) {
-                    r.hwinfo.push_str("；GPU 使用 NVIDIA NVML");
+        {
+            let direct = *source == SensorSource::Nvml;
+            if direct || (*source == SensorSource::Auto && r.gpu_name.is_empty()) {
+                if self.nvml.is_none() && now >= self.retry_nvml {
+                    self.retry_nvml = now + std::time::Duration::from_secs(60);
+                    match crate::nvml::Nvml::init() {
+                        Ok(nvml) => self.nvml = Some(nvml),
+                        Err(e) => self.nvml_error = format!("NVIDIA NVML 不可用：{e}"),
+                    }
                 }
+                if let Some(nvml) = &self.nvml {
+                    if direct {
+                        if now >= self.refresh_nvml {
+                            self.refresh_nvml = now + std::time::Duration::from_secs(5);
+                            self.nvml_catalog = nvml.enumerate();
+                        }
+                        let (cards, complete) = &self.nvml_catalog;
+                        r.nvml =
+                            nvml.read_selected(cards, *complete, &sensor.nvml_gpu_uuid, &mut r);
+                        r.nvml_adapters.clone_from(cards);
+                    } else if nvml.apply(&mut r) {
+                        r.hwinfo.push_str("；GPU 使用 NVIDIA NVML");
+                    }
+                } else if direct {
+                    r.nvml.clone_from(&self.nvml_error);
+                }
+            } else {
+                self.nvml = None;
+                self.retry_nvml = now;
             }
-        } else {
-            self.nvml = None;
+            if !direct {
+                self.nvml_catalog = Default::default();
+                self.refresh_nvml = now;
+            }
+        }
+        #[cfg(not(windows))]
+        if *source == SensorSource::Nvml {
+            r.nvml = "NVIDIA NVML 仅在 Windows 可用".into();
         }
         #[cfg(windows)]
         if *source == SensorSource::Auto && sensor.lhm_port != 0 {
@@ -266,11 +312,14 @@ struct HwReading {
 }
 
 #[cfg(any(windows, test))]
-fn apply_hw(r: &mut Reading, h: &[HwReading]) {
+fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) {
     // Bind matching metrics to a single GPU group, never mix two adapters.
-    let gpu = h
-        .iter()
-        .find(|x| x.group.to_ascii_lowercase().starts_with("gpu "))
+    let gpu = allow_gpu
+        .then(|| {
+            h.iter()
+                .find(|x| x.group.to_ascii_lowercase().starts_with("gpu "))
+        })
+        .flatten()
         .map(|x| x.group.as_str());
     if let Some(gpu) = gpu {
         r.gpu_name = gpu.into();
@@ -497,6 +546,28 @@ mod hwinfo {
     mod tests {
         use super::*;
         #[test]
+        fn dedicated_gpu_source_only_takes_cpu_values_from_hwinfo() {
+            let values = [
+                HwReading {
+                    group: "CPU fixture".into(),
+                    label: "CPU Package".into(),
+                    unit: "°C".into(),
+                    value: 57.0,
+                },
+                HwReading {
+                    group: "GPU another card".into(),
+                    label: "GPU Core Load".into(),
+                    unit: "%".into(),
+                    value: 72.0,
+                },
+            ];
+            let mut reading = vk_core::monitor::Reading::default();
+            crate::sensors::apply_hw(&mut reading, &values, false);
+            assert_eq!(reading.cpu_temp, Some(57));
+            assert_eq!(reading.gpu_pct, None);
+            assert!(reading.gpu_name.is_empty());
+        }
+        #[test]
         fn v2_snapshot_checked() {
             let mut d = vec![0; 44 + 392 + 460];
             d[..4].copy_from_slice(b"HWiS");
@@ -520,7 +591,7 @@ mod hwinfo {
             let list = decode(&d, 1003).unwrap();
             assert_eq!(list.len(), 1);
             let mut r = vk_core::monitor::Reading::default();
-            crate::sensors::apply_hw(&mut r, &list);
+            crate::sensors::apply_hw(&mut r, &list, true);
             assert_eq!(r.gpu_pct, Some(43));
             assert!(decode(&d, 1020).is_err());
             assert!(decode(&d[..50], 1000).is_err());

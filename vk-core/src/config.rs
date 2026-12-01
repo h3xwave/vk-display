@@ -93,6 +93,7 @@ pub enum SensorSource {
     Basic,
     Hwinfo,
     Adlx,
+    Nvml,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -105,6 +106,8 @@ pub struct Sensors {
     pub lhm_gpu_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adlx_gpu_id: Option<i32>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub nvml_gpu_uuid: String,
 }
 fn port_disabled(port: &u16) -> bool {
     *port == 0
@@ -117,6 +120,7 @@ impl Default for Sensors {
             lhm_port: 0,
             lhm_gpu_id: String::new(),
             adlx_gpu_id: None,
+            nvml_gpu_uuid: String::new(),
         }
     }
 }
@@ -294,6 +298,9 @@ impl Config {
         if !self.sensor.lhm_gpu_id.is_empty() && !lhm_id_valid(&self.sensor.lhm_gpu_id) {
             return Err(invalid("LibreHardwareMonitor 显卡 ID 无效"));
         }
+        if !self.sensor.nvml_gpu_uuid.is_empty() && !nvml_uuid_valid(&self.sensor.nvml_gpu_uuid) {
+            return Err(invalid("NVIDIA NVML 显卡 UUID 无效"));
+        }
         let valid_cards = |c: &[Card]| {
             !c.is_empty()
                 && c.len() <= 9
@@ -343,6 +350,19 @@ impl Config {
         }
         Ok(text)
     }
+}
+pub fn nvml_uuid_valid(id: &str) -> bool {
+    let Some(uuid) = id.strip_prefix("GPU-") else {
+        return false;
+    };
+    uuid.len() == 36
+        && uuid.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 pub fn lhm_id_valid(id: &str) -> bool {
     let mut parts = id.split('/');
@@ -429,6 +449,23 @@ pub fn atomic_write(p: &Path, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nvml_uuid_is_optional_and_round_trips_without_changing_auto() {
+        let mut c = Config::default();
+        assert_eq!(c.sensor.source, SensorSource::Auto);
+        assert!(!c.to_toml().unwrap().contains("nvml_gpu_uuid"));
+        c.sensor.source = SensorSource::Nvml;
+        c.sensor.nvml_gpu_uuid = "GPU-00112233-4455-6677-8899-aabbccddeeff".into();
+        assert_eq!(toml::from_str::<Config>(&c.to_toml().unwrap()).unwrap(), c);
+        for invalid in [
+            "0",
+            "MIG-00112233-4455-6677-8899-aabbccddeeff",
+            "GPU-00112233-4455-6677-8899-aabbccddeefZ",
+        ] {
+            c.sensor.nvml_gpu_uuid = invalid.into();
+            assert!(c.validate().is_err());
+        }
+    }
     #[test]
     fn amd_adlx_source_is_opt_in_and_keeps_exact_id() {
         let mut c = Config::default();

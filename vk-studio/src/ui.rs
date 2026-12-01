@@ -574,6 +574,8 @@ impl App {
                         SensorSource::Hwinfo,
                         #[cfg(windows)]
                         SensorSource::Adlx,
+                        #[cfg(windows)]
+                        SensorSource::Nvml,
                     ] {
                         u.selectable_value(&mut self.draft.sensor.source, s, source(s));
                     }
@@ -649,6 +651,55 @@ impl App {
                 u.label("只有一张 AMD 卡时可自动选择；多张卡请按检测结果填写。");
             });
         }
+        #[cfg(windows)]
+        if self.draft.sensor.source == SensorSource::Nvml {
+            ui.horizontal_wrapped(|u| {
+                let current = &mut self.draft.sensor.nvml_gpu_uuid;
+                let devices = self
+                    .state
+                    .as_ref()
+                    .map(|s| s.reading.nvml_adapters.as_slice())
+                    .unwrap_or(&[]);
+                let named = |card: &vk_core::monitor::NvmlAdapter| {
+                    format!(
+                        "{} · {}",
+                        if card.name.is_empty() {
+                            "NVIDIA GPU"
+                        } else {
+                            &card.name
+                        },
+                        card.uuid
+                    )
+                };
+                let selected = if current.is_empty() {
+                    "自动（仅一张 NVIDIA 显卡）".to_owned()
+                } else {
+                    devices
+                        .iter()
+                        .find(|x| x.uuid.eq_ignore_ascii_case(current))
+                        .map_or_else(|| format!("已指定：{current}"), named)
+                };
+                egui::ComboBox::from_id_salt("nvml_gpu")
+                    .selected_text(selected)
+                    .show_ui(u, |u| {
+                        if u.selectable_label(current.is_empty(), "自动（仅一张 NVIDIA 显卡）")
+                            .clicked()
+                        {
+                            current.clear();
+                        }
+                        for card in devices {
+                            if u.selectable_label(
+                                card.uuid.eq_ignore_ascii_case(current),
+                                named(card),
+                            )
+                            .clicked()
+                            {
+                                current.clone_from(&card.uuid);
+                            }
+                        }
+                    });
+            });
+        }
         if let Some(s) = &self.state {
             let detail_width = (ui.available_width() - 190.).max(180.);
             egui::Grid::new("doctor-grid")
@@ -681,6 +732,9 @@ impl App {
             ui.label(format!("HWiNFO：{}", s.reading.hwinfo));
             if !s.reading.lhm.is_empty() {
                 ui.label(&s.reading.lhm);
+            }
+            if !s.reading.nvml.is_empty() {
+                ui.label(&s.reading.nvml);
             }
             if !s.reading.adlx.is_empty() {
                 ui.label(&s.reading.adlx);
@@ -902,6 +956,7 @@ fn source(x: SensorSource) -> &'static str {
         SensorSource::Basic => "系统基础",
         SensorSource::Hwinfo => "优先 HWiNFO",
         SensorSource::Adlx => "AMD ADLX（直连）",
+        SensorSource::Nvml => "NVIDIA NVML（直连）",
     }
 }
 fn worker(

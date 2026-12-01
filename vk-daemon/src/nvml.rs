@@ -1,4 +1,29 @@
-use vk_core::monitor::Reading;
+use vk_core::monitor::{NvmlAdapter, Reading};
+
+fn select<'a>(
+    cards: &'a [NvmlAdapter],
+    complete: bool,
+    configured: &str,
+) -> Result<&'a NvmlAdapter, &'static str> {
+    if !configured.is_empty() {
+        let mut matched = cards
+            .iter()
+            .filter(|c| c.uuid.eq_ignore_ascii_case(configured));
+        let card = matched
+            .next()
+            .ok_or("找不到已指定的 NVIDIA 显卡；未切到其他显卡")?;
+        if matched.next().is_some() {
+            return Err("检测到重复 NVIDIA 显卡 UUID；已停止采集");
+        }
+        return Ok(card);
+    }
+    match cards {
+        [only] if complete => Ok(only),
+        [] if complete => Err("没有检测到 NVIDIA 显卡"),
+        [] => Err("无法确认 NVIDIA 设备身份或驱动访问权限"),
+        _ => Err("检测到多张显卡或设备列表不完整；请选择 NVIDIA 显卡"),
+    }
+}
 
 #[derive(Default)]
 struct Sample {
@@ -30,7 +55,7 @@ impl Sample {
 }
 #[cfg(windows)]
 mod win {
-    use super::Sample;
+    use super::{NvmlAdapter, Sample};
     use std::{
         ffi::{OsString, c_char, c_int, c_uint, c_void},
         io,
@@ -52,6 +77,8 @@ mod win {
     type Device = *mut c_void;
     type Init = unsafe extern "C" fn() -> c_int;
     type HandleAt = unsafe extern "C" fn(c_uint, *mut Device) -> c_int;
+    type Count = unsafe extern "C" fn(*mut c_uint) -> c_int;
+    type ByUuid = unsafe extern "C" fn(*const c_char, *mut Device) -> c_int;
     type Name = unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int;
     type Gpu = unsafe extern "C" fn(Device, *mut Util) -> c_int;
     type Temp = unsafe extern "C" fn(Device, c_uint, *mut c_uint) -> c_int;
@@ -81,7 +108,10 @@ mod win {
     pub struct Nvml {
         _lib: Library,
         stop: Init,
-        dev: Device,
+        at: HandleAt,
+        count: Option<Count>,
+        uuid: Option<Name>,
+        by_uuid: Option<ByUuid>,
         name: Name,
         gpu: Option<Gpu>,
         temp: Option<Temp>,
@@ -163,17 +193,13 @@ mod win {
             if unsafe { init() } != 0 {
                 return Err(io::Error::other("NVML init failed"));
             }
-            let mut dev = null_mut();
-            if unsafe { at(0, &mut dev) } != 0 || dev.is_null() {
-                unsafe {
-                    stop();
-                }
-                return Err(io::Error::other("no visible NVIDIA GPU"));
-            }
             Ok(Self {
                 _lib: lib,
                 stop,
-                dev,
+                at,
+                count: symbol!(c"nvmlDeviceGetCount_v2", Count),
+                uuid: symbol!(c"nvmlDeviceGetUUID", Name),
+                by_uuid: symbol!(c"nvmlDeviceGetHandleByUUID", ByUuid),
                 name,
                 gpu: symbol!(c"nvmlDeviceGetUtilizationRates", Gpu),
                 temp: symbol!(c"nvmlDeviceGetTemperature", Temp),
@@ -181,19 +207,63 @@ mod win {
                 vram: symbol!(c"nvmlDeviceGetMemoryInfo", Vram),
             })
         }
-        pub(super) fn read(&self) -> Sample {
-            let dev = self.dev;
-            let mut name = [0u8; 96];
-            let name =
-                if unsafe { (self.name)(dev, name.as_mut_ptr().cast(), name.len() as u32) } == 0 {
-                    let n = name.iter().position(|x| *x == 0).unwrap_or(name.len());
-                    String::from_utf8_lossy(&name[..n])
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect()
-                } else {
-                    String::new()
-                };
+        fn device_at(&self, index: u32) -> Option<Device> {
+            let mut out = null_mut();
+            (unsafe { (self.at)(index, &mut out) } == 0 && !out.is_null()).then_some(out)
+        }
+        fn device_text(&self, dev: Device, f: Name) -> Option<String> {
+            let mut text = [0u8; 96];
+            if unsafe { f(dev, text.as_mut_ptr().cast(), text.len() as u32) } != 0 {
+                return None;
+            }
+            let end = text.iter().position(|x| *x == 0)?;
+            Some(String::from_utf8_lossy(&text[..end]).into_owned())
+        }
+        fn device_name(&self, dev: Device) -> String {
+            self.device_text(dev, self.name)
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect()
+        }
+        pub fn enumerate(&self) -> (Vec<NvmlAdapter>, bool) {
+            const LIMIT: u32 = 16;
+            let (Some(count), Some(uuid), Some(_)) = (self.count, self.uuid, self.by_uuid) else {
+                return (Vec::new(), false);
+            };
+            let mut total = 0;
+            if unsafe { count(&mut total) } != 0 {
+                return (Vec::new(), false);
+            }
+            let cards: Vec<_> = (0..total.min(LIMIT))
+                .filter_map(|i| {
+                    let dev = self.device_at(i)?;
+                    let uuid = self.device_text(dev, uuid)?;
+                    vk_core::config::nvml_uuid_valid(&uuid).then(|| NvmlAdapter {
+                        uuid,
+                        name: self.device_name(dev),
+                    })
+                })
+                .collect();
+            let complete = cards.len() == total as usize;
+            (cards, complete)
+        }
+        pub(super) fn first(&self) -> Option<Sample> {
+            self.device_at(0).map(|dev| self.read(dev))
+        }
+        pub(super) fn by_id(&self, uuid: &str) -> Option<Sample> {
+            let lookup = self.by_uuid?;
+            let id = std::ffi::CString::new(uuid).ok()?;
+            let mut dev = null_mut();
+            if unsafe { lookup(id.as_ptr(), &mut dev) } != 0 || dev.is_null() {
+                return None;
+            }
+            // Recheck identity on the actual handle, not against enumeration order.
+            let actual = self.device_text(dev, self.uuid?)?;
+            actual.eq_ignore_ascii_case(uuid).then(|| self.read(dev))
+        }
+        fn read(&self, dev: Device) -> Sample {
+            let name = self.device_name(dev);
             let mut util = Util::default();
             let mut temperature = 0;
             let mut power_mw = 0;
@@ -225,12 +295,47 @@ pub use win::Nvml;
 #[cfg(windows)]
 impl Nvml {
     pub(crate) fn apply(&self, r: &mut Reading) -> bool {
-        self.read().apply(r)
+        self.first().is_some_and(|s| s.apply(r))
+    }
+    pub(crate) fn read_selected(
+        &self,
+        cards: &[NvmlAdapter],
+        complete: bool,
+        selected: &str,
+        r: &mut Reading,
+    ) -> String {
+        match select(cards, complete, selected) {
+            Ok(card) if self.by_id(&card.uuid).is_some_and(|sample| sample.apply(r)) => {
+                "NVIDIA NVML 正在读取所选显卡".into()
+            }
+            Ok(_) => "NVIDIA NVML 所选显卡不可用；未切到其他显卡".into(),
+            Err(e) => e.into(),
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_uses_exact_identity_and_refuses_unproven_default() {
+        let a = NvmlAdapter {
+            uuid: "GPU-00112233-4455-6677-8899-AABBCCDDEEFF".into(),
+            name: "same name".into(),
+        };
+        let b = NvmlAdapter {
+            uuid: "GPU-10112233-4455-6677-8899-aabbccddeeff".into(),
+            name: "same name".into(),
+        };
+        assert_eq!(select(std::slice::from_ref(&a), true, ""), Ok(&a));
+        assert!(select(std::slice::from_ref(&a), false, "").is_err());
+        assert!(select(&[a.clone(), b.clone()], true, "").is_err());
+        assert_eq!(
+            select(&[b.clone(), a.clone()], false, &a.uuid.to_ascii_lowercase()),
+            Ok(&a)
+        );
+        assert!(select(std::slice::from_ref(&b), true, &a.uuid).is_err());
+        assert!(select(&[a.clone(), a.clone()], true, &a.uuid).is_err());
+    }
     #[test]
     fn validates_and_converts_individual_metrics() {
         let mut r = Reading::default();
