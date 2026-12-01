@@ -33,6 +33,10 @@ enum Tab {
     Visual,
     Device,
 }
+struct CardDrag {
+    from: usize,
+    cards: Vec<Card>,
+}
 pub const TITLE: &str = "VK Display Studio";
 
 pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>) -> eframe::Result<()> {
@@ -235,7 +239,7 @@ impl App {
 
         let (r, resp) = ui.allocate_exact_size(
             Vec2::new(size * WIDTH as f32, size * HEIGHT as f32),
-            egui::Sense::click(),
+            egui::Sense::hover(),
         );
         let painter = ui.painter_at(r);
         if let Some(t) = &self.texture {
@@ -245,7 +249,8 @@ impl App {
                 egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
                 Color32::WHITE,
             );
-            if self.tab == Tab::Layout {
+            if self.tab == Tab::Layout && self.online {
+                let mut dropped = None;
                 for (i, b) in tiles(&self.draft).into_iter().enumerate() {
                     let b = if self.draft.display.flip {
                         b.flipped()
@@ -256,18 +261,57 @@ impl App {
                         r.min + egui::vec2(b.x as f32, b.y as f32) * size,
                         egui::vec2(b.w as f32, b.h as f32) * size,
                     );
-                    if i == self.active || resp.hover_pos().is_some_and(|p| q.contains(p)) {
+                    let tile = ui
+                        .interact(
+                            q,
+                            resp.id.with(("preview-card", i)),
+                            egui::Sense::click_and_drag(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::Grab)
+                        .on_hover_text("点选卡片；拖到另一张卡片上可调整顺序");
+                    if tile.drag_started_by(egui::PointerButton::Primary) {
+                        egui::DragAndDrop::set_payload(
+                            ui.ctx(),
+                            CardDrag {
+                                from: i,
+                                cards: self.draft.cards.clone(),
+                            },
+                        );
+                        self.active = i;
+                    }
+                    let target = tile
+                        .dnd_hover_payload::<CardDrag>()
+                        .is_some_and(|item| item.from != i && item.cards == self.draft.cards);
+                    if target || i == self.active || tile.hovered() {
                         painter.rect_stroke(
                             q,
                             3.,
-                            egui::Stroke::new(1.5_f32, Color32::from_rgb(133, 179, 241)),
+                            if target {
+                                egui::Stroke::new(3.0_f32, Color32::LIGHT_GREEN)
+                            } else {
+                                egui::Stroke::new(1.5_f32, Color32::from_rgb(133, 179, 241))
+                            },
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| q.contains(p))
-                    {
+                    if tile.clicked() {
                         self.active = i;
                     }
+                    let released = ui
+                        .input(|input| input.pointer.button_released(egui::PointerButton::Primary));
+                    let item = if released {
+                        tile.dnd_release_payload::<CardDrag>()
+                    } else {
+                        None
+                    };
+                    if let Some(item) = item {
+                        dropped = Some((item, i));
+                    }
+                }
+                if let Some(to) = dropped.and_then(|(item, to)| {
+                    move_card(&mut self.draft.cards, &item, to).then_some(to)
+                }) {
+                    self.active = to;
                 }
             }
         } else {
@@ -882,6 +926,15 @@ fn worker(
     }
 }
 
+fn move_card(cards: &mut Vec<Card>, item: &CardDrag, to: usize) -> bool {
+    if item.cards != *cards || item.from >= cards.len() || to >= cards.len() || item.from == to {
+        return false;
+    }
+    let card = cards.remove(item.from);
+    cards.insert(to, card);
+    true
+}
+
 fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4]> {
     let norm = |v: f32, min: f32, d: f32| ((v - min) * 10000. / d).round().clamp(0., 10000.) as u16;
     if r.width() <= 0. || r.height() <= 0. {
@@ -901,6 +954,54 @@ fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn card_drag_moves_in_both_directions_and_preserves_fields() {
+        let original = vec![
+            Card::metric(Metric::Cpu),
+            Card::metric(Metric::Memory),
+            Card {
+                span: 2,
+                ..Card::metric(Metric::Gpu)
+            },
+        ];
+        let mut cards = original.clone();
+        assert!(move_card(
+            &mut cards,
+            &CardDrag {
+                from: 2,
+                cards: original.clone()
+            },
+            0
+        ));
+        assert_eq!(
+            cards,
+            vec![
+                original[2].clone(),
+                original[0].clone(),
+                original[1].clone()
+            ]
+        );
+        let drag = CardDrag {
+            from: 0,
+            cards: cards.clone(),
+        };
+        assert!(move_card(&mut cards, &drag, 2));
+        assert_eq!(cards, original);
+    }
+    #[test]
+    fn card_drag_ignores_same_slot_invalid_index_and_stale_layout() {
+        let mut cards = vec![Card::metric(Metric::Cpu), Card::metric(Metric::Memory)];
+        let drag = CardDrag {
+            from: 0,
+            cards: cards.clone(),
+        };
+        assert!(!move_card(&mut cards, &drag, 0));
+        assert!(!move_card(&mut cards, &drag, 9));
+        cards[0].span = 2;
+        let current = cards.clone();
+        assert!(!move_card(&mut cards, &drag, 1));
+        assert_eq!(cards, current);
+    }
     #[test]
     fn drag_crop_clamps_and_can_reverse() {
         let r = egui::Rect::from_min_max(egui::pos2(20., 10.), egui::pos2(220., 110.));
