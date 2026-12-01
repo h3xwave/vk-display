@@ -1,3 +1,4 @@
+mod inspector;
 mod panels;
 #[cfg(windows)]
 pub mod win;
@@ -30,7 +31,7 @@ enum Output {
     Offline,
     Retry,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Inspector {
     Card,
     Background,
@@ -417,235 +418,162 @@ impl App {
             );
         }
     }
-    fn card_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading(
-            self.draft
-                .cards
-                .get(self.active)
-                .map_or("组件", |c| c.metric.label()),
-        );
-        ui.small("组件宽度、显示数据与颜色");
-        self.active = self.active.min(self.draft.cards.len().saturating_sub(1));
-        ui.horizontal_wrapped(|u| {
-            let n = self.draft.cards.len();
-            for (to, label) in [
-                (self.active.checked_sub(1), "↑ 提前"),
-                ((self.active + 1 < n).then_some(self.active + 1), "↓ 后移"),
-            ] {
-                if let Some(to) = to {
-                    let next = reordered(&self.draft.cards, self.active, to);
-                    let clicked = u
-                        .add_enabled(next.is_some(), egui::Button::new(label))
-                        .on_disabled_hover_text("移动后会超出四行布局")
-                        .clicked();
-                    if let Some(next) = next.filter(|_| clicked) {
-                        self.draft.cards = next;
-                        self.active = to;
-                    }
-                }
-            }
-            if let Some(card) = self.draft.cards.get(self.active) {
-                let mut next = self.draft.cards.clone();
-                next.push(Card::metric(card.metric));
-                if u.add_enabled(
-                    next.len() <= 9 && layout(&next).1 <= 4,
-                    egui::Button::new("添加同类"),
-                )
-                .clicked()
-                {
-                    self.active = next.len() - 1;
-                    self.draft.cards = next;
-                }
-            }
-            if n > 1 && u.button("删除卡片").clicked() {
-                self.draft.cards.remove(self.active);
-                self.active = self.active.min(n - 2);
-            }
-        });
-        ui.label("组件宽度");
-        ui.horizontal(|u| {
-            let w = (u.available_width() - 2. * u.spacing().item_spacing.x) / 3.;
-            for span in 1..=3 {
-                let Some(card) = self.draft.cards.get(self.active) else {
-                    break;
-                };
-                let next = with_span(&self.draft.cards, self.active, span);
-                if u.add_enabled_ui(next.is_some(), |u| {
-                    u.add_sized(
-                        [w.max(1.), 28.],
-                        egui::Button::selectable(card.span == span, format!("{span} 栏")),
-                    )
-                })
-                .inner
-                .on_disabled_hover_text("此宽度会超出四行布局")
-                .clicked()
-                    && let Some(next) = next
-                {
-                    self.draft.cards = next;
-                }
-            }
-        });
-        if let Some(c) = self.draft.cards.get_mut(self.active) {
-            ui.horizontal_wrapped(|u| {
-                egui::ComboBox::from_id_salt("metric")
-                    .selected_text(c.metric.label())
-                    .show_ui(u, |u| {
-                        for m in Metric::ALL {
-                            u.selectable_value(&mut c.metric, m, m.label());
-                        }
-                    });
-            });
-            for (label, value, fallback) in [
-                ("边框色", &mut c.border, c.accent),
-                ("进度条色", &mut c.progress, c.accent),
-                ("数值高亮色", &mut c.highlight, [242, 246, 253, 255]),
-            ] {
-                ui.horizontal(|u| color_override(u, label, value, fallback));
-            }
-            if ui.button("恢复默认配色").clicked() {
-                c.border = None;
-                c.progress = None;
-                c.highlight = None;
-            }
-        }
-    }
-    fn visual(&mut self, ui: &mut egui::Ui) {
+    fn visual(&mut self, ui: &mut egui::Ui, paint: Paint) {
         let b = &mut self.draft.background;
         let mut load_crop = false;
 
-        ui.label("本地背景图");
-        ui.add(
-            egui::TextEdit::singleline(&mut b.path)
-                .desired_width(ui.available_width())
-                .hint_text("本地图片路径"),
-        );
-        ui.horizontal_wrapped(|u| {
-            #[cfg(windows)]
-            if u.button("浏览…").clicked() {
-                if let Some(p) = win::choose_image() {
-                    b.path = p;
-                }
-            }
-            if u.button("清除").clicked() {
-                b.path.clear();
-            }
-            if u.add_enabled(!b.path.is_empty(), egui::Button::new("载入裁切图"))
-                .clicked()
-            {
-                load_crop = true;
+        inspector::title(ui, "背景动效", paint);
+        inspector::section(ui, paint, |u| {
+            u.horizontal(|u| {
+                u.label("效果");
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    egui::ComboBox::from_id_salt("effect")
+                        .width(104.)
+                        .selected_text(effect(b.effect))
+                        .show_ui(u, |u| {
+                            for e in [
+                                Effect::Off,
+                                Effect::Aurora,
+                                Effect::Wave,
+                                Effect::Grid,
+                                Effect::Stars,
+                            ] {
+                                u.selectable_value(&mut b.effect, e, effect(e));
+                            }
+                        });
+                });
+            });
+            if b.effect != Effect::Off {
+                u.separator();
+                u.add(egui::Slider::new(&mut b.effect_speed, 1..=10).text("速度"));
+                u.add(egui::Slider::new(&mut b.effect_opacity, 0..=100).text("透明度 %"));
+                u.add(egui::Slider::new(&mut b.effect_fps, 1..=15).text("动效 FPS"));
+                u.checkbox(&mut b.pause_fullscreen, "全屏时暂停动效");
             }
         });
-        if load_crop {
-            let root = self.path.parent().unwrap_or(std::path::Path::new("."));
-            match wallpaper_thumbnail(&b.path, root) {
-                Ok((w, h, p)) => {
-                    self.wallpaper = Some((
-                        b.path.clone(),
-                        ui.ctx().load_texture(
-                            "crop_source",
-                            ColorImage::from_rgba_unmultiplied([w, h], &p),
-                            TextureOptions::LINEAR,
-                        ),
-                    ));
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(format!("裁切图：{e}")),
-            }
-        }
-        if let Some((_, tex)) = self.wallpaper.as_ref().filter(|(path, _)| path == &b.path) {
-            let size = tex.size_vec2();
-            let scale = (ui.available_width() / size.x).min(1.);
-            let (area, resp) = ui.allocate_exact_size(size * scale, egui::Sense::drag());
-            let painter = ui.painter_at(area);
-            let canvas = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.));
-            painter.image(tex.id(), area, canvas, Color32::WHITE);
-            if resp.drag_started() {
-                self.crop_start = resp.interact_pointer_pos();
-            }
-            if let Some((a, p)) = self.crop_start.zip(resp.interact_pointer_pos()) {
-                if resp.dragged() || resp.drag_stopped() {
-                    if let Some(c) = crop_from_drag(area, a, p) {
-                        b.crop = c;
-                    }
-                }
-            }
-            if resp.drag_stopped() {
-                self.crop_start = None;
-            }
-            let [x, y, w, h] = b.crop.map(|v| f32::from(v) / 10000.);
-            let clip = egui::Rect::from_min_size(
-                area.min + area.size() * egui::vec2(x, y),
-                area.size() * egui::vec2(w, h),
-            );
-            painter.rect_stroke(
-                clip,
-                0.,
-                egui::Stroke::new(2.0_f32, Color32::LIGHT_BLUE),
-                egui::StrokeKind::Inside,
-            );
-            ui.small("在缩略图上拖出裁切区；后台保持屏幕比例填满。");
-        }
-        ui.horizontal_wrapped(|u| {
-            u.add(egui::Slider::new(&mut b.blur, 0..=20).text("模糊"));
+        ui.add_space(2.);
+        inspector::title(ui, "画面融合", paint);
+        inspector::section(ui, paint, |u| {
+            u.add_enabled(
+                !b.path.is_empty(),
+                egui::Slider::new(&mut b.blur, 0..=20).text("壁纸模糊"),
+            )
+            .on_disabled_hover_text("选择本地壁纸后生效");
             u.add(egui::Slider::new(&mut b.dim, 0..=90).text("压暗 %"));
         });
-        egui::CollapsingHeader::new("精确裁切").show(ui, |ui| {
+        ui.add_space(2.);
+        inspector::title(ui, "本地壁纸", paint);
+        inspector::section(ui, paint, |ui| {
+            ui.label(eyebrow("使用本地图片作为底图。", paint));
+            ui.add(
+                egui::TextEdit::singleline(&mut b.path)
+                    .desired_width((ui.available_width() - 2.).max(30.))
+                    .hint_text("本地图片路径"),
+            );
             ui.horizontal_wrapped(|u| {
-                u.label("裁切（万分比）");
-                u.add(
-                    egui::DragValue::new(&mut b.crop[0])
-                        .prefix("X ")
-                        .range(0..=9999)
-                        .speed(25),
-                );
-                u.add(
-                    egui::DragValue::new(&mut b.crop[1])
-                        .prefix("Y ")
-                        .range(0..=9999)
-                        .speed(25),
-                );
-                let max_w = 10000 - b.crop[0];
-                let max_h = 10000 - b.crop[1];
-                b.crop[2] = b.crop[2].min(max_w);
-                b.crop[3] = b.crop[3].min(max_h);
-                u.add(
-                    egui::DragValue::new(&mut b.crop[2])
-                        .prefix("W ")
-                        .range(1..=max_w)
-                        .speed(25),
-                );
-                u.add(
-                    egui::DragValue::new(&mut b.crop[3])
-                        .prefix("H ")
-                        .range(1..=max_h)
-                        .speed(25),
-                );
-                if u.button("重置裁切").clicked() {
-                    b.crop = [0, 0, 10000, 10000];
+                #[cfg(windows)]
+                if u.button("浏览…").clicked() {
+                    if let Some(p) = win::choose_image() {
+                        b.path = p;
+                    }
+                }
+                if u.button("清除").clicked() {
+                    b.path.clear();
+                }
+                if u.add_enabled(!b.path.is_empty(), egui::Button::new("载入裁切图"))
+                    .clicked()
+                {
+                    load_crop = true;
                 }
             });
-        });
-        ui.separator();
-        ui.label("动效");
-        ui.horizontal_wrapped(|u| {
-            egui::ComboBox::from_id_salt("effect")
-                .selected_text(effect(b.effect))
-                .show_ui(u, |u| {
-                    for e in [
-                        Effect::Off,
-                        Effect::Aurora,
-                        Effect::Grid,
-                        Effect::Stars,
-                        Effect::Wave,
-                    ] {
-                        u.selectable_value(&mut b.effect, e, effect(e));
+            if load_crop {
+                let root = self.path.parent().unwrap_or(std::path::Path::new("."));
+                match wallpaper_thumbnail(&b.path, root) {
+                    Ok((w, h, p)) => {
+                        self.wallpaper = Some((
+                            b.path.clone(),
+                            ui.ctx().load_texture(
+                                "crop_source",
+                                ColorImage::from_rgba_unmultiplied([w, h], &p),
+                                TextureOptions::LINEAR,
+                            ),
+                        ));
+                        self.error = None;
+                    }
+                    Err(e) => self.error = Some(format!("裁切图：{e}")),
+                }
+            }
+            if let Some((_, tex)) = self.wallpaper.as_ref().filter(|(path, _)| path == &b.path) {
+                let size = tex.size_vec2();
+                let scale = (ui.available_width() / size.x).min(1.);
+                let (area, resp) = ui.allocate_exact_size(size * scale, egui::Sense::drag());
+                let painter = ui.painter_at(area);
+                let canvas = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.));
+                painter.image(tex.id(), area, canvas, Color32::WHITE);
+                if resp.drag_started() {
+                    self.crop_start = resp.interact_pointer_pos();
+                }
+                if let Some((a, p)) = self.crop_start.zip(resp.interact_pointer_pos()) {
+                    if resp.dragged() || resp.drag_stopped() {
+                        if let Some(c) = crop_from_drag(area, a, p) {
+                            b.crop = c;
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.crop_start = None;
+                }
+                let [x, y, w, h] = b.crop.map(|v| f32::from(v) / 10000.);
+                let clip = egui::Rect::from_min_size(
+                    area.min + area.size() * egui::vec2(x, y),
+                    area.size() * egui::vec2(w, h),
+                );
+                painter.rect_stroke(
+                    clip,
+                    0.,
+                    egui::Stroke::new(2.0_f32, Color32::LIGHT_BLUE),
+                    egui::StrokeKind::Inside,
+                );
+                ui.small("在缩略图上拖出裁切区；后台保持屏幕比例填满。");
+            }
+            egui::CollapsingHeader::new("精确裁切").show(ui, |ui| {
+                ui.horizontal_wrapped(|u| {
+                    u.label("裁切（万分比）");
+                    u.add(
+                        egui::DragValue::new(&mut b.crop[0])
+                            .prefix("X ")
+                            .range(0..=9999)
+                            .speed(25),
+                    );
+                    u.add(
+                        egui::DragValue::new(&mut b.crop[1])
+                            .prefix("Y ")
+                            .range(0..=9999)
+                            .speed(25),
+                    );
+                    let max_w = 10000 - b.crop[0];
+                    let max_h = 10000 - b.crop[1];
+                    b.crop[2] = b.crop[2].min(max_w);
+                    b.crop[3] = b.crop[3].min(max_h);
+                    u.add(
+                        egui::DragValue::new(&mut b.crop[2])
+                            .prefix("W ")
+                            .range(1..=max_w)
+                            .speed(25),
+                    );
+                    u.add(
+                        egui::DragValue::new(&mut b.crop[3])
+                            .prefix("H ")
+                            .range(1..=max_h)
+                            .speed(25),
+                    );
+                    if u.button("重置裁切").clicked() {
+                        b.crop = [0, 0, 10000, 10000];
                     }
                 });
-            u.add(egui::Slider::new(&mut b.effect_speed, 1..=10).text("速度"));
-            u.add(egui::Slider::new(&mut b.effect_opacity, 0..=100).text("强度 %"));
-            u.add(egui::Slider::new(&mut b.effect_fps, 1..=15).text("动效 FPS"));
-            u.checkbox(&mut b.pause_fullscreen, "全屏时暂停动效");
+            });
         });
+        ui.add_space(5.);
     }
     fn device(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal(|u| {
@@ -1029,7 +957,7 @@ impl App {
                 .frame(paint.panel(paint.inspector, 15))
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("inspector_scroll")
+                        .id_salt(("inspector_scroll", self.inspector))
                         .show(ui, |ui| self.inspector_ui(ui, paint));
                 });
         }
@@ -1191,7 +1119,7 @@ impl App {
                     let shot = if self.smoke_page == 0 {
                         p.clone()
                     } else {
-                        let page = ["", "themes", "device"][self.smoke_page];
+                        let page = ["", "background", "themes", "device"][self.smoke_page];
                         let stem = p.file_stem().unwrap_or_default().to_string_lossy();
                         p.with_file_name(format!("{stem}-{page}.png"))
                     };
@@ -1205,10 +1133,17 @@ impl App {
                         eprintln!("{e}");
                     }
                     self.smoke_page += 1;
-                    if self.smoke_page == View::ALL.len() {
+                    if self.smoke_page == 4 {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     } else {
-                        self.view = View::ALL[self.smoke_page];
+                        let (view, inspector) = [
+                            (View::Canvas, Inspector::Card),
+                            (View::Canvas, Inspector::Background),
+                            (View::Themes, Inspector::Card),
+                            (View::Device, Inspector::Card),
+                        ][self.smoke_page];
+                        self.view = view;
+                        self.inspector = inspector;
                         self.screenshot_sent = false;
                         ctx.request_repaint();
                     }
@@ -1353,17 +1288,6 @@ fn worker(
             }
         }
         frame_at = Instant::now() + Duration::from_millis(if connected { 55 } else { 300 });
-    }
-}
-
-fn color_override(ui: &mut egui::Ui, label: &str, color: &mut Option<[u8; 4]>, fallback: [u8; 4]) {
-    ui.label(label);
-    let mut value = color.unwrap_or(fallback);
-    if ui
-        .color_edit_button_srgba_unmultiplied(&mut value)
-        .changed()
-    {
-        *color = Some(value);
     }
 }
 

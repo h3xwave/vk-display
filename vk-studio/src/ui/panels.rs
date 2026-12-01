@@ -317,47 +317,6 @@ impl App {
             });
         }
     }
-    pub(super) fn inspector_ui(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        ui.horizontal_wrapped(|u| {
-            u.label(eyebrow("属性检查器", paint));
-            u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                u.label(eyebrow("960×360", paint));
-            });
-        });
-        ui.add_space(4.);
-        paint
-            .panel(paint.control, 3)
-            .corner_radius(7)
-            .stroke(egui::Stroke::new(1.0_f32, paint.line))
-            .show(ui, |ui| {
-                let w = (ui.available_width() - 5.) / 2.;
-                ui.horizontal(|u| {
-                    u.spacing_mut().item_spacing.x = 5.;
-                    for (item, label) in
-                        [(Inspector::Card, "组件"), (Inspector::Background, "背景")]
-                    {
-                        if u.add_sized(
-                            [w.max(1.), 27.],
-                            active(label, item == self.inspector, paint),
-                        )
-                        .clicked()
-                        {
-                            self.inspector = item;
-                        }
-                    }
-                });
-            });
-        ui.separator();
-        if !self.online {
-            ui.label("等待后台连接");
-            return;
-        }
-        ui.add_space(6.);
-        match self.inspector {
-            Inspector::Card => self.card_settings(ui),
-            Inspector::Background => self.visual(ui),
-        }
-    }
     pub(super) fn themes(&mut self, ui: &mut egui::Ui, paint: Paint) {
         if !self.online {
             ui.label("连接后台后即可查看或保存此配置的视觉预设。");
