@@ -38,6 +38,18 @@ impl Sample {
         {
             return false;
         }
+        for (label, value, unit) in [
+            ("使用率", self.load, "%"),
+            ("温度", self.temperature, "°C"),
+            ("板载功耗", self.board_power, "W"),
+            ("芯片功耗", self.gpu_power, "W"),
+            ("已用显存", self.used_mib.map(f64::from), "MiB"),
+            ("总显存", self.total_mib.map(f64::from), "MiB"),
+        ] {
+            if let Some(value) = value.filter(|x| x.is_finite()) {
+                reading.raw("ADLX 原始", name, label, value, unit);
+            }
+        }
         reading.gpu_name = name.to_owned();
         reading.gpu_pct = load;
         reading.gpu_temp = temperature;

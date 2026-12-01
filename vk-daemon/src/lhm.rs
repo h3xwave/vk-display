@@ -222,6 +222,25 @@ fn cpu_kind(id: &str) -> Option<&str> {
     }
 }
 
+fn write_raw(reading: &mut Reading, id: &str, node: &Value) {
+    if let Some(value) = node["RawValue"].as_f64().filter(|v| v.is_finite()) {
+        let kind = node["Type"].as_str().unwrap_or_default();
+        let unit = match kind {
+            "Temperature" => "°C",
+            "Power" => "W",
+            "Load" => "%",
+            "Fan" => "RPM",
+            _ => kind,
+        };
+        reading.raw(
+            "LHM 原始",
+            id,
+            node["Text"].as_str().unwrap_or_default(),
+            value,
+            unit,
+        );
+    }
+}
 fn apply_cpu(tree: &Value, reading: &mut Reading) -> String {
     let mut stack = vec![tree];
     let mut cpu = None;
@@ -242,6 +261,7 @@ fn apply_cpu(tree: &Value, reading: &mut Reading) -> String {
     let mut temp: Option<(u8, i16)> = None;
     let mut watts = None;
     for_sensors(node, id, |sensor| {
+        write_raw(reading, id, sensor);
         let Some(n) = sensor["RawValue"].as_f64().filter(|n| n.is_finite()) else {
             return;
         };
@@ -317,7 +337,10 @@ fn apply_gpu(tree: &Value, wanted: &str, reading: &mut Reading) -> String {
     if gpu.name.trim().is_empty() {
         gpu.name = id.to_owned();
     }
-    for_sensors(node, id, |sensor| gpu.add(sensor));
+    for_sensors(node, id, |sensor| {
+        write_raw(reading, id, sensor);
+        gpu.add(sensor);
+    });
     if gpu.apply(reading) {
         format!("LHM GPU：{id}")
     } else {

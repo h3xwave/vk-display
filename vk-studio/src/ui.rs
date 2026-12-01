@@ -917,7 +917,7 @@ impl App {
         });
         ui.add_space(12.);
         ui.label(RichText::new("实时传感器读数").strong());
-        ui.small("上方配置决定卡片使用的数据源；HWiNFO 原始项另列。");
+        ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");
         if self
             .sensor_refresh
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))

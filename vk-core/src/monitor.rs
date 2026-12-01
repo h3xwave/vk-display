@@ -68,6 +68,25 @@ pub struct Reading {
     #[serde(skip)]
     pub sensor_rows: Vec<SensorRow>,
 }
+impl Reading {
+    pub fn raw(
+        &mut self,
+        source: &str,
+        group: &str,
+        name: &str,
+        value: impl std::fmt::Display,
+        unit: &str,
+    ) {
+        let clean = |s: &str, n| s.chars().filter(|c| !c.is_control()).take(n).collect();
+        self.sensor_rows.push(SensorRow {
+            source: clean(source, 32),
+            group: clean(group, 58),
+            name: clean(name, 58),
+            value: clean(&value.to_string(), 48),
+            unit: clean(unit, 16),
+        });
+    }
+}
 pub trait SensorProvider {
     fn sample(&mut self) -> Reading;
 }

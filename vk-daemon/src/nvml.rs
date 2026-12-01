@@ -39,6 +39,17 @@ impl Sample {
         if !r.gpu_name.is_empty() || self.name.is_empty() {
             return false;
         }
+        for (name, value, unit) in [
+            ("使用率", self.gpu_pct.map(u64::from), "%"),
+            ("温度", self.temperature.map(u64::from), "°C"),
+            ("功耗", self.power_mw.map(u64::from), "mW"),
+            ("已用显存", self.memory.map(|(n, _)| n), "B"),
+            ("总显存", self.memory.map(|(_, n)| n), "B"),
+        ] {
+            if let Some(value) = value {
+                r.raw("NVML 原始", &self.name, name, value, unit);
+            }
+        }
         r.gpu_name = self.name;
         r.gpu_pct = self.gpu_pct.filter(|v| *v <= 100).map(|v| v as u8);
         r.gpu_temp = self.temperature.filter(|v| *v <= 150).map(|v| v as i16);
