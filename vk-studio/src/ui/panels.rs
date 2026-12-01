@@ -107,29 +107,23 @@ impl App {
             ui.label(eyebrow("点选图层 · 拖动调整顺序", paint));
         }
         let w = ui.available_width();
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(w, 0.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    paint.group(10).show(ui, |ui| {
-                        ui.set_width((w - 22.).max(1.));
-                        if ui.button("VK03M  /  MS9132").clicked() {
-                            self.view = View::Device;
-                        }
-                        let (label, color) = self.connection(paint);
-                        ui.horizontal(|u| {
-                            dot(u, color);
-                            u.label(RichText::new(label).size(12.));
-                        });
-                        if let Some(s) = self.state.as_ref().filter(|_| self.online) {
-                            ui.label(s.working_set.map_or("工作集 --".into(), |n| {
-                                format!("工作集  {:.1} MiB", n as f64 / 1_048_576.0)
-                            }));
-                        }
-                    })
-                },
-            );
+        let footer_height = if self.online { 116. } else { 88. };
+        ui.add_space((ui.available_height() - footer_height).max(0.));
+        paint.group(10).show(ui, |ui| {
+            ui.set_width((w - 22.).max(1.));
+            if ui.button("VK03M  /  MS9132").clicked() {
+                self.view = View::Device;
+            }
+            let (label, color) = self.connection(paint);
+            ui.horizontal(|u| {
+                dot(u, color);
+                u.label(RichText::new(label).size(12.));
+            });
+            if let Some(s) = self.state.as_ref().filter(|_| self.online) {
+                ui.label(s.working_set.map_or("工作集 --".into(), |n| {
+                    format!("工作集  {:.1} MiB", n as f64 / 1_048_576.0)
+                }));
+            }
         });
     }
     pub(super) fn workspace_header(&mut self, ui: &mut egui::Ui, paint: Paint) {

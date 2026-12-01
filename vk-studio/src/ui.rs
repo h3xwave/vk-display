@@ -204,11 +204,14 @@ impl App {
                 }
                 Output::Frame(p) => {
                     let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &p);
+                    const FILTER: TextureOptions = TextureOptions {
+                        minification: egui::TextureFilter::Linear,
+                        ..TextureOptions::NEAREST
+                    };
                     if let Some(t) = &mut self.texture {
-                        t.set(image, TextureOptions::NEAREST);
+                        t.set(image, FILTER);
                     } else {
-                        self.texture =
-                            Some(ctx.load_texture("daemon_rgba", image, TextureOptions::NEAREST));
+                        self.texture = Some(ctx.load_texture("daemon_rgba", image, FILTER));
                     }
                 }
             }
@@ -422,8 +425,8 @@ impl App {
                 self.active = self.active.min(n - 2);
             }
         });
-        ui.horizontal_wrapped(|u| {
-            u.label("所选卡片宽度");
+        ui.label("所选卡片宽度");
+        ui.horizontal(|u| {
             for span in 1..=3 {
                 let Some(card) = self.draft.cards.get(self.active) else {
                     break;
@@ -1330,6 +1333,20 @@ mod tests {
                         |ctx| app.draw_workspace(ctx),
                     );
                     assert!(out.shapes.len() > 20);
+                    let footer_in_bounds = out.shapes.iter().any(|p| {
+                        if let egui::Shape::Rect(rect) = &p.shape {
+                            rect.fill == Paint::from(true, 0).card
+                                && rect.rect.right() < 186.
+                                && rect.rect.top() > 550.
+                                && rect.rect.bottom() < 721.
+                        } else {
+                            false
+                        }
+                    });
+                    assert!(
+                        footer_in_bounds,
+                        "sidebar footer must stay visible on {view:?} at {width}px"
+                    );
                     let visible = out
                         .shapes
                         .iter()
