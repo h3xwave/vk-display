@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import mmap
+import shutil
 import sys
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ p.add_argument("--bin", required=True, type=Path)
 p.add_argument("--evidence", type=Path)
 p.add_argument("--gui", action="store_true")
 p.add_argument("--daemon-only", action="store_true")
+p.add_argument("--portable", action="store_true", help="stage the binaries and verify a portable-profile restart")
 a = p.parse_args()
 bin_dir = a.bin.resolve()
 win = sys.platform == "win32"
@@ -31,14 +33,22 @@ if ev:
 with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
     d = Path(d)
     cfg = d / "config.toml"
+    config_args = ["--config", cfg]
+    if a.portable:
+        for binary in ((daemon,) if a.daemon_only else (daemon, studio)):
+            shutil.copy2(binary, d / binary.name)
+        daemon, studio = d / daemon.name, d / studio.name
+        (d / "portable.flag").touch()
+        config_args = []
     trace = d / "daemon-stderr.log"
     trace_file = trace.open("wb")
-    proc = subprocess.Popen([daemon, "serve", "--demo", "--no-tray", "--config", cfg],
-                            env={**os.environ, "VK_DISPLAY_MOCK_TRACE":"1"},
-                            stdout=subprocess.DEVNULL, stderr=trace_file)
-    try:
+    def start():
+        return subprocess.Popen([daemon, "serve", "--demo", "--no-tray", *config_args],
+                                env={**os.environ, "VK_DISPLAY_MOCK_TRACE":"1"},
+                                stdout=subprocess.DEVNULL, stderr=trace_file)
+    def wait_ready(proc):
         for _ in range(100):
-            result = subprocess.run([daemon,"ctl","--config",cfg,"status"],capture_output=True)
+            result = subprocess.run([daemon,"ctl",*config_args,"status"],capture_output=True,timeout=5)
             if result.returncode == 0:
                 break
             if proc.poll() is not None:
@@ -46,6 +56,9 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             time.sleep(.04)
         else:
             raise RuntimeError("daemon not ready: " + result.stderr.decode() + "\n" + trace.read_text(errors="replace")[-3500:])
+    proc = start()
+    try:
+        wait_ready(proc)
         # Synthetic IPC only: no TCP or USB.
         key = cfg.with_suffix(".ipc-key").read_text()
         path = (r"\\.\pipe" + "\\" if win else "\0") + "vk_display_ctl_" + key
@@ -123,7 +136,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         def snap(name):
             out=d/name
             if not a.daemon_only:
-                subprocess.run([studio,"--config",cfg,"--snapshot",out],check=True)
+                subprocess.run([studio,*config_args,"--snapshot",out],check=True,timeout=10)
                 data=out.read_bytes()
                 assert data[:2]==b"BM" and struct.unpack_from("<ii",data,18)==(960,360)
                 return data[54:]
@@ -162,7 +175,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             switch["display"]["flip"]=False
             st=state()
             assert request("update",instance=st["instance"],base=st["revision"],config=switch)["ok"]
-            subprocess.run([studio,"--config",cfg,"--smoke-screenshot",out],check=True,timeout=30)
+            subprocess.run([studio,*config_args,"--smoke-screenshot",out],check=True,timeout=30)
             raw=out.read_bytes()
             assert raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw)>3000
             assert proc.poll() is None
@@ -176,6 +189,19 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert proc.wait(timeout=5)==0
         assert not list(d.glob("preview-*.map"))
         print("preview mapping reclaimed after inactivity; controlled daemon exit: PASS")
+        if a.portable:
+            with cfg.open("rb") as f:
+                persisted = tomllib.load(f)
+            proc = start()
+            wait_ready(proc)
+            restarted = state()
+            assert restarted["mock"] and restarted["instance"] != base["instance"]
+            assert restarted["config"]["cards"] == persisted["cards"]
+            assert restarted["config"]["display"]["flip"] == persisted["display"]["flip"]
+            wait_until(lambda: state()["frame_no"])
+            assert any(snap("reopened.bmp"))
+            assert request("quit")["ok"] and proc.wait(timeout=5) == 0
+            print("portable profile beside executables, settings and framebuffer restored after restart: PASS")
     finally:
         if proc.poll() is None:
             proc.terminate()

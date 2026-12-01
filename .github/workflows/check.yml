@@ -19,10 +19,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo build --locked --workspace
+      - run: cargo build --locked --workspace --release
       - name: Mock daemon plus editor framebuffer
         timeout-minutes: 2
-        run: python evidence/mock_e2e.py --bin target/debug
+        run: python evidence/mock_e2e.py --bin target/release --portable
 
       - name: Install virtual display and CJK fonts
         if: runner.os == 'Linux'
@@ -36,5 +36,4 @@ jobs:
         timeout-minutes: 2
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
-        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/debug --gui
-      - run: cargo build --locked --workspace --release
+        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/release --portable --gui
