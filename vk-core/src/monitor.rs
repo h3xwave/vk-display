@@ -220,11 +220,22 @@ impl Renderer {
             }
         }
         effects(&mut self.frame, &c.background, frame_no);
-        self.txt(15, 9, 0, "VK / DISPLAY", 500, [211, 222, 241]);
-        self.txt(790, 9, 0, "SYSTEM MONITOR", 155, [163, 182, 210]);
+        self.txt(15, 9, 0, "VK / DISPLAY", 500, [211, 222, 241, 255]);
+        self.txt(790, 9, 0, "SYSTEM MONITOR", 155, [163, 182, 210, 255]);
         for (card, b) in c.cards.iter().zip(tiles(c)) {
             rect(&mut self.frame, b.x, b.y, b.w, b.h, [9, 17, 30, 218]);
-            rect(&mut self.frame, b.x, b.y, 3, b.h, card.accent);
+            if let Some(color) = card.border {
+                for (x, y, w, h) in [
+                    (b.x, b.y, b.w, 2),
+                    (b.x, b.y + b.h - 2, b.w, 2),
+                    (b.x, b.y + 2, 2, b.h - 4),
+                    (b.x + b.w - 2, b.y + 2, 2, b.h - 4),
+                ] {
+                    rect(&mut self.frame, x, y, w, h, color);
+                }
+            } else {
+                rect(&mut self.frame, b.x, b.y, 3, b.h, card.accent);
+            }
             let t = card.metric;
             let (main, detail, activity) = value(t, r);
             let art = if t == Metric::Music {
@@ -243,14 +254,14 @@ impl Renderer {
                 }
             }
             let max = b.w.saturating_sub(if art.is_some() { 82 } else { 26 });
-            self.txt(b.x + 13, b.y + 6, 0, t.label(), max, [165, 184, 211]);
+            self.txt(b.x + 13, b.y + 6, 0, t.label(), max, [165, 184, 211, 255]);
             self.txt(
                 b.x + 13,
                 b.y + 23,
                 if b.h > 90 { 2 } else { 1 },
                 &main,
                 max,
-                [242, 246, 253],
+                card.highlight.unwrap_or([242, 246, 253, 255]),
             );
             if b.h > 64 {
                 self.txt(
@@ -259,7 +270,7 @@ impl Renderer {
                     0,
                     &detail,
                     max,
-                    [165, 184, 211],
+                    [165, 184, 211, 255],
                 );
             }
             if let Some(p) = activity {
@@ -277,7 +288,7 @@ impl Renderer {
                     b.y + b.h - 8,
                     max * u32::from(p) / 100,
                     3,
-                    card.accent,
+                    card.progress.unwrap_or(card.accent),
                 );
             }
         }
@@ -292,7 +303,10 @@ impl Renderer {
         self.frame.data()
     }
 
-    fn txt(&mut self, x: u32, y: u32, s: u8, text: &str, max: u32, rgb: [u8; 3]) {
+    fn txt(&mut self, x: u32, y: u32, s: u8, text: &str, max: u32, rgba: [u8; 4]) {
+        if rgba[3] == 0 {
+            return;
+        }
         let buffer = match s {
             1 => &mut self.medium,
             2 => &mut self.big,
@@ -334,7 +348,7 @@ impl Renderer {
         buffer.draw(
             f,
             &mut self.swash,
-            Color::rgb(rgb[0], rgb[1], rgb[2]),
+            Color::rgb(rgba[0], rgba[1], rgba[2]),
             |px, py, w, h, color| {
                 for dy in 0..h as i32 {
                     for dx in 0..w as i32 {
@@ -345,7 +359,7 @@ impl Renderer {
                         let (a, b) = (x + sx as u32, y + sy as u32);
                         if a < WIDTH as u32 && b < HEIGHT as u32 {
                             let i = (b as usize * WIDTH + a as usize) * 4;
-                            let aa = u16::from(color.a());
+                            let aa = u16::from(color.a()) * u16::from(rgba[3]) / 255;
                             for (p, c) in
                                 data[i..i + 3]
                                     .iter_mut()
@@ -491,6 +505,29 @@ fn effects(p: &mut Pixmap, b: &Background, n: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_card_colors_render_and_roundtrip() {
+        let mut c = Config::default();
+        let read = Reading {
+            cpu_pct: Some(50),
+            ..Reading::default()
+        };
+        let b = tiles(&c)[0];
+        let mut r = Renderer::new();
+        let old = r.render(&c, &read, Path::new("."), 0).to_vec();
+        c.cards[0].border = Some([240, 20, 30, 255]);
+        c.cards[0].progress = Some([10, 220, 35, 255]);
+        c.cards[0].highlight = Some([255, 255, 0, 0]);
+        let saved: Config = toml::from_str(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(saved, c);
+        let themed = r.render(&saved, &read, Path::new("."), 0);
+        let offset = |x, y| (x + y * WIDTH as u32) as usize * 4;
+        let edge = offset(b.x + b.w / 2, b.y);
+        let bar = offset(b.x + 22, b.y + b.h - 8);
+        assert_eq!(&themed[edge..edge + 4], &[240, 20, 30, 255]);
+        assert_eq!(&themed[bar..bar + 4], &[10, 220, 35, 255]);
+        assert_ne!(&old[bar..bar + 4], &themed[bar..bar + 4]);
+    }
     #[test]
     fn layout_and_render() {
         let mut c = Config::default();

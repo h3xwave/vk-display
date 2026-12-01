@@ -40,6 +40,12 @@ pub struct Card {
     pub metric: Metric,
     pub span: u8,
     pub accent: [u8; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<[u8; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<[u8; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<[u8; 4]>,
 }
 impl Default for Card {
     fn default() -> Self {
@@ -47,6 +53,9 @@ impl Default for Card {
             metric: Metric::Cpu,
             span: 1,
             accent: [110, 183, 254, 255],
+            border: None,
+            progress: None,
+            highlight: None,
         }
     }
 }
@@ -63,6 +72,7 @@ impl Card {
             metric,
             span: 1,
             accent,
+            ..Self::default()
         }
     }
 }

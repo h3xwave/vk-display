@@ -414,8 +414,16 @@ impl App {
                         }
                     });
                 u.add(egui::Slider::new(&mut c.span, 1..=3).text("列宽"));
-                u.label("强调色");
-                u.color_edit_button_srgba_unmultiplied(&mut c.accent);
+            });
+            ui.horizontal_wrapped(|u| {
+                color_override(u, "边框色", &mut c.border, c.accent);
+                color_override(u, "进度条色", &mut c.progress, c.accent);
+                color_override(u, "数值高亮色", &mut c.highlight, [242, 246, 253, 255]);
+                if u.button("恢复默认配色").clicked() {
+                    c.border = None;
+                    c.progress = None;
+                    c.highlight = None;
+                }
             });
         }
     }
@@ -944,6 +952,17 @@ fn worker(
             }
         }
         frame_at = Instant::now() + Duration::from_millis(if connected { 55 } else { 300 });
+    }
+}
+
+fn color_override(ui: &mut egui::Ui, label: &str, color: &mut Option<[u8; 4]>, fallback: [u8; 4]) {
+    ui.label(label);
+    let mut value = color.unwrap_or(fallback);
+    if ui
+        .color_edit_button_srgba_unmultiplied(&mut value)
+        .changed()
+    {
+        *color = Some(value);
     }
 }
 

@@ -116,6 +116,8 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         config["sensor"]["interval_ms"]=5000
         config["cards"]=[{"metric":"music","span":2,"accent":[255,110,172,255]},
                          {"metric":"memory","span":1,"accent":[114,228,169,255]}]
+        config["cards"][1].update(border=[31,81,171,255],progress=[25,190,239,255],
+                                  highlight=[240,204,88,200])
         config["display"]["flip"]=True
         config["presets"][0]["visual"]={
             "background": {**config["background"], "dim": 42, "effect": "stars"},
