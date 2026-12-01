@@ -469,6 +469,37 @@ impl App {
             }
         });
         ui.add_space(2.);
+        inspector::title(ui, "副屏底色", paint);
+        inspector::section(ui, paint, |u| {
+            let mut enabled = b.solid.is_some();
+            if u.checkbox(&mut enabled, "自定义纯色底板").changed() {
+                b.solid = enabled.then_some([14, 23, 38]);
+            }
+            if let Some(solid) = b.solid.as_mut() {
+                u.horizontal(|u| {
+                    u.color_edit_button_srgb(solid);
+                    for &rgb in &[
+                        [245, 245, 247],
+                        [232, 238, 245],
+                        [20, 20, 22],
+                        [14, 23, 38],
+                        [28, 20, 33],
+                        [16, 29, 24],
+                    ] {
+                        let (r, resp) =
+                            u.allocate_exact_size(egui::vec2(16., 17.), egui::Sense::click());
+                        u.painter()
+                            .rect_filled(r, 3., Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                        if resp.clicked() {
+                            *solid = rgb;
+                        }
+                    }
+                });
+                u.small("配置壁纸时优先显示壁纸。");
+            }
+            u.checkbox(&mut b.light_lcd, "浅色副屏样式");
+        });
+        ui.add_space(2.);
         inspector::title(ui, "画面融合", paint);
         inspector::section(ui, paint, |u| {
             u.add_enabled(

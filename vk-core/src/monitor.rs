@@ -1,6 +1,6 @@
 use crate::{
     HEIGHT, WIDTH,
-    config::{Background, Config, Effect, Metric, layout},
+    config::{Background, CardStyle, Config, Effect, Metric, layout},
 };
 use cosmic_text::{
     Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
@@ -61,6 +61,10 @@ pub struct Reading {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nvml_adapters: Vec<NvmlAdapter>,
     pub media: String,
+    #[serde(skip)]
+    pub clock: Option<(u8, u8, u8)>,
+    #[serde(skip)]
+    pub trends: [std::collections::VecDeque<Option<f32>>; 4],
     #[serde(skip)]
     pub sensor_rows: Vec<SensorRow>,
 }
@@ -130,6 +134,14 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
             format!("↑ {}", rate(r.up)),
             None,
         ),
+        Metric::Clock => (
+            r.clock.map_or_else(
+                || "--:--:--".into(),
+                |(h, m, s)| format!("{h:02}:{m:02}:{s:02}"),
+            ),
+            "本机时间".into(),
+            None,
+        ),
         Metric::Music => r.music.as_ref().map_or_else(
             || ("无正在播放的音乐".into(), "--".into(), None),
             |m| {
@@ -147,11 +159,37 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
     }
 }
 
+pub fn trend_slot(metric: Metric) -> Option<usize> {
+    match metric {
+        Metric::Cpu => Some(0),
+        Metric::Gpu => Some(1),
+        Metric::Memory => Some(2),
+        Metric::Network => Some(3),
+        _ => None,
+    }
+}
+pub fn append_trends(next: &mut Reading, old: &mut Reading) {
+    next.trends = std::mem::take(&mut old.trends);
+    let values = [
+        next.cpu_pct.map(f32::from),
+        next.gpu_pct.map(f32::from),
+        ratio(next.ram_used, next.ram_total).map(f32::from),
+        next.down.map(|x| x as f32),
+    ];
+    for (series, value) in next.trends.iter_mut().zip(values) {
+        if series.len() == 32 {
+            series.pop_front();
+        }
+        series.push_back(value);
+    }
+}
 /// Compare formatted card data instead of provider diagnostics and hidden metrics.
 pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
     c.cards.iter().any(|card| {
         let metric = card.metric;
         value(metric, a) != value(metric, b)
+            || card.style == CardStyle::Trend
+                && trend_slot(metric).is_some_and(|i| a.trends[i] != b.trends[i])
             || metric == Metric::Music
                 && a.music.as_ref().map(|m| m.cover.as_slice())
                     != b.music.as_ref().map(|m| m.cover.as_slice())
@@ -241,6 +279,14 @@ impl Renderer {
         }
         if let Some(b) = &self.wallpaper {
             self.frame.data_mut().copy_from_slice(b.data());
+        } else if let Some([r, g, b]) = c.background.solid {
+            let shade = |v: u8| (u16::from(v) * u16::from(100 - c.background.dim) / 100) as u8;
+            self.frame.fill(tiny_skia::Color::from_rgba8(
+                shade(r),
+                shade(g),
+                shade(b),
+                255,
+            ));
         } else {
             for (y, row) in self
                 .frame
@@ -259,12 +305,41 @@ impl Renderer {
             }
         }
         effects(&mut self.frame, &c.background, frame_no);
-        self.txt(15, 9, 0, "VK / DISPLAY", 500, [211, 222, 241, 255]);
-        self.txt(790, 9, 0, "SYSTEM MONITOR", 155, [163, 182, 210, 255]);
+        let bright = c.background.light_lcd;
+        let main_ink = if bright {
+            [24, 37, 53, 255]
+        } else {
+            [242, 246, 253, 255]
+        };
+        let sub_ink = if bright {
+            [48, 66, 87, 255]
+        } else {
+            [165, 184, 211, 255]
+        };
+        self.txt(15, 9, 0, "VK / DISPLAY", 500, main_ink);
+        self.txt(790, 9, 0, "SYSTEM MONITOR", 155, sub_ink);
         for (card, b) in c.cards.iter().zip(tiles(c)) {
-            let soft = c.background.effect == Effect::Aurora;
+            let style = if card.style.supports(card.metric) {
+                card.style
+            } else {
+                CardStyle::Classic
+            };
+            let soft = c.background.effect == Effect::Aurora || style == CardStyle::Glass;
             if soft {
-                rect(&mut self.frame, b.x, b.y, b.w, b.h, [21, 28, 40, 170]);
+                if style != CardStyle::Minimal {
+                    rect(
+                        &mut self.frame,
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h,
+                        if bright {
+                            [250, 252, 255, 219]
+                        } else {
+                            [21, 28, 40, 170]
+                        },
+                    );
+                }
                 for (x, y, w, h) in [
                     (b.x, b.y, b.w, 1),
                     (b.x, b.y + b.h - 1, b.w, 1),
@@ -280,8 +355,19 @@ impl Renderer {
                         card.border.unwrap_or([142, 161, 186, 120]),
                     );
                 }
-            } else {
-                rect(&mut self.frame, b.x, b.y, b.w, b.h, [9, 17, 30, 218]);
+            } else if style != CardStyle::Minimal {
+                rect(
+                    &mut self.frame,
+                    b.x,
+                    b.y,
+                    b.w,
+                    b.h,
+                    if bright {
+                        [250, 252, 255, 227]
+                    } else {
+                        [9, 17, 30, 218]
+                    },
+                );
             }
             if let Some(color) = card.border {
                 for (x, y, w, h) in [
@@ -292,11 +378,18 @@ impl Renderer {
                 ] {
                     rect(&mut self.frame, x, y, w, h, color);
                 }
-            } else if !soft {
+            } else if !soft && style != CardStyle::Minimal {
                 rect(&mut self.frame, b.x, b.y, 3, b.h, card.accent);
             }
             let t = card.metric;
-            let (main, detail, activity) = value(t, r);
+            let (main, mut detail, activity) = value(t, r);
+            if !card.show_details && matches!(t, Metric::Cpu | Metric::Gpu) {
+                detail = if t == Metric::Cpu {
+                    r.cpu_name.clone()
+                } else {
+                    r.gpu_name.clone()
+                };
+            }
             let art = if t == Metric::Music {
                 r.music
                     .as_ref()
@@ -312,8 +405,45 @@ impl Renderer {
                     self.frame.data_mut()[start..start + 48 * 4].copy_from_slice(src);
                 }
             }
-            let max = b.w.saturating_sub(if art.is_some() { 82 } else { 26 });
-            self.txt(b.x + 13, b.y + 6, 0, t.label(), max, [165, 184, 211, 255]);
+            let gauge = style == CardStyle::Gauge && b.h >= 88 && b.w >= 188;
+            let max =
+                b.w.saturating_sub(if art.is_some() || gauge { 82 } else { 26 });
+            self.txt(b.x + 13, b.y + 6, 0, t.label(), max, sub_ink);
+            if card.show_divider {
+                rect(
+                    &mut self.frame,
+                    b.x + 13,
+                    b.y + 21,
+                    max,
+                    1,
+                    [132, 151, 174, 130],
+                );
+            }
+            if gauge && let Some(n) = activity {
+                gauge_ring(
+                    &mut self.frame,
+                    (b.x + b.w - 42) as f32,
+                    (b.y + b.h / 2) as f32,
+                    n,
+                    card.progress.unwrap_or(card.accent),
+                );
+            }
+            if style == CardStyle::Trend
+                && let Some(slot) = trend_slot(t)
+                && b.h >= 105
+            {
+                draw_trend(
+                    &mut self.frame,
+                    b,
+                    &r.trends[slot],
+                    if t == Metric::Network {
+                        None
+                    } else {
+                        Some(100.)
+                    },
+                    card.progress.unwrap_or(card.accent),
+                );
+            }
             self.txt(
                 b.x + 13,
                 b.y + if soft && b.h >= 180 {
@@ -324,7 +454,7 @@ impl Renderer {
                 if b.h > 90 { 2 } else { 1 },
                 &main,
                 max,
-                card.highlight.unwrap_or([242, 246, 253, 255]),
+                card.highlight.unwrap_or(main_ink),
             );
             if b.h > 64 {
                 self.txt(
@@ -339,10 +469,12 @@ impl Renderer {
                     0,
                     &detail,
                     max,
-                    [165, 184, 211, 255],
+                    sub_ink,
                 );
             }
-            if let Some(p) = activity {
+            if card.show_bar
+                && let Some(p) = activity
+            {
                 rect(
                     &mut self.frame,
                     b.x + 13,
@@ -541,6 +673,70 @@ fn rect(p: &mut Pixmap, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
     paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
     p.fill_rect(rect, &paint, Transform::identity(), None);
 }
+fn stroke_path(p: &mut Pixmap, path: tiny_skia::PathBuilder, color: [u8; 4], width: f32) {
+    let Some(path) = path.finish() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+    let stroke = tiny_skia::Stroke {
+        width,
+        line_cap: tiny_skia::LineCap::Round,
+        ..Default::default()
+    };
+    p.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+fn gauge_ring(p: &mut Pixmap, x: f32, y: f32, n: u8, ink: [u8; 4]) {
+    for (count, color) in [
+        (36, [115, 136, 158, 108]),
+        (36 * usize::from(n.min(100)) / 100, ink),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        let mut path = tiny_skia::PathBuilder::new();
+        for i in 0..=count {
+            let t = i as f32 * std::f32::consts::TAU / 36. - std::f32::consts::FRAC_PI_2;
+            let pt = (x + t.cos() * 24., y + t.sin() * 24.);
+            if i == 0 {
+                path.move_to(pt.0, pt.1);
+            } else {
+                path.line_to(pt.0, pt.1);
+            }
+        }
+        stroke_path(p, path, color, 4.);
+    }
+}
+fn draw_trend(
+    p: &mut Pixmap,
+    b: Tile,
+    s: &std::collections::VecDeque<Option<f32>>,
+    max: Option<f32>,
+    ink: [u8; 4],
+) {
+    if s.len() < 2 {
+        return;
+    }
+    let max = max.unwrap_or_else(|| s.iter().flatten().copied().fold(1.0_f32, f32::max));
+    let h = if b.h >= 160 { 38. } else { 14. };
+    let mut path = tiny_skia::PathBuilder::new();
+    let mut prev = false;
+    for (i, v) in s.iter().enumerate() {
+        if let Some(v) = v {
+            let x = b.x as f32 + 13. + (b.w - 26) as f32 * i as f32 / (s.len() - 1) as f32;
+            let y = (b.y + b.h - 14) as f32 - h * (v / max).clamp(0., 1.);
+            if prev {
+                path.line_to(x, y);
+            } else {
+                path.move_to(x, y);
+            }
+            prev = true;
+        } else {
+            prev = false;
+        }
+    }
+    stroke_path(p, path, ink, 2.);
+}
 fn effects(p: &mut Pixmap, b: &Background, n: u64) {
     let alpha = (u16::from(b.effect_opacity) * 120 / 100) as u8;
     let color = [100, 170, 242, alpha];
@@ -594,6 +790,41 @@ fn effects(p: &mut Pixmap, b: &Background, n: u64) {
 mod tests {
     use super::*;
     use crate::config::Card;
+    #[test]
+    fn clock_and_trend_render_real_samples_and_keep_the_history_bounded() {
+        let mut c = Config::default();
+        let mut a = Reading {
+            clock: Some((9, 1, 2)),
+            ..Default::default()
+        };
+        let b = Reading {
+            clock: Some((9, 1, 3)),
+            ..Default::default()
+        };
+        c.cards = vec![crate::config::Card::metric(Metric::Clock)];
+        assert!(visible_reading_changed(&c, &a, &b));
+        assert_eq!(value(Metric::Clock, &a).0, "09:01:02");
+        for i in 0..36 {
+            let mut next = Reading {
+                cpu_pct: Some(i),
+                ..Default::default()
+            };
+            append_trends(&mut next, &mut a);
+            a = next;
+        }
+        assert_eq!(
+            (a.trends[0].len(), a.trends[0][0], a.trends[0][31]),
+            (32, Some(4.), Some(35.))
+        );
+        c.cards[0] = crate::config::Card::metric(Metric::Cpu);
+        c.cards[0].style = CardStyle::Gauge;
+        c.background.solid = Some([240, 243, 255]);
+        c.background.light_lcd = true;
+        let mut r = Renderer::new();
+        let gauge = r.render(&c, &a, Path::new("."), 0).to_vec();
+        c.cards[0].style = CardStyle::Trend;
+        assert_ne!(gauge, r.render(&c, &a, Path::new("."), 0));
+    }
     #[test]
     fn reference_theme_renders_aurora_and_does_not_override_the_saved_default() {
         let mut cfg = Config::default();

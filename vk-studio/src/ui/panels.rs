@@ -270,6 +270,7 @@ impl App {
                         Metric::Memory => "内存",
                         Metric::Network => "网络",
                         Metric::Music => "音乐",
+                        Metric::Clock => "时钟",
                     };
                     let response = u
                         .add_enabled_ui(can_add, |u| {
@@ -539,6 +540,7 @@ impl App {
             vram_total: Some(12 << 30),
             up: Some(219_000),
             down: Some(8_598_000),
+            clock: Some((12, 34, 56)),
             music: Some(vk_core::monitor::Music {
                 title: "霓虹轨道".into(),
                 artist: "示例曲目".into(),

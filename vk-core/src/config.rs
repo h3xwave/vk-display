@@ -15,14 +15,16 @@ pub enum Metric {
     Memory,
     Network,
     Music,
+    Clock,
 }
 impl Metric {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Cpu,
         Self::Gpu,
         Self::Memory,
         Self::Network,
         Self::Music,
+        Self::Clock,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -31,6 +33,45 @@ impl Metric {
             Self::Memory => "内存",
             Self::Network => "网络流量",
             Self::Music => "正在播放",
+            Self::Clock => "数字时钟",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CardStyle {
+    #[default]
+    Classic,
+    Glass,
+    Minimal,
+    Gauge,
+    Trend,
+}
+impl CardStyle {
+    pub const ALL: [Self; 5] = [
+        Self::Classic,
+        Self::Glass,
+        Self::Minimal,
+        Self::Gauge,
+        Self::Trend,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "经典",
+            Self::Glass => "玻璃",
+            Self::Minimal => "极简",
+            Self::Gauge => "仪表",
+            Self::Trend => "趋势",
+        }
+    }
+    pub fn supports(self, m: Metric) -> bool {
+        match self {
+            Self::Gauge => matches!(m, Metric::Cpu | Metric::Gpu | Metric::Memory),
+            Self::Trend => matches!(
+                m,
+                Metric::Cpu | Metric::Gpu | Metric::Memory | Metric::Network
+            ),
+            _ => true,
         }
     }
 }
@@ -40,6 +81,14 @@ pub struct Card {
     pub metric: Metric,
     pub span: u8,
     pub accent: [u8; 4],
+    #[serde(skip_serializing_if = "classic_style")]
+    pub style: CardStyle,
+    #[serde(skip_serializing_if = "enabled")]
+    pub show_bar: bool,
+    #[serde(skip_serializing_if = "enabled")]
+    pub show_details: bool,
+    #[serde(skip_serializing_if = "disabled")]
+    pub show_divider: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<[u8; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,12 +96,25 @@ pub struct Card {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight: Option<[u8; 4]>,
 }
+fn classic_style(s: &CardStyle) -> bool {
+    *s == CardStyle::Classic
+}
+fn enabled(v: &bool) -> bool {
+    *v
+}
+fn disabled(v: &bool) -> bool {
+    !*v
+}
 impl Default for Card {
     fn default() -> Self {
         Self {
             metric: Metric::Cpu,
             span: 1,
             accent: [110, 183, 254, 255],
+            style: CardStyle::Classic,
+            show_bar: true,
+            show_details: true,
+            show_divider: false,
             border: None,
             progress: None,
             highlight: None,
@@ -67,6 +129,7 @@ impl Card {
             Metric::Memory => [104, 223, 196, 255],
             Metric::Network => [252, 181, 104, 255],
             Metric::Music => [246, 153, 204, 255],
+            Metric::Clock => [123, 186, 250, 255],
         };
         Self {
             metric,
@@ -147,6 +210,10 @@ impl Default for Display {
 #[serde(default, deny_unknown_fields)]
 pub struct Background {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solid: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "disabled")]
+    pub light_lcd: bool,
     pub crop: [u16; 4],
     pub blur: u8,
     pub dim: u8,
@@ -160,6 +227,8 @@ impl Default for Background {
     fn default() -> Self {
         Self {
             path: String::new(),
+            solid: None,
+            light_lcd: false,
             crop: [0, 0, 10000, 10000],
             blur: 0,
             dim: 28,

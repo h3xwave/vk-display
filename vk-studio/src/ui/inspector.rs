@@ -187,6 +187,49 @@ impl App {
                 }
             });
         });
+        egui::CollapsingHeader::new("更多样式与显示选项").show(ui, |ui| {
+            section(ui, paint, |u| {
+                use vk_core::config::CardStyle;
+                let c = &mut self.draft.cards[self.active];
+                egui::ComboBox::from_id_salt("card_style")
+                    .selected_text(c.style.label())
+                    .show_ui(u, |u| {
+                        for style in CardStyle::ALL
+                            .into_iter()
+                            .filter(|style| style.supports(c.metric))
+                        {
+                            u.selectable_value(&mut c.style, style, style.label());
+                        }
+                    });
+                u.checkbox(&mut c.show_bar, "进度条");
+                u.checkbox(&mut c.show_details, "温度、功耗和显存");
+                u.checkbox(&mut c.show_divider, "标题分割线");
+                u.horizontal(|u| {
+                    for [r, g, b] in [
+                        [0, 122, 255],
+                        [52, 199, 89],
+                        [175, 82, 222],
+                        [255, 45, 85],
+                        [255, 149, 0],
+                        [90, 200, 250],
+                        [29, 29, 31],
+                        [245, 245, 247],
+                    ] {
+                        let (rect, resp) =
+                            u.allocate_exact_size(egui::vec2(15., 17.), egui::Sense::click());
+                        let rgba = [r, g, b, 255];
+                        u.painter()
+                            .rect_filled(rect, 3., Color32::from_rgb(r, g, b));
+                        if resp.on_hover_text(rgba_hex(rgba)).clicked() {
+                            c.accent = rgba;
+                            c.border = None;
+                            c.progress = None;
+                        }
+                    }
+                });
+            });
+            ui.add_space(2.);
+        });
         ui.add_space(5.);
     }
 }
@@ -245,6 +288,7 @@ fn metric_info(metric: Metric) -> (&'static str, &'static str) {
         Metric::Memory => ("硬件监控", "显示内存用量与占用比例。"),
         Metric::Network => ("网络监控", "显示当前上传和下载速率。"),
         Metric::Music => ("媒体播放", "显示曲目、艺人和可用的封面。"),
+        Metric::Clock => ("时间", "按本机时区显示时、分、秒。"),
     }
 }
 fn rgba_hex(rgba: [u8; 4]) -> String {
@@ -338,6 +382,11 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
             line(5., -7., 5., 6.);
             line(5., 6., 8., 3.);
             line(5., 6., 2., 3.);
+        }
+        Metric::Clock => {
+            p.circle_stroke(c, 9., stroke);
+            line(0., 0., 0., -5.);
+            line(0., 0., 5., 0.);
         }
         Metric::Music => {
             line(-3., 5., -3., -6.);

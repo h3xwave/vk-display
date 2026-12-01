@@ -164,6 +164,7 @@ pub fn run(opts: Options) -> io::Result<()> {
     let mut last_preview: Option<Instant> = None;
     let mut published = 0;
     let mut sensor_due = Instant::now();
+    let mut clock_due = Instant::now();
     let mut render_due = Instant::now();
     let mut controls_changed = true;
     let mut animation_no = 0u64;
@@ -252,7 +253,24 @@ pub fn run(opts: Options) -> io::Result<()> {
             if sampling.music && !opts.demo {
                 v.media = "GSMTC 仅在 Windows 可用".into();
             }
+            if epoch == sampling.epoch {
+                v.clock = reading.clock;
+                if cfg
+                    .cards
+                    .iter()
+                    .any(|c| c.style == vk_core::config::CardStyle::Trend)
+                {
+                    vk_core::monitor::append_trends(&mut v, &mut reading);
+                    updated = true;
+                }
+            }
             updated |= sampling.apply(epoch, v, &mut reading, &cfg);
+        }
+        if cfg.cards.iter().any(|c| c.metric == Metric::Clock) && now >= clock_due {
+            let current = local_clock();
+            updated |= reading.clock != current;
+            reading.clock = current;
+            clock_due = now + Duration::from_millis(200);
         }
         if !sensor_busy && now >= sensor_due {
             sensor_busy = tx
@@ -525,6 +543,33 @@ pub fn run(opts: Options) -> io::Result<()> {
     let save = if version.dirty { cfg.save(&p) } else { Ok(()) };
     log_event(ep.root(), &format!("daemon stopped: {result:?}"));
     save
+}
+
+fn local_clock() -> Option<(u8, u8, u8)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+        let mut t = SYSTEMTIME::default();
+        unsafe {
+            GetLocalTime(&mut t);
+        }
+        Some((t.wHour as u8, t.wMinute as u8, t.wSecond as u8))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as libc::time_t;
+        let mut out = std::mem::MaybeUninit::<libc::tm>::uninit();
+        let result = unsafe { libc::localtime_r(&secs, out.as_mut_ptr()) };
+        if result.is_null() {
+            None
+        } else {
+            let t = unsafe { out.assume_init() };
+            Some((t.tm_hour as u8, t.tm_min as u8, t.tm_sec as u8))
+        }
+    }
 }
 
 fn log_event(root: &std::path::Path, msg: &str) {
