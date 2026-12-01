@@ -19,6 +19,7 @@ impl Default for Health {
                 bulk: "模拟模式".into(),
                 official: "模拟模式".into(),
                 descriptor: "未检查".into(),
+                ..Doctor::default()
             },
             count: 0,
         }

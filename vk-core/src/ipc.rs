@@ -53,6 +53,137 @@ pub struct Doctor {
     pub bulk: String,
     pub official: String,
     pub descriptor: String,
+    #[serde(default)]
+    pub levels: DoctorLevels,
+}
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckLevel {
+    #[default]
+    Pending,
+    Ready,
+    Attention,
+    Blocked,
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct DoctorLevels {
+    pub usb: CheckLevel,
+    pub bulk: CheckLevel,
+    pub official: CheckLevel,
+    pub descriptor: CheckLevel,
+}
+#[derive(Debug)]
+pub struct DeviceCensus {
+    pub parents: usize,
+    pub hid: usize,
+    pub bulk: usize,
+    pub libusb0: usize,
+    pub generic: usize,
+}
+impl Doctor {
+    pub fn census(&mut self, c: DeviceCensus) {
+        use CheckLevel::{Attention, Blocked, Ready};
+        self.usb = format!(
+            "匹配父设备 {} / MI_00 {} / MI_03 {}",
+            c.parents, c.hid, c.bulk
+        );
+        self.levels.usb = match (c.parents, c.hid, c.bulk) {
+            (1, 1, 1) => Ready,
+            (0, 0, 0) => {
+                self.usb.push_str("；请检查副屏供电与 USB 连接。");
+                Attention
+            }
+            _ => {
+                self.usb
+                    .push_str("；设备或接口不唯一／不完整，不应开始推流。");
+                Blocked
+            }
+        };
+        (self.levels.bulk, self.bulk) = match (c.bulk, c.libusb0) {
+            (1, 1) => (Ready, "唯一 MI_03 已绑定 libusb0".into()),
+            (0, _) => (Attention, "未找到 MI_03，无法核对驱动。".into()),
+            _ => (
+                Blocked,
+                "无法确认唯一的 MI_03 / libusb0。只核对该接口，不改 MI_00 或父设备驱动。".into(),
+            ),
+        };
+        self.levels.descriptor = Attention;
+        self.descriptor = if c.parents == 0 && c.generic > 0 {
+            format!(
+                "未找到预期副屏；系统有 {} 个通用 VID_0000&PID_0005，不能判定是副屏或锁死。不要软件复位；仅在确认是副屏后，可断开其全部供电 30 秒再接回。",
+                c.generic
+            )
+        } else {
+            "此项仅读取 Windows 枚举，不验证芯片、面板身份或锁死状态。不建议软件复位。".into()
+        };
+    }
+    pub fn census_unavailable(&mut self, error: impl std::fmt::Display) {
+        self.levels.usb = CheckLevel::Blocked;
+        self.usb = format!("设备枚举失败：{error}；可重新检测。");
+        self.levels.bulk = CheckLevel::Pending;
+        self.bulk = "枚举失败，驱动未检查".into();
+        self.levels.descriptor = CheckLevel::Pending;
+        self.descriptor = "枚举失败，描述符未检查".into();
+    }
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_interfaces_do_not_prove_panel_identity() {
+        let mut d = Doctor::default();
+        d.census(DeviceCensus {
+            parents: 1,
+            hid: 1,
+            bulk: 1,
+            libusb0: 1,
+            generic: 1,
+        });
+        assert_eq!(d.levels.usb, CheckLevel::Ready);
+        assert_eq!(d.levels.bulk, CheckLevel::Ready);
+        assert_eq!(d.levels.descriptor, CheckLevel::Attention);
+        assert!(!d.descriptor.contains("断开其全部供电"));
+    }
+
+    #[test]
+    fn incomplete_inventory_does_not_assume_generic_usb_is_the_panel() {
+        let mut d = Doctor::default();
+        d.census(DeviceCensus {
+            parents: 0,
+            hid: 0,
+            bulk: 0,
+            libusb0: 0,
+            generic: 2,
+        });
+        assert_eq!(d.levels.usb, CheckLevel::Attention);
+        assert_eq!(d.levels.descriptor, CheckLevel::Attention);
+        assert!(d.descriptor.contains("不能判定"));
+        d.census(DeviceCensus {
+            parents: 2,
+            hid: 1,
+            bulk: 1,
+            libusb0: 0,
+            generic: 0,
+        });
+        assert_eq!(d.levels.usb, CheckLevel::Blocked);
+        assert_eq!(d.levels.bulk, CheckLevel::Blocked);
+        d.census_unavailable("test");
+        assert_eq!(d.levels.usb, CheckLevel::Blocked);
+        assert_eq!(d.levels.bulk, CheckLevel::Pending);
+        assert_eq!(d.levels.descriptor, CheckLevel::Pending);
+    }
+
+    #[test]
+    fn old_doctor_message_defaults_to_unchecked() {
+        let old: Doctor = serde_json::from_str(
+            r#"{"usb":"USB","bulk":"Driver","official":"App","descriptor":"Unknown"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.levels.usb, CheckLevel::Pending);
+        assert_eq!(old.usb, "USB");
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {

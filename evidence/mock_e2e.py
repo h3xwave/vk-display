@@ -109,6 +109,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         wait_until(lambda: state()["reading"]["gpu_pct"] is not None)
         base=state()
         assert base["mock"] and base["reading"]["ram_total"] == 32*(1<<30)
+        assert base["doctor"]["levels"] == dict.fromkeys(("usb","bulk","official","descriptor"),"pending")
         print("service discovery, mock sensor snapshot and status: PASS")
 
         config=base["config"]

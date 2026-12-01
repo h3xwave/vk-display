@@ -13,7 +13,7 @@ use std::{
 use vk_core::{
     HEIGHT, RGBA_BYTES, WIDTH,
     config::{Card, Config, Effect, Metric, Preset, SensorSource, layout},
-    ipc::{Endpoint, FrameReader, Request, State},
+    ipc::{CheckLevel, Endpoint, FrameReader, Request, State},
     monitor::{fonts, tiles, wallpaper_thumbnail},
 };
 enum Job {
@@ -587,23 +587,36 @@ impl App {
             }
         });
         if let Some(s) = &self.state {
+            let detail_width = (ui.available_width() - 190.).max(180.);
             egui::Grid::new("doctor-grid")
-                .num_columns(2)
+                .num_columns(3)
                 .striped(true)
+                .max_col_width(detail_width)
                 .show(ui, |u| {
-                    for (a, b) in [
-                        ("USB", &s.doctor.usb),
-                        ("数据驱动", &s.doctor.bulk),
-                        ("官方进程", &s.doctor.official),
-                        ("设备描述符", &s.doctor.descriptor),
-                        ("HWiNFO", &s.reading.hwinfo),
-                        ("媒体", &s.reading.media),
+                    for (a, b, level) in [
+                        ("USB", &s.doctor.usb, s.doctor.levels.usb),
+                        ("数据驱动", &s.doctor.bulk, s.doctor.levels.bulk),
+                        ("官方进程", &s.doctor.official, s.doctor.levels.official),
+                        (
+                            "设备描述符",
+                            &s.doctor.descriptor,
+                            s.doctor.levels.descriptor,
+                        ),
                     ] {
                         u.label(a);
-                        u.label(b);
+                        let (label, color) = match level {
+                            CheckLevel::Pending => ("未检查", Color32::GRAY),
+                            CheckLevel::Ready => ("通过", Color32::LIGHT_GREEN),
+                            CheckLevel::Attention => ("需核对", Color32::YELLOW),
+                            CheckLevel::Blocked => ("阻塞", Color32::LIGHT_RED),
+                        };
+                        u.colored_label(color, format!("● {label}"));
+                        u.add(egui::Label::new(b).wrap());
                         u.end_row();
                     }
                 });
+            ui.label(format!("HWiNFO：{}", s.reading.hwinfo));
+            ui.label(format!("媒体：{}", s.reading.media));
             ui.collapsing("当前采集值", |u| {
                 use std::fmt::Debug;
                 fn row<T: Debug>(a: &str, v: Option<T>) -> String {

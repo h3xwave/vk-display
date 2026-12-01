@@ -92,6 +92,10 @@ fn guard() -> io::Result<()> {
 }
 
 fn inventory() -> io::Result<Inventory> {
+    inventory_with_generic().map(|(inventory, _)| inventory)
+}
+
+fn inventory_with_generic() -> io::Result<(Inventory, usize)> {
     // PnP enumeration is read-only. The separate physical-device count fails
     // closed even when a driver prevents libusb from seeing another panel.
     let raw = unsafe {
@@ -107,6 +111,7 @@ fn inventory() -> io::Result<Inventory> {
         bulk: 0,
         libusb0: 0,
     };
+    let mut generic = 0;
     for i in 0.. {
         let mut entry: SP_DEVINFO_DATA = unsafe { zeroed() };
         entry.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
@@ -134,12 +139,12 @@ fn inventory() -> io::Result<Inventory> {
         if fields.next() != Some("USB") {
             continue;
         }
-        let Some(id) = fields
-            .next()
-            .filter(|id| id.starts_with("VID_345F&PID_9132"))
-        else {
+        let Some(id) = fields.next() else {
             continue;
         };
+        if id == "VID_0000&PID_0005" {
+            generic += 1;
+        }
         if id == "VID_345F&PID_9132" {
             t.parents += 1;
         } else if id == "VID_345F&PID_9132&MI_00" {
@@ -164,7 +169,7 @@ fn inventory() -> io::Result<Inventory> {
             }
         }
     }
-    Ok(t)
+    Ok((t, generic))
 }
 
 fn mutex() -> io::Result<Handle> {
@@ -369,35 +374,24 @@ pub fn light_test(secs: u64) -> io::Result<()> {
 }
 
 pub fn doctor() -> vk_core::ipc::Doctor {
+    use vk_core::ipc::{CheckLevel, DeviceCensus};
     let mut q = vk_core::ipc::Doctor::default();
-    match inventory() {
-        Ok(t) => {
-            q.usb = format!(
-                "匹配父设备 {} / MI_00 {} / MI_03 {}",
-                t.parents, t.hid, t.bulk
-            );
-            q.bulk = if t.bulk == 1 && t.libusb0 == 1 {
-                "MI_03 绑定 libusb0"
-            } else {
-                "未确认唯一的 MI_03 / libusb0"
-            }
-            .into();
-            q.descriptor = if t.parents > 0 {
-                "能枚举候选设备"
-            } else {
-                "未枚举到候选设备；VID_0000&PID_0005 不能单独确认型号，请勿软件复位"
-            }
-            .into();
-        }
-        Err(e) => {
-            q.usb = format!("设备枚举失败：{e}");
-            q.bulk = "未知".into();
-            q.descriptor = "未知".into();
-        }
+    match inventory_with_generic() {
+        Ok((t, generic)) => q.census(DeviceCensus {
+            parents: t.parents,
+            hid: t.hid,
+            bulk: t.bulk,
+            libusb0: t.libusb0,
+            generic,
+        }),
+        Err(e) => q.census_unavailable(e),
     }
-    q.official = match guard() {
-        Ok(()) => "未检测到官方进程".into(),
-        Err(e) => e.to_string(),
+    (q.levels.official, q.official) = match guard() {
+        Ok(()) => (CheckLevel::Ready, "未检测到官方进程".into()),
+        Err(e) => (
+            CheckLevel::Blocked,
+            format!("官方进程冲突或无法核对：{e}。关闭官方软件后重新检测；不要强制停止其他进程。"),
+        ),
     };
     q
 }
