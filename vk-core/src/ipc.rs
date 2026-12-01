@@ -235,7 +235,46 @@ impl Read for Deadline<'_> {
         if b.is_empty() {
             return Ok(0);
         }
+        #[cfg(windows)]
+        return self.transfer(|s| read_pipe_if_ready(s, b), false);
+        #[cfg(not(windows))]
         self.transfer(|s| s.read(b), false)
+    }
+}
+#[cfg(windows)]
+fn read_pipe_if_ready(s: &mut Stream, b: &mut [u8]) -> io::Result<usize> {
+    use std::{
+        os::windows::io::{AsHandle, AsRawHandle},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{Foundation::ERROR_NO_DATA, System::Pipes::PeekNamedPipe};
+    let Stream::NamedPipe(pipe) = s;
+    let mut bytes = 0;
+    // With PIPE_NOWAIT, some unready reads are surfaced by the Rust pipe
+    // wrapper as EOF. Peek first, and do not consume any bytes until ready.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_handle().as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut bytes,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(ERROR_NO_DATA as i32) {
+            return Err(e);
+        }
+    }
+    if bytes == 0 {
+        return Err(ErrorKind::WouldBlock.into());
+    }
+    let available = b.len().min(bytes as usize);
+    match s.read(&mut b[..available]) {
+        Ok(0) => Err(ErrorKind::WouldBlock.into()),
+        r => r,
     }
 }
 impl Write for Deadline<'_> {
@@ -287,5 +326,32 @@ mod tests {
     fn declared_size_must_be_bounded() {
         assert!(read_packet::<Envelope>(&mut &u32::MAX.to_le_bytes()[..]).is_err());
         assert!(read_packet::<Envelope>(&mut &[0; 4][..]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_waits_for_delayed_response() {
+        let dir = std::env::temp_dir().join(random_id().unwrap());
+        let cfg = dir.join("named-test.toml");
+        let (server, listener) = Endpoint::server(&cfg).unwrap();
+        let worker = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(3);
+            let mut s = loop {
+                match listener.accept() {
+                    Ok(c) => break c,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                        std::thread::sleep(Duration::from_millis(3))
+                    }
+                    Err(e) => panic!("unable to accept test connection: {e}"),
+                }
+            };
+            assert!(matches!(server.request(&mut s).unwrap(), Request::Probe));
+            std::thread::sleep(Duration::from_millis(100));
+            server.reply(&mut s, &Response::ok()).unwrap();
+        });
+        let x = Endpoint::client(&cfg).unwrap().send(Request::Probe);
+        worker.join().unwrap();
+        assert!(x.unwrap().ok);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

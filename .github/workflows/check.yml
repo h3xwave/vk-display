@@ -19,21 +19,22 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo build --locked --workspace --release
+      - run: cargo build --locked --workspace
       - name: Mock daemon plus editor framebuffer
         timeout-minutes: 2
-        run: python evidence/mock_e2e.py --bin target/release
+        run: python evidence/mock_e2e.py --bin target/debug
 
       - name: Install virtual display and CJK fonts
         if: runner.os == 'Linux'
         run: |
-          if ! command -v xvfb-run >/dev/null || ! command -v xauth >/dev/null || ! test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc; then
+          if ! command -v xvfb-run >/dev/null || ! command -v xauth >/dev/null || ! test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc || ! test -e /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0; then
             sudo apt-get update
-            sudo apt-get install -y xvfb xauth fonts-noto-cjk libgl1-mesa-dri
+            sudo apt-get install -y xvfb xauth fonts-noto-cjk libgl1-mesa-dri libxkbcommon-x11-0
           fi
       - name: Native studio on simulated display
         if: runner.os == 'Linux'
         timeout-minutes: 2
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
-        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/release --gui
+        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/debug --gui
+      - run: cargo build --locked --workspace --release
