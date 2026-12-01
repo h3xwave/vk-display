@@ -4,7 +4,7 @@ pub mod win;
 mod workspace;
 use eframe::egui::{
     self, Color32, ColorImage, FontData, FontDefinitions, FontFamily, RichText, TextureHandle,
-    TextureOptions, Vec2,
+    TextureOptions,
 };
 use std::{
     path::PathBuf,
@@ -92,6 +92,8 @@ struct App {
     accent: usize,
     search: String,
     selected_theme: Option<String>,
+    theme_filter: u8,
+    thumbs: Vec<(Preset, TextureHandle)>,
     history: History,
     history_step: bool,
     active: usize,
@@ -133,6 +135,8 @@ impl App {
             accent: 0,
             search: String::new(),
             selected_theme: None,
+            theme_filter: 0,
+            thumbs: Vec::new(),
             history: History::default(),
             history_step: false,
             active: 0,
@@ -273,23 +277,43 @@ impl App {
             self.error = Some(format!("无法启动模拟后台：{e}"));
         }
     }
-    fn preview(&mut self, ui: &mut egui::Ui) {
-        let size = self.zoom.scale(
-            (ui.available_width() - 18.).max(1.),
-            ui.ctx().pixels_per_point(),
-        );
-        let available = ui.available_width().max(size * WIDTH as f32 + 18.);
-
-        let (region, resp) = ui.allocate_exact_size(
-            Vec2::new(available, size * HEIGHT as f32 + 18.),
-            egui::Sense::hover(),
-        );
-        let r = egui::Rect::from_center_size(
-            region.center(),
-            Vec2::new(size * WIDTH as f32, size * HEIGHT as f32),
-        );
+    fn preview(&mut self, ui: &mut egui::Ui, paint: Paint, available_height: f32) {
+        const MARGIN: f32 = 22.;
+        let height = available_height.clamp(254., 1400.);
+        let pp = ui.ctx().pixels_per_point().max(0.5);
+        let width = ui.available_width();
+        let size = self.zoom.scale((width - MARGIN * 2. - 28.).max(1.), pp);
+        let size = if self.zoom == Zoom::Fit {
+            size.min((height - 80.) / 388.)
+        } else {
+            size
+        };
+        let canvas_sz = egui::vec2(size * WIDTH as f32, size * HEIGHT as f32);
+        let total_w = width.max(canvas_sz.x + 28. * size + 2. * MARGIN);
+        let total_h = height.max(canvas_sz.y + 28. * size + 2. * MARGIN + 25.);
+        let (region, resp) =
+            ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::hover());
+        let r = egui::Rect::from_center_size(region.center() + egui::vec2(0., 11.), canvas_sz);
         let painter = ui.painter_at(region);
-        painter.rect_filled(r.expand(8.), 10., Color32::from_rgb(6, 7, 10));
+        workspace::workbench(&painter, region, paint);
+        workspace::bezel(&painter, r, size);
+        let meta = r.expand(14. * size);
+        let y = meta.top() - 15.;
+        let font = egui::FontId::proportional(11.);
+        painter.text(
+            egui::pos2(meta.left(), y),
+            egui::Align2::LEFT_CENTER,
+            "VK03M · 6.2 英寸副屏",
+            font,
+            paint.secondary,
+        );
+        painter.text(
+            egui::pos2(meta.right(), y),
+            egui::Align2::RIGHT_CENTER,
+            format!("960 × 360 · {:.0}%", size * pp * 100.),
+            egui::FontId::monospace(10.),
+            paint.secondary,
+        );
         if let Some(t) = &self.texture {
             painter.image(
                 t.id(),
@@ -420,22 +444,39 @@ impl App {
                     }
                 }
             }
+            if let Some(card) = self.draft.cards.get(self.active) {
+                let mut next = self.draft.cards.clone();
+                next.push(Card::metric(card.metric));
+                if u.add_enabled(
+                    next.len() <= 9 && layout(&next).1 <= 4,
+                    egui::Button::new("添加同类"),
+                )
+                .clicked()
+                {
+                    self.active = next.len() - 1;
+                    self.draft.cards = next;
+                }
+            }
             if n > 1 && u.button("删除卡片").clicked() {
                 self.draft.cards.remove(self.active);
                 self.active = self.active.min(n - 2);
             }
         });
-        ui.label("所选卡片宽度");
+        ui.label("组件宽度");
         ui.horizontal(|u| {
+            let w = (u.available_width() - 2. * u.spacing().item_spacing.x) / 3.;
             for span in 1..=3 {
                 let Some(card) = self.draft.cards.get(self.active) else {
                     break;
                 };
                 let next = with_span(&self.draft.cards, self.active, span);
-                if u.add_enabled(
-                    next.is_some(),
-                    egui::Button::selectable(card.span == span, format!("{span} 栏")),
-                )
+                if u.add_enabled_ui(next.is_some(), |u| {
+                    u.add_sized(
+                        [w.max(1.), 28.],
+                        egui::Button::selectable(card.span == span, format!("{span} 栏")),
+                    )
+                })
+                .inner
                 .on_disabled_hover_text("此宽度会超出四行布局")
                 .clicked()
                     && let Some(next) = next
@@ -590,7 +631,13 @@ impl App {
             egui::ComboBox::from_id_salt("effect")
                 .selected_text(effect(b.effect))
                 .show_ui(u, |u| {
-                    for e in [Effect::Off, Effect::Grid, Effect::Stars, Effect::Wave] {
+                    for e in [
+                        Effect::Off,
+                        Effect::Aurora,
+                        Effect::Grid,
+                        Effect::Stars,
+                        Effect::Wave,
+                    ] {
                         u.selectable_value(&mut b.effect, e, effect(e));
                     }
                 });
@@ -601,223 +648,254 @@ impl App {
         });
     }
     fn device(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        ui.horizontal_wrapped(|u| {
-            u.add(egui::Slider::new(&mut self.draft.display.fps, 1..=5).text("静态 FPS"));
-            u.checkbox(&mut self.draft.display.dirty_check, "跳过相同帧");
-            u.checkbox(&mut self.draft.display.clear_on_exit, "退出清黑");
-            u.add(
-                egui::Slider::new(&mut self.draft.sensor.interval_ms, 1000..=5000)
-                    .step_by(250.)
-                    .text("采集 ms"),
-            );
+        ui.horizontal(|u| {
+            u.label(RichText::new("一键环境自检").strong());
+            u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                if u.button("重新检测").clicked() {
+                    self.send(Request::Probe);
+                }
+            });
         });
-        ui.horizontal_wrapped(|u| {
-            egui::ComboBox::from_id_salt("source")
-                .selected_text(source(self.draft.sensor.source))
-                .show_ui(u, |u| {
-                    for s in [
-                        SensorSource::Auto,
-                        SensorSource::Basic,
-                        SensorSource::Hwinfo,
-                        #[cfg(windows)]
-                        SensorSource::Adlx,
-                        #[cfg(windows)]
-                        SensorSource::Nvml,
-                    ] {
-                        u.selectable_value(&mut self.draft.sensor.source, s, source(s));
+        paint.group(14).corner_radius(9).show(ui, |u| {
+            if let Some(s) = &self.state {
+                let details = [
+                    ("USB 接口识别", s.doctor.usb.clone(), s.doctor.levels.usb),
+                    ("数据接口驱动", s.doctor.bulk.clone(), s.doctor.levels.bulk),
+                    (
+                        "MythCool 冲突检测",
+                        s.doctor.official.clone(),
+                        s.doctor.levels.official,
+                    ),
+                    (
+                        "设备描述符",
+                        s.doctor.descriptor.clone(),
+                        s.doctor.levels.descriptor,
+                    ),
+                ];
+                for (name, detail, level) in details {
+                    u.horizontal(|u| {
+                        u.vertical(|u| {
+                            u.label(RichText::new(name).strong());
+                            u.add(egui::Label::new(eyebrow(&detail, paint)).truncate())
+                                .on_hover_text(detail);
+                        });
+                        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                            let (label, color) = match level {
+                                CheckLevel::Pending => ("未检查", paint.secondary),
+                                CheckLevel::Ready => ("通过", paint.success),
+                                CheckLevel::Attention => ("需核对", paint.warning),
+                                CheckLevel::Blocked => ("阻塞", paint.error),
+                            };
+                            u.colored_label(color, label);
+                            dot(u, color);
+                        });
+                    });
+                    u.separator();
+                }
+            }
+            u.horizontal(|u| {
+                u.vertical(|u| {
+                    u.label(RichText::new("通道安全恢复").strong());
+                    u.label(eyebrow("释放句柄并等待冷却；不会调用 USB Reset。", paint));
+                });
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    if u.button("安全重连").clicked() {
+                        self.send(Request::Reconnect);
                     }
                 });
-            if u.button("重新检测").clicked() {
-                self.send(Request::Probe);
-            }
-            if u.button("安全重连").clicked() {
-                self.send(Request::Reconnect);
-            }
-            #[cfg(windows)]
-            {
-                let current = self.state.as_ref().and_then(|s| s.autostart);
-                let label = match current {
-                    Some(true) => "关闭登录自启…",
-                    Some(false) => "开启登录自启…",
-                    None => "配置登录自启…",
-                };
-                if u.button(label).clicked() {
-                    self.confirm_start = true;
-                }
-            }
-            if u.button("退出后台").clicked() {
-                self.send(Request::Quit);
-            }
+            });
         });
-        #[cfg(windows)]
-        if self.draft.sensor.source == SensorSource::Auto {
+        ui.add_space(13.);
+        ui.label(RichText::new("推流与传感器配置").strong());
+        paint.group(14).corner_radius(9).show(ui, |ui| {
             ui.horizontal_wrapped(|u| {
-                u.label("LibreHardwareMonitor 本机备援");
-                u.add(egui::DragValue::new(&mut self.draft.sensor.lhm_port).range(0..=65535))
-                    .on_hover_text("填 LHM 已配置的本机端口；0 为关闭，不会自动启动 LHM。");
-                u.label("端口（0 = 关闭）");
-                if self.draft.sensor.lhm_port != 0 {
-                    let mut id = self
-                        .lhm_gpu_entry
-                        .clone()
-                        .unwrap_or_else(|| self.draft.sensor.lhm_gpu_id.clone());
-                    if u.add(
-                        egui::TextEdit::singleline(&mut id)
-                            .char_limit(64)
-                            .hint_text("例如 /gpu-amd/0")
-                            .desired_width(145.),
-                    )
-                    .changed()
-                    {
-                        self.lhm_gpu_entry = Some(id.clone());
-                    }
-                    let value = id.trim();
-                    let valid = value.is_empty() || vk_core::config::lhm_id_valid(value);
-                    if u.add_enabled(
-                        valid && self.lhm_gpu_entry.is_some(),
-                        egui::Button::new("应用显卡 ID"),
-                    )
-                    .clicked()
-                    {
-                        self.draft.sensor.lhm_gpu_id = value.to_owned();
-                        self.lhm_gpu_entry = None;
-                    }
-                }
+                u.add(egui::Slider::new(&mut self.draft.display.fps, 1..=5).text("静态 FPS"));
+                u.checkbox(&mut self.draft.display.dirty_check, "跳过相同帧");
+                u.checkbox(&mut self.draft.display.clear_on_exit, "退出清黑");
+                u.add(
+                    egui::Slider::new(&mut self.draft.sensor.interval_ms, 1000..=5000)
+                        .step_by(250.)
+                        .text("采集 ms"),
+                );
             });
-        }
-        #[cfg(windows)]
-        if self.draft.sensor.source == SensorSource::Adlx {
             ui.horizontal_wrapped(|u| {
-                let mut manual = self.draft.sensor.adlx_gpu_id.is_some();
-                if u.checkbox(&mut manual, "按 ADLX 显卡 ID 选择").changed() {
-                    self.draft.sensor.adlx_gpu_id = manual.then_some(0);
-                }
-                if let Some(id) = self.draft.sensor.adlx_gpu_id.as_mut() {
-                    u.add(egui::DragValue::new(id));
-                }
-                u.label("只有一张 AMD 卡时可自动选择；多张卡请按检测结果填写。");
-            });
-        }
-        #[cfg(windows)]
-        if self.draft.sensor.source == SensorSource::Nvml {
-            ui.horizontal_wrapped(|u| {
-                let current = &mut self.draft.sensor.nvml_gpu_uuid;
-                let devices = self
-                    .state
-                    .as_ref()
-                    .map(|s| s.reading.nvml_adapters.as_slice())
-                    .unwrap_or(&[]);
-                let named = |card: &vk_core::monitor::NvmlAdapter| {
-                    format!(
-                        "{} · {}",
-                        if card.name.is_empty() {
-                            "NVIDIA GPU"
-                        } else {
-                            &card.name
-                        },
-                        card.uuid
-                    )
-                };
-                let selected = if current.is_empty() {
-                    "自动（仅一张 NVIDIA 显卡）".to_owned()
-                } else {
-                    devices
-                        .iter()
-                        .find(|x| x.uuid.eq_ignore_ascii_case(current))
-                        .map_or_else(|| format!("已指定：{current}"), named)
-                };
-                egui::ComboBox::from_id_salt("nvml_gpu")
-                    .selected_text(selected)
+                egui::ComboBox::from_id_salt("source")
+                    .selected_text(source(self.draft.sensor.source))
                     .show_ui(u, |u| {
-                        if u.selectable_label(current.is_empty(), "自动（仅一张 NVIDIA 显卡）")
-                            .clicked()
-                        {
-                            current.clear();
-                        }
-                        for card in devices {
-                            if u.selectable_label(
-                                card.uuid.eq_ignore_ascii_case(current),
-                                named(card),
-                            )
-                            .clicked()
-                            {
-                                current.clone_from(&card.uuid);
-                            }
+                        for s in [
+                            SensorSource::Auto,
+                            SensorSource::Basic,
+                            SensorSource::Hwinfo,
+                            #[cfg(windows)]
+                            SensorSource::Adlx,
+                            #[cfg(windows)]
+                            SensorSource::Nvml,
+                        ] {
+                            u.selectable_value(&mut self.draft.sensor.source, s, source(s));
                         }
                     });
+                #[cfg(windows)]
+                {
+                    let current = self.state.as_ref().and_then(|s| s.autostart);
+                    let label = match current {
+                        Some(true) => "关闭登录自启…",
+                        Some(false) => "开启登录自启…",
+                        None => "配置登录自启…",
+                    };
+                    if u.button(label).clicked() {
+                        self.confirm_start = true;
+                    }
+                }
+                if u.button("退出后台").clicked() {
+                    self.send(Request::Quit);
+                }
             });
-        }
-        if let Some(s) = &self.state {
-            let detail_width = (ui.available_width() - 190.).max(180.);
-            egui::Grid::new("doctor-grid")
-                .num_columns(3)
-                .striped(true)
-                .max_col_width(detail_width)
-                .show(ui, |u| {
-                    for (a, b, level) in [
-                        ("USB", &s.doctor.usb, s.doctor.levels.usb),
-                        ("数据驱动", &s.doctor.bulk, s.doctor.levels.bulk),
-                        ("官方进程", &s.doctor.official, s.doctor.levels.official),
-                        (
-                            "设备描述符",
-                            &s.doctor.descriptor,
-                            s.doctor.levels.descriptor,
-                        ),
-                    ] {
-                        u.label(a);
-                        let (label, color) = match level {
-                            CheckLevel::Pending => ("未检查", paint.secondary),
-                            CheckLevel::Ready => ("通过", paint.success),
-                            CheckLevel::Attention => ("需核对", paint.warning),
-                            CheckLevel::Blocked => ("阻塞", paint.error),
-                        };
-                        u.colored_label(color, format!("● {label}"));
-                        u.add(egui::Label::new(b).wrap());
-                        u.end_row();
+            #[cfg(windows)]
+            if self.draft.sensor.source == SensorSource::Auto {
+                ui.horizontal_wrapped(|u| {
+                    u.label("LibreHardwareMonitor 本机备援");
+                    u.add(egui::DragValue::new(&mut self.draft.sensor.lhm_port).range(0..=65535))
+                        .on_hover_text("填 LHM 已配置的本机端口；0 为关闭，不会自动启动 LHM。");
+                    u.label("端口（0 = 关闭）");
+                    if self.draft.sensor.lhm_port != 0 {
+                        let mut id = self
+                            .lhm_gpu_entry
+                            .clone()
+                            .unwrap_or_else(|| self.draft.sensor.lhm_gpu_id.clone());
+                        if u.add(
+                            egui::TextEdit::singleline(&mut id)
+                                .char_limit(64)
+                                .hint_text("例如 /gpu-amd/0")
+                                .desired_width(145.),
+                        )
+                        .changed()
+                        {
+                            self.lhm_gpu_entry = Some(id.clone());
+                        }
+                        let value = id.trim();
+                        let valid = value.is_empty() || vk_core::config::lhm_id_valid(value);
+                        if u.add_enabled(
+                            valid && self.lhm_gpu_entry.is_some(),
+                            egui::Button::new("应用显卡 ID"),
+                        )
+                        .clicked()
+                        {
+                            self.draft.sensor.lhm_gpu_id = value.to_owned();
+                            self.lhm_gpu_entry = None;
+                        }
                     }
                 });
-            ui.label(format!("HWiNFO：{}", s.reading.hwinfo));
-            if !s.reading.lhm.is_empty() {
-                ui.label(&s.reading.lhm);
             }
-            if !s.reading.nvml.is_empty() {
-                ui.label(&s.reading.nvml);
+            #[cfg(windows)]
+            if self.draft.sensor.source == SensorSource::Adlx {
+                ui.horizontal_wrapped(|u| {
+                    let mut manual = self.draft.sensor.adlx_gpu_id.is_some();
+                    if u.checkbox(&mut manual, "按 ADLX 显卡 ID 选择").changed() {
+                        self.draft.sensor.adlx_gpu_id = manual.then_some(0);
+                    }
+                    if let Some(id) = self.draft.sensor.adlx_gpu_id.as_mut() {
+                        u.add(egui::DragValue::new(id));
+                    }
+                    u.label("只有一张 AMD 卡时可自动选择；多张卡请按检测结果填写。");
+                });
             }
-            if !s.reading.adlx.is_empty() {
-                ui.label(&s.reading.adlx);
+            #[cfg(windows)]
+            if self.draft.sensor.source == SensorSource::Nvml {
+                ui.horizontal_wrapped(|u| {
+                    let current = &mut self.draft.sensor.nvml_gpu_uuid;
+                    let devices = self
+                        .state
+                        .as_ref()
+                        .map(|s| s.reading.nvml_adapters.as_slice())
+                        .unwrap_or(&[]);
+                    let named = |card: &vk_core::monitor::NvmlAdapter| {
+                        format!(
+                            "{} · {}",
+                            if card.name.is_empty() {
+                                "NVIDIA GPU"
+                            } else {
+                                &card.name
+                            },
+                            card.uuid
+                        )
+                    };
+                    let selected = if current.is_empty() {
+                        "自动（仅一张 NVIDIA 显卡）".to_owned()
+                    } else {
+                        devices
+                            .iter()
+                            .find(|x| x.uuid.eq_ignore_ascii_case(current))
+                            .map_or_else(|| format!("已指定：{current}"), named)
+                    };
+                    egui::ComboBox::from_id_salt("nvml_gpu")
+                        .selected_text(selected)
+                        .show_ui(u, |u| {
+                            if u.selectable_label(current.is_empty(), "自动（仅一张 NVIDIA 显卡）")
+                                .clicked()
+                            {
+                                current.clear();
+                            }
+                            for card in devices {
+                                if u.selectable_label(
+                                    card.uuid.eq_ignore_ascii_case(current),
+                                    named(card),
+                                )
+                                .clicked()
+                                {
+                                    current.clone_from(&card.uuid);
+                                }
+                            }
+                        });
+                });
             }
-            ui.label(format!("媒体：{}", s.reading.media));
-            ui.collapsing("当前采集值", |u| {
-                use std::fmt::Debug;
-                fn row<T: Debug>(a: &str, v: Option<T>) -> String {
-                    format!(
-                        "{}: {}",
-                        a,
-                        v.map_or_else(|| "--".into(), |x| format!("{x:?}"))
-                    )
+            ui.separator();
+            if let Some(s) = &self.state {
+                ui.label(format!("HWiNFO：{}", s.reading.hwinfo));
+                if !s.reading.lhm.is_empty() {
+                    ui.label(&s.reading.lhm);
                 }
-                u.monospace(format!(
-                    "CPU {}   {}   {}    {}\nGPU {}   {}   {}    {}\n{}   {}   {}   {}",
-                    s.reading.cpu_name,
-                    row("CPU %", s.reading.cpu_pct),
-                    row("°C", s.reading.cpu_temp),
-                    row("W", s.reading.cpu_watts),
-                    s.reading.gpu_name,
-                    row("GPU %", s.reading.gpu_pct),
-                    row("°C", s.reading.gpu_temp),
-                    row("W", s.reading.gpu_watts),
-                    row("RAM bytes", s.reading.ram_used),
-                    row("VRAM bytes", s.reading.vram_used),
-                    row("Up B/s", s.reading.up),
-                    row("Down B/s", s.reading.down)
-                ));
-            });
-        }
+                if !s.reading.nvml.is_empty() {
+                    ui.label(&s.reading.nvml);
+                }
+                if !s.reading.adlx.is_empty() {
+                    ui.label(&s.reading.adlx);
+                }
+                ui.label(format!("媒体：{}", s.reading.media));
+                ui.collapsing("当前采集值", |u| {
+                    use std::fmt::Debug;
+                    fn row<T: Debug>(a: &str, v: Option<T>) -> String {
+                        format!(
+                            "{}: {}",
+                            a,
+                            v.map_or_else(|| "--".into(), |x| format!("{x:?}"))
+                        )
+                    }
+                    u.monospace(format!(
+                        "CPU {}   {}   {}    {}\nGPU {}   {}   {}    {}\n{}   {}   {}   {}",
+                        s.reading.cpu_name,
+                        row("CPU %", s.reading.cpu_pct),
+                        row("°C", s.reading.cpu_temp),
+                        row("W", s.reading.cpu_watts),
+                        s.reading.gpu_name,
+                        row("GPU %", s.reading.gpu_pct),
+                        row("°C", s.reading.gpu_temp),
+                        row("W", s.reading.gpu_watts),
+                        row("RAM bytes", s.reading.ram_used),
+                        row("VRAM bytes", s.reading.vram_used),
+                        row("Up B/s", s.reading.up),
+                        row("Down B/s", s.reading.down)
+                    ));
+                });
+            }
+        });
     }
 }
 impl App {
     fn draw_workspace(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
+        if self.view != View::Themes {
+            self.thumbs.clear();
+        }
         let before = self.draft.clone();
         let dark = match self.appearance {
             Appearance::Dark => true,
@@ -844,7 +922,8 @@ impl App {
             }
         }
         egui::TopBottomPanel::top("studio-title")
-            .frame(paint.panel(paint.inspector, 9))
+            .exact_height(42.)
+            .frame(paint.panel(paint.sidebar, 9))
             .show(ctx, |ui| {
                 ui.horizontal(|u| {
                     let (r, _) = u.allocate_exact_size(egui::vec2(24., 24.), egui::Sense::hover());
@@ -910,50 +989,125 @@ impl App {
                     && ctx.system_theme() != Some(egui::Theme::Light);
             Paint::from(dark, self.accent).apply(ctx, dark);
         }
-        egui::TopBottomPanel::bottom("studio-output")
-            .frame(paint.panel(paint.inspector, 9))
-            .show(ctx, |u| self.output_bar(u, paint));
-        egui::SidePanel::left("studio-sidebar")
-            .resizable(false)
-            .exact_width(186.)
-            .frame(paint.panel(paint.sidebar, 12))
-            .show(ctx, |u| self.sidebar(u, paint));
-        let inspector_right = ctx.screen_rect().width() >= 1040.;
-        if self.view == View::Canvas && inspector_right && !self.clean {
+        let width = ctx.screen_rect().width();
+        let compact = width <= 950.;
+        let sidebar = if width <= 1180. { 185. } else { 222. };
+        let inspector = if width <= 1180. { 256. } else { 282. };
+        egui::TopBottomPanel::bottom("studio-status")
+            .exact_height(28.)
+            .frame(paint.panel(paint.sidebar, 6))
+            .show(ctx, |u| self.global_status(u, paint));
+        if compact {
+            egui::TopBottomPanel::top("studio-nav-compact")
+                .exact_height(49.)
+                .frame(paint.panel(paint.sidebar, 5))
+                .show(ctx, |u| {
+                    let w = (u.available_width() - 2. * u.spacing().item_spacing.x) / 3.;
+                    u.horizontal(|u| {
+                        for v in View::ALL {
+                            if workspace::nav(u, v, self.view == v, w, paint).clicked() {
+                                self.view = v;
+                            }
+                        }
+                    });
+                });
+        } else {
+            egui::SidePanel::left("studio-sidebar")
+                .resizable(false)
+                .exact_width(sidebar)
+                .frame(paint.panel(paint.sidebar, 12))
+                .show(ctx, |u| self.sidebar(u, paint));
+        }
+        egui::TopBottomPanel::top("workspace-toolbar")
+            .exact_height(62.)
+            .frame(paint.panel(paint.inspector, 11))
+            .show(ctx, |u| self.workspace_header(u, paint));
+        if self.view == View::Canvas && !compact && !self.clean {
             egui::SidePanel::right("studio-inspector")
                 .resizable(false)
-                .exact_width(274.)
-                .frame(paint.panel(paint.inspector, 13))
+                .exact_width(inspector)
+                .frame(paint.panel(paint.inspector, 15))
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("inspector_scroll")
                         .show(ui, |ui| self.inspector_ui(ui, paint));
                 });
         }
+        if self.view == View::Canvas {
+            egui::TopBottomPanel::top("canvas-header")
+                .exact_height(54.)
+                .frame(paint.panel(paint.inspector, 11))
+                .show(ctx, |ui| self.canvas_top(ui, paint));
+            if !compact {
+                egui::TopBottomPanel::bottom("canvas-output")
+                    .exact_height(42.)
+                    .frame(paint.panel(paint.sidebar, 7))
+                    .show(ctx, |u| self.output_bar(u, paint));
+                if !self.clean {
+                    egui::TopBottomPanel::bottom("canvas-dock")
+                        .frame(paint.panel(paint.inspector, 12))
+                        .show(ctx, |u| self.canvas_dock(u, paint));
+                }
+            }
+        }
         egui::CentralPanel::default()
-            .frame(paint.panel(paint.canvas, 15))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt(("workspace_scroll", self.view))
-                    .show(ui, |ui| {
-                        self.workspace_header(ui, paint);
-                        match self.view {
-                            View::Canvas => {
-                                self.canvas(ui, paint);
-                                if !inspector_right && !self.clean {
-                                    ui.add_space(12.);
-                                    paint.group(12).show(ui, |u| self.inspector_ui(u, paint));
-                                }
+            .frame(paint.panel(paint.canvas, 0))
+            .show(ctx, |u| match self.view {
+                View::Canvas if !compact => {
+                    let height = u.available_height();
+                    egui::ScrollArea::both()
+                        .id_salt("canvas_stage")
+                        .auto_shrink([false, false])
+                        .scroll_source(egui::scroll_area::ScrollSource {
+                            drag: false,
+                            ..Default::default()
+                        })
+                        .show(u, |u| self.preview(u, paint, height));
+                }
+                View::Canvas => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("compact_canvas")
+                        .show(u, |u| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("compact_canvas_preview")
+                                .scroll_source(egui::scroll_area::ScrollSource {
+                                    drag: false,
+                                    ..Default::default()
+                                })
+                                .show(u, |u| self.preview(u, paint, 315.));
+                            if !self.clean {
+                                paint
+                                    .panel(paint.inspector, 12)
+                                    .show(u, |u| self.canvas_dock(u, paint));
                             }
-                            View::Themes => self.themes(ui, paint),
-                            View::Device => {
-                                self.device_overview(ui, paint);
-                                if self.online {
-                                    paint.group(13).show(ui, |ui| self.device(ui, paint));
-                                }
+                            paint
+                                .panel(paint.sidebar, 9)
+                                .show(u, |u| self.output_bar(u, paint));
+                            if !self.clean {
+                                paint
+                                    .panel(paint.inspector, 15)
+                                    .show(u, |u| self.inspector_ui(u, paint));
                             }
-                        }
-                    });
+                        });
+                }
+                view => {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("workspace_scroll", view))
+                        .show(u, |u| {
+                            egui::Frame::new()
+                                .inner_margin(24)
+                                .show(u, |ui| match view {
+                                    View::Themes => self.themes(ui, paint),
+                                    View::Device => {
+                                        self.device_overview(ui, paint);
+                                        if self.online {
+                                            self.device(ui, paint);
+                                        }
+                                    }
+                                    _ => unreachable!(),
+                                });
+                        });
+                }
             });
         if self.confirm_start {
             #[cfg(windows)]
@@ -983,7 +1137,7 @@ impl App {
                     });
                 });
         }
-        const SMOKE_ACCENT: [u8; 4] = [104, 181, 250, 255];
+        const SMOKE_ACCENT: [u8; 4] = [90, 200, 250, 255];
         // The GUI regression drives the same edit queue as a color-picker action,
         // then waits for both the saved revision and the newly rendered frame.
         if self.smoke.is_some() && self.texture.is_some() && self.smoke_revision.is_none() {
@@ -1076,7 +1230,8 @@ fn effect(x: Effect) -> &'static str {
         Effect::Off => "关闭",
         Effect::Grid => "网格",
         Effect::Stars => "星点",
-        Effect::Wave => "波形",
+        Effect::Wave => "柔光波浪",
+        Effect::Aurora => "流体极光",
     }
 }
 fn source(x: SensorSource) -> &'static str {
@@ -1294,15 +1449,16 @@ mod tests {
             for shape in result.shapes {
                 find(&shape.shape, &mut thumbnails);
             }
-            assert_eq!(thumbnails.len(), 3);
+            assert_eq!(thumbnails.len(), 4);
             assert!(
                 thumbnails
                     .iter()
-                    .all(|r| r.left() > 190. && r.right() < width - 5.),
+                    .all(|r| r.left() > 20. && r.right() < width - 5.),
                 "{thumbnails:?}"
             );
             assert_eq!(thumbnails[0].top(), thumbnails[1].top());
-            assert_eq!(thumbnails[0].top() == thumbnails[2].top(), width >= 1000.);
+            assert!(thumbnails[2].top() > thumbnails[0].bottom());
+            assert_eq!(thumbnails[2].top(), thumbnails[3].top());
         }
     }
     #[test]
@@ -1336,17 +1492,19 @@ mod tests {
                     let footer_in_bounds = out.shapes.iter().any(|p| {
                         if let egui::Shape::Rect(rect) = &p.shape {
                             rect.fill == Paint::from(true, 0).card
-                                && rect.rect.right() < 186.
+                                && rect.rect.right() < 222.
                                 && rect.rect.top() > 550.
-                                && rect.rect.bottom() < 721.
+                                && rect.rect.bottom() < 717.
                         } else {
                             false
                         }
                     });
-                    assert!(
-                        footer_in_bounds,
-                        "sidebar footer must stay visible on {view:?} at {width}px"
-                    );
+                    if width > 950. {
+                        assert!(
+                            footer_in_bounds,
+                            "sidebar footer must stay visible on {view:?} at {width}px"
+                        );
+                    }
                     let visible = out
                         .shapes
                         .iter()

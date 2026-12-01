@@ -196,6 +196,12 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             out=(ev or d)/"studio-live.png"
             switch=json.loads(json.dumps(config))
             switch["display"]["flip"]=False
+            switch["cards"]=[
+                {"metric":"cpu","span":1,"accent":[68,158,222,255]},
+                {"metric":"gpu","span":1,"accent":[52,199,89,255]},
+                {"metric":"network","span":1,"accent":[175,82,222,255]},
+            ]
+            switch["background"].update(effect="aurora",effect_opacity=90,dim=15)
             st=state()
             assert request("update",instance=st["instance"],base=st["revision"],config=switch)["ok"]
             subprocess.run([studio,*config_args,"--smoke-screenshot",out],check=True,timeout=30)
@@ -206,7 +212,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             raw = frames[0]
             assert proc.poll() is None
             with cfg.open("rb") as f:
-                assert tomllib.load(f)["cards"][0]["accent"] == [104,181,250,255]
+                assert tomllib.load(f)["cards"][0]["accent"] == [90,200,250,255]
             print(f"native Studio edit -> IPC -> persisted revision -> rendered preview, three native pages, window exit: PASS (PNG SHA256 {hashlib.sha256(raw).hexdigest()[:16]})")
         if ev and not a.daemon_only:
             (ev/"live-monitor.bmp").write_bytes((d/"restored.bmp").read_bytes())

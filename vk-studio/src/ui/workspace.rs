@@ -69,6 +69,11 @@ pub(super) struct Paint {
     pub(super) sidebar: Color32,
     pub(super) inspector: Color32,
     pub(super) card: Color32,
+    pub(super) ink: Color32,
+    pub(super) control: Color32,
+    pub(super) hover: Color32,
+    pub(super) muted: Color32,
+    pub(super) strong: Color32,
     pub(super) line: Color32,
     pub(super) secondary: Color32,
     pub(super) success: Color32,
@@ -77,7 +82,7 @@ pub(super) struct Paint {
     pub(super) blue: Color32,
 }
 pub(super) const ACCENTS: [(&str, [u8; 3]); 6] = [
-    ("蓝", [0, 122, 255]),
+    ("蓝", [50, 117, 220]),
     ("紫", [172, 82, 222]),
     ("粉", [238, 40, 99]),
     ("橙", [201, 104, 10]),
@@ -90,31 +95,47 @@ impl Paint {
         let [r, g, b] = ACCENTS[accent.min(5)].1;
         if dark {
             Self {
-                canvas: c(20, 20, 23),
-                sidebar: c(33, 33, 37),
-                inspector: c(27, 27, 31),
-                card: c(41, 41, 47),
-                line: c(58, 58, 65),
-                secondary: c(173, 173, 186),
-                success: c(90, 224, 139),
-                warning: c(255, 183, 82),
-                error: c(255, 128, 121),
+                canvas: c(17, 22, 29),
+                sidebar: c(28, 34, 43),
+                inspector: c(24, 29, 36),
+                card: c(34, 41, 51),
+                ink: c(232, 237, 244),
+                control: c(41, 49, 61),
+                hover: c(51, 62, 77),
+                muted: c(132, 146, 165),
+                strong: c(67, 80, 100),
+                line: c(48, 57, 70),
+                secondary: c(174, 185, 201),
+                success: c(66, 201, 154),
+                warning: c(240, 178, 78),
+                error: c(255, 104, 120),
                 blue: c(r, g, b),
             }
         } else {
             Self {
-                canvas: c(244, 244, 248),
-                sidebar: c(234, 235, 241),
-                inspector: c(250, 250, 252),
+                canvas: c(233, 237, 242),
+                sidebar: c(240, 243, 247),
+                inspector: c(249, 250, 252),
                 card: Color32::WHITE,
-                line: c(210, 211, 221),
-                secondary: c(78, 79, 92),
-                success: c(17, 121, 61),
-                warning: c(151, 85, 12),
-                error: c(173, 36, 36),
+                ink: c(32, 38, 46),
+                control: c(233, 237, 242),
+                hover: c(224, 229, 237),
+                muted: c(104, 116, 131),
+                strong: c(203, 211, 223),
+                line: c(223, 228, 235),
+                secondary: c(85, 95, 110),
+                success: c(39, 141, 104),
+                warning: c(190, 121, 12),
+                error: c(214, 61, 72),
                 blue: c(r, g, b),
             }
         }
+    }
+    pub(super) fn tint(self, base: Color32) -> Color32 {
+        let a = base.to_array();
+        let b = self.blue.to_array();
+        let channel = |i: usize| ((u16::from(a[i]) * 88 + u16::from(b[i]) * 12) / 100) as u8;
+        Color32::from_rgb(channel(0), channel(1), channel(2))
     }
     pub(super) fn panel(self, fill: Color32, padding: i8) -> egui::Frame {
         egui::Frame::new()
@@ -142,46 +163,44 @@ impl Paint {
         };
         use egui::TextStyle::{Body, Button, Heading, Monospace, Small};
         for (key, font) in [
-            (Body, FontId::proportional(14.)),
-            (Button, FontId::proportional(13.)),
-            (Heading, FontId::proportional(22.)),
+            (Body, FontId::proportional(12.)),
+            (Button, FontId::proportional(12.)),
+            (Heading, FontId::proportional(17.)),
             (Small, FontId::proportional(11.5)),
             (Monospace, FontId::monospace(12.)),
         ] {
             style.text_styles.insert(key, font);
         }
-        style.spacing.item_spacing = Vec2::new(8., 9.);
-        style.spacing.button_padding = Vec2::new(9., 5.);
-        style.spacing.interact_size.y = 26.;
+        style.spacing.item_spacing = Vec2::new(7., 7.);
+        style.spacing.button_padding = Vec2::new(9., 4.);
+        style.spacing.interact_size.y = 28.;
         style.spacing.slider_width = 102.;
-        let ink = if dark {
-            Color32::from_rgb(237, 238, 245)
-        } else {
-            Color32::from_rgb(31, 32, 40)
-        };
-        style.visuals.widgets.noninteractive.fg_stroke.color = ink;
-        style.visuals.widgets.inactive.fg_stroke.color = ink;
-        style.visuals.widgets.hovered.fg_stroke.color = ink;
+        style.visuals.widgets.noninteractive.fg_stroke.color = self.ink;
         style.visuals.panel_fill = self.canvas;
         style.visuals.window_fill = self.inspector;
-        style.visuals.selection.bg_fill = self.blue;
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        for w in [
-            &mut style.visuals.widgets.inactive,
-            &mut style.visuals.widgets.hovered,
-            &mut style.visuals.widgets.active,
-            &mut style.visuals.widgets.open,
+        style.visuals.extreme_bg_color = self.canvas;
+        style.visuals.faint_bg_color = self.tint(self.inspector);
+        style.visuals.selection.bg_fill = self.tint(self.control);
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, self.blue);
+        let widgets = &mut style.visuals.widgets;
+        for (w, fill, border) in [
+            (&mut widgets.inactive, self.control, self.line),
+            (&mut widgets.hovered, self.hover, self.strong),
+            (&mut widgets.active, self.tint(self.hover), self.blue),
+            (&mut widgets.open, self.card, self.strong),
         ] {
-            w.corner_radius = CornerRadius::same(8);
+            w.corner_radius = CornerRadius::same(6);
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::new(1.0_f32, border);
+            w.fg_stroke.color = self.ink;
+            w.expansion = 0.;
         }
         ctx.set_style(style);
     }
 }
 pub(super) fn eyebrow(text: &str, paint: Paint) -> RichText {
-    RichText::new(text)
-        .size(11.5)
-        .strong()
-        .color(paint.secondary)
+    RichText::new(text).size(11.).color(paint.muted)
 }
 pub(super) fn active(
     text: impl Into<String>,
@@ -190,9 +209,10 @@ pub(super) fn active(
 ) -> egui::Button<'static> {
     let text = RichText::new(text.into()).strong();
     if selected {
-        egui::Button::new(text.color(Color32::WHITE))
-            .fill(paint.blue)
-            .corner_radius(8)
+        egui::Button::new(text.color(paint.ink))
+            .fill(paint.tint(paint.card))
+            .stroke(Stroke::new(1.0_f32, paint.strong))
+            .corner_radius(6)
     } else {
         egui::Button::new(text).frame(false)
     }
@@ -272,6 +292,144 @@ impl History {
         self.continuous = None;
         true
     }
+}
+
+pub(super) fn icon(p: &egui::Painter, c: egui::Pos2, kind: View, color: Color32) {
+    let stroke = Stroke::new(1.35_f32, color);
+    let box_at = |x: f32, y: f32, w: f32, h: f32| {
+        egui::Rect::from_min_size(c + egui::vec2(x, y), egui::vec2(w, h))
+    };
+    match kind {
+        View::Canvas => {
+            p.rect_stroke(
+                box_at(-7., -5., 14., 9.),
+                1.5,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment([c + egui::vec2(-3., 7.), c + egui::vec2(3., 7.)], stroke);
+        }
+        View::Themes => {
+            for (x, y) in [(-7., -7.), (1., -7.), (-7., 1.), (1., 1.)] {
+                p.rect_stroke(box_at(x, y, 6., 6.), 1., stroke, egui::StrokeKind::Inside);
+            }
+        }
+        View::Device => {
+            p.circle_stroke(c, 6.5, stroke);
+            p.line_segment([c + egui::vec2(-2., 1.), c + egui::vec2(0., 3.)], stroke);
+            p.line_segment([c + egui::vec2(0., 3.), c + egui::vec2(3., -2.)], stroke);
+        }
+    }
+}
+pub(super) fn nav(
+    ui: &mut egui::Ui,
+    view: View,
+    selected: bool,
+    width: f32,
+    paint: Paint,
+) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(width.max(1.), 39.), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            view.title(),
+        )
+    });
+    let p = ui.painter_at(r);
+    if selected || resp.hovered() {
+        p.rect_filled(
+            r,
+            6.,
+            if selected {
+                paint.tint(paint.sidebar)
+            } else {
+                paint.control
+            },
+        );
+    }
+    if selected {
+        p.rect_filled(
+            egui::Rect::from_center_size(
+                egui::pos2(r.left() + 1.5, r.center().y),
+                egui::vec2(3., 18.),
+            ),
+            2.,
+            paint.blue,
+        );
+    }
+    if resp.has_focus() {
+        p.rect_stroke(
+            r,
+            6.,
+            Stroke::new(1.0_f32, paint.blue),
+            egui::StrokeKind::Inside,
+        );
+    }
+    icon(
+        &p,
+        egui::pos2(r.left() + 19., r.center().y),
+        view,
+        if selected {
+            paint.blue
+        } else {
+            paint.secondary
+        },
+    );
+    p.text(
+        egui::pos2(r.left() + 34., r.center().y),
+        egui::Align2::LEFT_CENTER,
+        view.title(),
+        FontId::proportional(13.),
+        paint.ink,
+    );
+    resp
+}
+pub(super) fn workbench(p: &egui::Painter, r: egui::Rect, paint: Paint) {
+    p.rect_filled(r, 0., paint.canvas);
+    let clip = r.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let step = 18.;
+    let x0 = r.left() + ((clip.left() - r.left()) / step).floor() * step + step / 2.;
+    let y0 = r.top() + ((clip.top() - r.top()) / step).floor() * step + step / 2.;
+    let mut y = y0;
+    while y < clip.bottom() {
+        let mut x = x0;
+        while x < clip.right() {
+            p.circle_filled(egui::pos2(x, y), 0.65, paint.strong);
+            x += step;
+        }
+        y += step;
+    }
+}
+pub(super) fn bezel(p: &egui::Painter, screen: egui::Rect, scale: f32) {
+    let r = screen.expand(14. * scale);
+    let corner = (22. * scale).clamp(3., 22.);
+    p.rect_filled(
+        r.translate(egui::vec2(0., 5. * scale)),
+        corner,
+        Color32::from_black_alpha(125),
+    );
+    p.rect_filled(r, corner, Color32::from_rgb(43, 49, 58));
+    p.rect_filled(
+        r.shrink(2.),
+        (corner - 2.).max(1.),
+        Color32::from_rgb(32, 37, 45),
+    );
+    p.rect_stroke(
+        r,
+        corner,
+        Stroke::new(1.0_f32, Color32::from_rgb(81, 91, 105)),
+        egui::StrokeKind::Inside,
+    );
+    p.rect_filled(
+        screen.expand(2.),
+        (10. * scale).max(1.),
+        Color32::from_rgb(2, 5, 10),
+    );
 }
 
 #[cfg(test)]

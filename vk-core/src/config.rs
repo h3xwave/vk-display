@@ -84,6 +84,7 @@ pub enum Effect {
     Grid,
     Wave,
     Stars,
+    Aurora,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +186,33 @@ pub struct PresetVisual {
     pub flip: bool,
 }
 impl Preset {
+    /// Optional native counterpart to the reference canvas. Never replaces a user's layout.
+    pub fn midnight_aurora() -> Self {
+        let cards = [
+            (Metric::Cpu, [90, 200, 250, 255]),
+            (Metric::Gpu, [52, 199, 89, 255]),
+            (Metric::Network, [175, 82, 222, 255]),
+        ]
+        .into_iter()
+        .map(|(metric, accent)| Card {
+            accent,
+            ..Card::metric(metric)
+        })
+        .collect();
+        Self {
+            name: "午夜极光 Pro".into(),
+            cards,
+            visual: Some(PresetVisual {
+                background: Background {
+                    effect: Effect::Aurora,
+                    effect_opacity: 90,
+                    dim: 15,
+                    ..Background::default()
+                },
+                flip: false,
+            }),
+        }
+    }
     pub fn capture(name: String, config: &Config) -> Self {
         Self {
             name,

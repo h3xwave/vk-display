@@ -252,7 +252,27 @@ impl Renderer {
         self.txt(15, 9, 0, "VK / DISPLAY", 500, [211, 222, 241, 255]);
         self.txt(790, 9, 0, "SYSTEM MONITOR", 155, [163, 182, 210, 255]);
         for (card, b) in c.cards.iter().zip(tiles(c)) {
-            rect(&mut self.frame, b.x, b.y, b.w, b.h, [9, 17, 30, 218]);
+            let soft = c.background.effect == Effect::Aurora;
+            if soft {
+                rect(&mut self.frame, b.x, b.y, b.w, b.h, [21, 28, 40, 170]);
+                for (x, y, w, h) in [
+                    (b.x, b.y, b.w, 1),
+                    (b.x, b.y + b.h - 1, b.w, 1),
+                    (b.x, b.y + 1, 1, b.h - 2),
+                    (b.x + b.w - 1, b.y + 1, 1, b.h - 2),
+                ] {
+                    rect(
+                        &mut self.frame,
+                        x,
+                        y,
+                        w,
+                        h,
+                        card.border.unwrap_or([142, 161, 186, 120]),
+                    );
+                }
+            } else {
+                rect(&mut self.frame, b.x, b.y, b.w, b.h, [9, 17, 30, 218]);
+            }
             if let Some(color) = card.border {
                 for (x, y, w, h) in [
                     (b.x, b.y, b.w, 2),
@@ -262,7 +282,7 @@ impl Renderer {
                 ] {
                     rect(&mut self.frame, x, y, w, h, color);
                 }
-            } else {
+            } else if !soft {
                 rect(&mut self.frame, b.x, b.y, 3, b.h, card.accent);
             }
             let t = card.metric;
@@ -286,7 +306,11 @@ impl Renderer {
             self.txt(b.x + 13, b.y + 6, 0, t.label(), max, [165, 184, 211, 255]);
             self.txt(
                 b.x + 13,
-                b.y + 23,
+                b.y + if soft && b.h >= 180 {
+                    b.h * 35 / 100
+                } else {
+                    23
+                },
                 if b.h > 90 { 2 } else { 1 },
                 &main,
                 max,
@@ -295,7 +319,13 @@ impl Renderer {
             if b.h > 64 {
                 self.txt(
                     b.x + 13,
-                    b.y + if b.h > 90 { 63 } else { 42 },
+                    b.y + if soft && b.h >= 180 {
+                        b.h * 35 / 100 + 43
+                    } else if b.h > 90 {
+                        63
+                    } else {
+                        42
+                    },
                     0,
                     &detail,
                     max,
@@ -522,6 +552,25 @@ fn effects(p: &mut Pixmap, b: &Background, n: u64) {
                 rect(p, x, y, 2, 2, color);
             }
         }
+        Effect::Aurora => {
+            let phase = motion as f64 * 0.035;
+            let intensity = u16::from(b.effect_opacity) * u16::from(100 - b.dim) / 100;
+            let bands: [u16; WIDTH] =
+                std::array::from_fn(|x| (154. + 90. * (x as f64 * 0.005 - phase).sin()) as u16);
+            for (y, row) in p.data_mut().chunks_exact_mut(WIDTH * 4).enumerate() {
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let y = y as u16;
+                    let band = bands[x];
+                    let glow = (130u16.saturating_sub(y.abs_diff(band)) * intensity) / 100;
+                    let echo =
+                        (105u16.saturating_sub(y.abs_diff((band + 131) % 340)) * intensity) / 100;
+                    let rise = (u32::from(glow) * x as u32 / WIDTH as u32) as u16;
+                    pixel[0] = pixel[0].saturating_add((echo / 6) as u8);
+                    pixel[1] = pixel[1].saturating_add((glow / 2 + echo / 8) as u8);
+                    pixel[2] = pixel[2].saturating_add(((glow - rise) / 2 + echo / 3) as u8);
+                }
+            }
+        }
         Effect::Wave => {
             for x in (0..WIDTH as u32).step_by(2) {
                 let k = (f64::from(x) * 0.012 + motion as f64 * 0.08).sin();
@@ -535,6 +584,22 @@ fn effects(p: &mut Pixmap, b: &Background, n: u64) {
 mod tests {
     use super::*;
     use crate::config::Card;
+    #[test]
+    fn reference_theme_renders_aurora_and_does_not_override_the_saved_default() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.background.effect, Effect::Off);
+        let preset = crate::config::Preset::midnight_aurora();
+        preset.apply(&mut cfg);
+        cfg.validate().unwrap();
+        let reading = Reading::default();
+        let mut r = Renderer::new();
+        let first = r.render(&cfg, &reading, Path::new("."), 0).to_vec();
+        assert_ne!(first, r.render(&cfg, &reading, Path::new("."), 31));
+        assert_eq!(
+            cfg.cards.iter().map(|c| c.metric).collect::<Vec<_>>(),
+            [Metric::Cpu, Metric::Gpu, Metric::Network]
+        );
+    }
     #[test]
     fn independent_card_colors_render_and_roundtrip() {
         let mut c = Config::default();
