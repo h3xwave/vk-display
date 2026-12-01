@@ -9,7 +9,11 @@ use eframe::egui::{
 };
 use std::{
     path::PathBuf,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -43,16 +47,18 @@ struct CardDrag {
 }
 pub const TITLE: &str = "VK Display Studio";
 
-pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>) -> eframe::Result<()> {
+pub const MONITOR_TITLE: &str = "VK Display · 输出监视窗";
+
+pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>, monitor: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1220., 780.])
-            .with_min_inner_size([700., 540.]),
+            .with_inner_size(if monitor { [670., 450.] } else { [1220., 780.] })
+            .with_min_inner_size(if monitor { [440., 320.] } else { [700., 540.] }),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     eframe::run_native(
-        TITLE,
+        if monitor { MONITOR_TITLE } else { TITLE },
         options,
         Box::new(move |ctx| {
             let mut defs = FontDefinitions::default();
@@ -67,15 +73,21 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>) -> eframe::Result<()> {
                 }
             }
             ctx.egui_ctx.set_fonts(defs);
-            Paint::from(true, 0).apply(&ctx.egui_ctx, true);
             let (tx, rx) = mpsc::sync_channel(12);
             let (out, read) = mpsc::sync_channel(4);
             let notify = ctx.egui_ctx.clone();
             let p = cfg.clone();
+            let mut app = App::new(tx, read, cfg, smoke);
+            app.monitor = monitor;
+            app.clean = monitor;
+            app.output_mode.store(monitor, Ordering::Relaxed);
+            let mode = app.output_mode.clone();
+            let dark = app.prefers_dark(&ctx.egui_ctx);
+            Paint::from(dark, app.accent).apply(&ctx.egui_ctx, dark);
             thread::Builder::new()
                 .name("vk-studio-ipc".into())
-                .spawn(move || worker(p, rx, out, notify))?;
-            Ok(Box::new(App::new(tx, read, cfg, smoke)))
+                .spawn(move || worker(p, rx, out, notify, mode))?;
+            Ok(Box::new(app))
         }),
     )
 }
@@ -90,6 +102,8 @@ struct App {
     inspector: Inspector,
     zoom: Zoom,
     clean: bool,
+    monitor: bool,
+    output_mode: Arc<AtomicBool>,
     appearance: Appearance,
     accent: usize,
     search: String,
@@ -141,8 +155,17 @@ impl App {
             inspector: Inspector::Card,
             zoom: Zoom::Fit,
             clean: false,
-            appearance: Appearance::Dark,
-            accent: 0,
+            monitor: false,
+            output_mode: Arc::new(AtomicBool::new(false)),
+            appearance: match preferences.appearance.as_deref() {
+                Some("light") => Appearance::Light,
+                Some("system") => Appearance::System,
+                _ => Appearance::Dark,
+            },
+            accent: preferences
+                .accent
+                .unwrap_or(0)
+                .min(workspace::ACCENTS.len() - 1),
             search: String::new(),
             selected_theme: None,
             sensor_page: None,
@@ -281,7 +304,7 @@ impl App {
             self.save_next = false;
         }
     }
-    fn launch_mock(&mut self) {
+    fn launch_mock(&mut self, demo: bool) {
         let r = (|| {
             let studio = std::env::current_exe()?;
             let daemon = studio.with_file_name(if cfg!(windows) {
@@ -291,6 +314,9 @@ impl App {
             });
             let mut cmd = std::process::Command::new(daemon);
             cmd.arg("serve").arg("--config").arg(&self.path);
+            if demo {
+                cmd.arg("--demo");
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -440,6 +466,12 @@ impl App {
                 egui::FontId::proportional(19.),
                 Color32::from_rgb(153, 172, 204),
             );
+        }
+        if self.clean && self.state.as_ref().is_some_and(|s| s.black) {
+            let overlay = egui::Rect::from_center_size(r.center(), egui::vec2(112., 31.));
+            if ui.put(overlay, egui::Button::new("恢复推流")).clicked() {
+                self.send(Request::Resume);
+            }
         }
     }
     fn visual(&mut self, ui: &mut egui::Ui, paint: Paint) {
@@ -710,6 +742,22 @@ impl App {
                     u.label("仅在确认这条异常对应副屏后，断开副屏全部供电 30 秒，再连接复查。");
                 });
         }
+        if self.state.as_ref().is_some_and(|s| s.demo) {
+            ui.horizontal_wrapped(|u| {
+                u.label("工况演练（不操作 USB）");
+                use vk_core::ipc::DemoDoctor;
+                for (mode, name) in [
+                    (DemoDoctor::Normal, "正常"),
+                    (DemoDoctor::Conflict, "冲突"),
+                    (DemoDoctor::Descriptor, "描述符异常"),
+                    (DemoDoctor::Cooldown, "冷却中"),
+                ] {
+                    if u.button(name).clicked() {
+                        self.send(Request::SimulateDoctor { mode });
+                    }
+                }
+            });
+        }
         ui.label(RichText::new("推流与传感器配置").strong());
         paint.group(14).corner_radius(9).show(ui, |ui| {
             ui.horizontal_wrapped(|u| {
@@ -929,6 +977,13 @@ impl App {
     }
 }
 impl App {
+    fn prefers_dark(&self, ctx: &egui::Context) -> bool {
+        match self.appearance {
+            Appearance::Dark => true,
+            Appearance::Light => false,
+            Appearance::System => ctx.system_theme() != Some(egui::Theme::Light),
+        }
+    }
     fn draw_workspace(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
         if self.view != View::Themes {
@@ -941,6 +996,86 @@ impl App {
             Appearance::System => ctx.system_theme() != Some(egui::Theme::Light),
         };
         let paint = Paint::from(dark, self.accent);
+        if self.monitor {
+            egui::TopBottomPanel::top("monitor-header")
+                .frame(paint.panel(paint.sidebar, 9))
+                .show(ctx, |u| {
+                    u.horizontal(|u| {
+                        u.heading("输出监视窗");
+                        u.label(eyebrow("软件输出 · 不代表实体屏回读", paint));
+                    });
+                });
+            egui::TopBottomPanel::bottom("monitor-controls")
+                .frame(paint.panel(paint.sidebar, 9))
+                .show(ctx, |u| {
+                    u.horizontal_wrapped(|u| {
+                        let paused = self.state.as_ref().is_some_and(|s| s.paused || s.black);
+                        if u.add_enabled(
+                            self.online,
+                            egui::Button::new(if paused {
+                                "恢复推流"
+                            } else {
+                                "暂停推流"
+                            }),
+                        )
+                        .clicked()
+                        {
+                            self.send(if paused {
+                                Request::Resume
+                            } else {
+                                Request::Pause
+                            });
+                        }
+                        if u.add_enabled(self.online, egui::Button::new("安全重连"))
+                            .clicked()
+                        {
+                            self.send(Request::Reconnect);
+                        }
+                        if let Some(state) = self.state.as_ref().filter(|_| self.online) {
+                            let mut selected = None;
+                            u.menu_button("切换主题", |u| {
+                                for p in state
+                                    .config
+                                    .presets
+                                    .iter()
+                                    .chain(Preset::reference_themes().iter())
+                                {
+                                    if u.button(&p.name).clicked() {
+                                        selected = Some(p.clone());
+                                        u.close();
+                                    }
+                                }
+                            });
+                            if let Some(p) = selected {
+                                let mut cfg = state.config.clone();
+                                p.apply(&mut cfg);
+                                self.send(Request::Update {
+                                    instance: state.instance.clone(),
+                                    base: state.revision,
+                                    config: Box::new(cfg),
+                                });
+                            }
+                        }
+                        if u.button("打开编辑器").clicked() {
+                            if let Ok(exe) = std::env::current_exe() {
+                                let _ = std::process::Command::new(exe)
+                                    .arg("--config")
+                                    .arg(&self.path)
+                                    .spawn();
+                            }
+                        }
+                    });
+                });
+            egui::CentralPanel::default()
+                .frame(paint.panel(paint.canvas, 0))
+                .show(ctx, |u| {
+                    let h = u.available_height();
+                    self.preview(u, paint, h);
+                });
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+
         let before_style = (self.appearance, self.accent, ctx.style().visuals.dark_mode);
         if before_style.2 != dark {
             paint.apply(ctx, dark);
@@ -981,8 +1116,13 @@ impl App {
                     u.label(RichText::new("VK Display Studio").strong());
                     u.label(eyebrow("STUDIO 2.0", paint));
                     u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                        if !self.online && u.button("启动模拟后台").clicked() {
-                            self.launch_mock();
+                        if !self.online {
+                            if u.button("启动模拟后台").clicked() {
+                                self.launch_mock(false);
+                            }
+                            if u.button("故障演练").clicked() {
+                                self.launch_mock(true);
+                            }
                         }
                         u.menu_button("应用外观", |u| {
                             for (option, text) in [
@@ -1026,6 +1166,20 @@ impl App {
                 || self.appearance == Appearance::System
                     && ctx.system_theme() != Some(egui::Theme::Light);
             Paint::from(dark, self.accent).apply(ctx, dark);
+            let mut prefs = self.preferences.clone();
+            prefs.appearance = Some(
+                match self.appearance {
+                    Appearance::Dark => "dark",
+                    Appearance::Light => "light",
+                    Appearance::System => "system",
+                }
+                .into(),
+            );
+            prefs.accent = Some(self.accent);
+            match prefs.save(&self.path) {
+                Ok(()) => self.preferences = prefs,
+                Err(e) => self.error = Some(format!("外观保存失败：{e}")),
+            }
         }
         let width = ctx.screen_rect().width();
         let compact = width <= 950.;
@@ -1261,6 +1415,7 @@ impl App {
                 }
             }
         }
+        self.output_mode.store(self.clean, Ordering::Relaxed);
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
@@ -1293,6 +1448,7 @@ fn worker(
     rx: mpsc::Receiver<Job>,
     tx: mpsc::SyncSender<Output>,
     ctx: egui::Context,
+    output_mode: Arc<AtomicBool>,
 ) {
     let mut map: Option<(String, FrameReader)> = None;
     let mut seq = 0;
@@ -1372,7 +1528,11 @@ fn worker(
             status_at = Instant::now() + Duration::from_millis(260);
         }
         if connected {
-            match ep.send(Request::Frame) {
+            match ep.send(if output_mode.load(Ordering::Relaxed) {
+                Request::OutputFrame
+            } else {
+                Request::Frame
+            }) {
                 Ok(v) if v.ok => {
                     if let Some(id) = v.frame_id {
                         if map.as_ref().is_none_or(|(a, _)| a != &id) {

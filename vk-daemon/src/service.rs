@@ -157,6 +157,9 @@ pub fn run(opts: Options) -> io::Result<()> {
     let mut frame_no = 0;
     let mut updated = true;
     let mut black = false;
+    let mut frozen = None::<Vec<u8>>;
+    let mut frozen_map = None::<(String, FrameWriter)>;
+    let mut frozen_seen = None::<Instant>;
     let mut paused = false;
     let mut save_due: Option<Instant> = None;
     let mut diagnostics = None;
@@ -202,6 +205,11 @@ pub fn run(opts: Options) -> io::Result<()> {
                 }
                 Event::Pause => {
                     paused = !paused;
+                    frozen = (paused && frame_no != 0).then(|| frame.clone());
+                    frozen_map = None;
+                    if !paused {
+                        black = false;
+                    }
                     sink.control(|q| q.pause = paused);
                     controls_changed = true;
                 }
@@ -365,6 +373,10 @@ pub fn run(opts: Options) -> io::Result<()> {
                 }
             }
         }
+        if frozen_seen.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(3)) {
+            frozen_map = None;
+            frozen_seen = None;
+        }
         for _ in 0..8 {
             let mut stream = match listener.accept() {
                 Ok(s) => s,
@@ -392,7 +404,26 @@ pub fn run(opts: Options) -> io::Result<()> {
                     ));
                 }
 
-                Request::Frame => {
+                Request::OutputFrame if paused && !black && frozen.is_some() => {
+                    state = false;
+                    frozen_seen = Some(Instant::now());
+                    if frozen_map.is_none()
+                        && let Some(bytes) = frozen.as_deref()
+                    {
+                        match random_id().and_then(|id| {
+                            let mut map = FrameWriter::create(ep.root(), &id)?;
+                            map.publish(bytes)?;
+                            Ok((id, map))
+                        }) {
+                            Ok(map) => frozen_map = Some(map),
+                            Err(e) => response = Response::err(e),
+                        }
+                    }
+                    if let Some((id, _)) = &frozen_map {
+                        response.frame_id = Some(id.clone());
+                    }
+                }
+                Request::Frame | Request::OutputFrame => {
                     state = false;
                     last_preview = Some(Instant::now());
                     if map.is_none() {
@@ -416,6 +447,16 @@ pub fn run(opts: Options) -> io::Result<()> {
                         if response.ok {
                             response.frame_id = Some(id.clone());
                         }
+                    }
+                }
+                Request::SimulateDoctor { mode } => {
+                    if !opts.demo || opts.usb {
+                        response = Response::err("工况演练只在确定性演示模式启用");
+                        state = false;
+                    } else {
+                        let mut h = sink.health.lock().unwrap();
+                        let next = demo_doctor(mode, h.count);
+                        *h = next;
                     }
                 }
                 Request::Probe => {
@@ -469,11 +510,18 @@ pub fn run(opts: Options) -> io::Result<()> {
                     Err(e) => response = Response::err(e),
                 },
                 Request::Pause => {
+                    if !paused {
+                        frozen = (frame_no != 0).then(|| frame.clone());
+                        frozen_map = None;
+                    }
                     paused = true;
                     sink.control(|q| q.pause = true);
                 }
                 Request::Resume => {
                     paused = false;
+                    frozen = None;
+                    frozen_map = None;
+                    frozen_seen = None;
                     black = false;
                     sink.control(|q| q.pause = false);
                     controls_changed = true;
@@ -512,6 +560,8 @@ pub fn run(opts: Options) -> io::Result<()> {
                     device: health.desc,
                     frame_no,
                     paused,
+                    black,
+                    demo: opts.demo,
                     mock: !opts.usb,
                     diagnostic: diagnostics
                         .clone()
@@ -543,6 +593,34 @@ pub fn run(opts: Options) -> io::Result<()> {
     let save = if version.dirty { cfg.save(&p) } else { Ok(()) };
     log_event(ep.root(), &format!("daemon stopped: {result:?}"));
     save
+}
+
+fn demo_doctor(mode: vk_core::ipc::DemoDoctor, count: u64) -> crate::sink::Health {
+    use vk_core::ipc::{CheckLevel, DemoDoctor};
+    let mut h = crate::sink::Health {
+        count,
+        ..Default::default()
+    };
+    match mode {
+        DemoDoctor::Normal => {}
+        DemoDoctor::Conflict => {
+            h.desc = "演练：MythCool 冲突".into();
+            h.doctor.official = "演练：检测到官方程序（没有实际检测）".into();
+            h.doctor.levels.official = CheckLevel::Blocked;
+        }
+        DemoDoctor::Descriptor => {
+            h.desc = "演练：USB 描述符异常".into();
+            h.doctor.descriptor = "演练：通用描述符异常，设备身份未确认。".into();
+            h.doctor.descriptor_anomaly = true;
+            h.doctor.levels.descriptor = CheckLevel::Attention;
+        }
+        DemoDoctor::Cooldown => {
+            h.desc = "演练：处于重连冷却（不执行重连）".into();
+            h.doctor.usb = h.desc.clone();
+            h.doctor.levels.usb = CheckLevel::Attention;
+        }
+    }
+    h
 }
 
 fn local_clock() -> Option<(u8, u8, u8)> {

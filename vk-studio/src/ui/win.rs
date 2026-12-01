@@ -23,8 +23,12 @@ impl Drop for Instance {
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
-pub fn single() -> Option<Instance> {
-    let name = wide("Local\\vk_display_studio");
+pub fn single(monitor: bool) -> Option<Instance> {
+    let name = wide(if monitor {
+        "Local\\vk_display_monitor"
+    } else {
+        "Local\\vk_display_studio"
+    });
     let raw = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     let code = unsafe { GetLastError() };
     if raw.is_null() {
@@ -32,7 +36,11 @@ pub fn single() -> Option<Instance> {
     }
     let i = Instance(raw);
     if code == ERROR_ALREADY_EXISTS {
-        let t = wide(super::TITLE);
+        let t = wide(if monitor {
+            super::MONITOR_TITLE
+        } else {
+            super::TITLE
+        });
         let h = unsafe { FindWindowW(null(), t.as_ptr()) };
         if !h.is_null() {
             unsafe {

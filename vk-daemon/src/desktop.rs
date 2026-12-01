@@ -27,6 +27,7 @@ const ID_PAUSE: usize = 11;
 const ID_RECONNECT: usize = 12;
 const ID_LOG: usize = 13;
 const ID_EXIT: usize = 14;
+const ID_MONITOR: usize = 15;
 const ID_PRESET: usize = 40;
 pub enum Event {
     Wake,
@@ -199,13 +200,16 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 fn open(d: &mut Local, id: usize) {
     match id {
-        ID_OPEN => {
+        ID_OPEN | ID_MONITOR => {
             if let Ok(exe) = env::current_exe() {
-                let _ = Command::new(exe.with_file_name("vk-studio.exe"))
-                    .arg("--config")
+                let mut cmd = Command::new(exe.with_file_name("vk-studio.exe"));
+                cmd.arg("--config")
                     .arg(&d.cfg)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+                    .creation_flags(CREATE_NO_WINDOW);
+                if id == ID_MONITOR {
+                    cmd.arg("--monitor");
+                }
+                let _ = cmd.spawn();
             }
         }
         ID_LOG => {
@@ -242,6 +246,7 @@ fn show_menu(h: HWND, data: &mut Local) {
         AppendMenuW(m, MF_STRING, id, w(&s.replace('&', "&&")).as_ptr());
     };
     item(menu, ID_OPEN, "打开设置");
+    item(menu, ID_MONITOR, "输出监视窗");
     let submenu = if !data.names.is_empty() {
         unsafe { CreatePopupMenu() }
     } else {

@@ -30,8 +30,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut smoke = None;
     let mut export = None;
     let mut apply = None;
+    let mut monitor = false;
     while let Some(a) = args.next() {
         match a.to_str() {
+            Some("--monitor") => monitor = true,
             Some("--config") => cfg = args.next().ok_or("missing configuration path")?.into(),
             Some("--snapshot") => {
                 snap = Some(PathBuf::from(args.next().ok_or("missing output path")?))
@@ -55,6 +57,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .count()
         > 1
     {
+        return Err("choose one mode".into());
+    }
+    if monitor && [&snap, &smoke, &export, &apply].iter().any(|v| v.is_some()) {
         return Err("choose one mode".into());
     }
     if let Some(out) = export {
@@ -86,11 +91,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     #[cfg(windows)]
-    let _instance = match ui::win::single() {
+    let _instance = match ui::win::single(monitor) {
         Some(h) => h,
         None => return Ok(()),
     };
-    ui::launch(cfg, smoke)?;
+    ui::launch(cfg, smoke, monitor)?;
     Ok(())
 }
 fn check(x: Response) -> io::Result<Response> {

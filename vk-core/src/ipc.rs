@@ -35,6 +35,10 @@ pub enum Request {
         offset: usize,
     },
     Frame,
+    OutputFrame,
+    SimulateDoctor {
+        mode: DemoDoctor,
+    },
     Update {
         instance: String,
         base: u64,
@@ -49,6 +53,14 @@ pub enum Request {
     Autostart {
         enable: bool,
     },
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DemoDoctor {
+    Normal,
+    Conflict,
+    Descriptor,
+    Cooldown,
 }
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Doctor {
@@ -203,6 +215,10 @@ pub struct State {
     pub device: String,
     pub frame_no: u64,
     pub paused: bool,
+    #[serde(default)]
+    pub black: bool,
+    #[serde(default)]
+    pub demo: bool,
     pub mock: bool,
     pub diagnostic: Option<String>,
     pub doctor: Doctor,

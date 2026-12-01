@@ -145,14 +145,14 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert not list(d.glob(".vk-*.tmp"))
         print("debounced TOML save and atomic replace: PASS")
 
-        def snap(name):
+        def snap(name, output=False):
             out=d/name
-            if not a.daemon_only:
+            if not a.daemon_only and not output:
                 subprocess.run([studio,*config_args,"--snapshot",out],check=True,timeout=10)
                 data=out.read_bytes()
                 assert data[:2]==b"BM" and struct.unpack_from("<ii",data,18)==(960,360)
                 return data[54:]
-            frame=request("frame")
+            frame=request("output_frame" if output else "frame")
             assert frame["ok"] and frame["frame_id"]
             path=d/f'preview-{frame["frame_id"]}.map'
             size=8+960*360*4
@@ -183,6 +183,15 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         before=snap("shown.bmp")
         assert any(before)
         assert request("pause")["state"]["paused"]
+        frozen=snap("frozen.bmp", output=True)
+        st=state()
+        flip=dict(st["config"])
+        flip["display"]=dict(flip["display"], flip=not flip["display"]["flip"])
+        assert request("update",instance=st["instance"],base=st["revision"],config=flip)["ok"]
+        wait_until(lambda: state()["frame_no"]>st["frame_no"])
+        assert frozen==snap("frozen-still.bmp", output=True)
+        assert request("simulate_doctor",mode="descriptor")["state"]["doctor"]["descriptor_anomaly"]
+        assert not request("simulate_doctor",mode="normal")["state"]["doctor"]["descriptor_anomaly"]
         bstatus=request("black")
         assert bstatus["ok"]
         wait_until(lambda: state()["frame_no"]>bstatus["state"]["frame_no"])

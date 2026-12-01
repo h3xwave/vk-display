@@ -81,6 +81,8 @@ pub fn export(path: &Path, mut theme: Preset) -> io::Result<()> {
 #[serde(default)]
 pub struct Preferences {
     pub favorites: Vec<String>,
+    pub appearance: Option<String>,
+    pub accent: Option<usize>,
 }
 impl Preferences {
     pub fn path(config: &Path) -> PathBuf {
@@ -128,6 +130,20 @@ mod tests {
         assert!(restored.visual.unwrap().background.path.is_empty());
         assert!(export(&path, theme).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn restores_appearance_and_starred_themes_after_reopen() {
+        let id = crate::config::random_id().unwrap();
+        let cfg = std::env::temp_dir().join(format!("vk-studio-prefs-{id}.toml"));
+        let mut prefs = Preferences {
+            appearance: Some("light".into()),
+            accent: Some(2),
+            ..Default::default()
+        };
+        prefs.toggle("午夜极光 Pro");
+        prefs.save(&cfg).unwrap();
+        assert_eq!(prefs, Preferences::load(&cfg));
+        std::fs::remove_file(Preferences::path(&cfg)).unwrap();
     }
     #[test]
     fn rejects_theme_requesting_local_file_access() {

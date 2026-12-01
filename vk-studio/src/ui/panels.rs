@@ -730,7 +730,7 @@ impl App {
         ui.horizontal(|u| {
             let (label, color) = self.connection(paint);
             dot(u, color);
-            let paused = self.state.as_ref().is_some_and(|s| s.paused);
+            let paused = self.state.as_ref().is_some_and(|s| s.paused || s.black);
             let fps = self.state.as_ref().map_or(0., |s| s.effective_fps);
             let mock = self.state.as_ref().is_some_and(|s| s.mock);
             u.label(
