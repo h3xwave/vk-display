@@ -8,6 +8,14 @@ mod protocol;
 pub mod recovery;
 pub mod theme_file;
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub fn build_commit() -> Option<&'static str> {
+    option_env!("VK_BUILD_COMMIT").filter(|id| valid_build_commit(id))
+}
+pub fn valid_build_commit(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|v| v.is_ascii_hexdigit())
+}
+
 pub const WIDTH: usize = 960;
 pub const HEIGHT: usize = 360;
 pub const RGBA_BYTES: usize = WIDTH * HEIGHT * 4;

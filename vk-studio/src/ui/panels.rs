@@ -67,7 +67,15 @@ impl App {
                         });
                         let painter = ui.painter_at(area);
                         if self.active == i || row.hovered() {
-                            painter.rect_filled(area, 6., paint.control);
+                            painter.rect_filled(
+                                area,
+                                6.,
+                                if self.active == i {
+                                    paint.tint(paint.strong)
+                                } else {
+                                    paint.control
+                                },
+                            );
                         }
                         if self.active == i || row.has_focus() {
                             painter.rect_stroke(
@@ -90,14 +98,14 @@ impl App {
                             egui::pos2(area.left() + 26., area.center().y),
                             egui::Align2::LEFT_CENTER,
                             card.metric.label(),
-                            egui::FontId::proportional(12.),
+                            egui::FontId::proportional(14.),
                             paint.ink,
                         );
                         painter.text(
                             egui::pos2(area.right() - 9., area.center().y),
                             egui::Align2::RIGHT_CENTER,
                             format!("{} 栏", card.span),
-                            egui::FontId::monospace(10.),
+                            egui::FontId::monospace(12.),
                             paint.muted,
                         );
                         if row.drag_started_by(egui::PointerButton::Primary) {
@@ -683,7 +691,7 @@ impl App {
         });
         ui.add_space(14.);
     }
-    pub(super) fn global_status(&self, ui: &mut egui::Ui, paint: Paint) {
+    pub(super) fn global_status(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal(|u| {
             let persisted = self.state.as_ref().is_some_and(|s| s.persisted)
                 && self.pending_since.is_none()
@@ -722,7 +730,7 @@ impl App {
                 if let Some(s) = self.state.as_ref().filter(|_| self.online) {
                     u.label(eyebrow(&daemon_cpu_label(s.cpu), paint));
                 }
-                u.label(eyebrow("VK03M · 960 × 360 · 本地共享内存", paint));
+                self.build_status(u, paint);
             });
         });
     }

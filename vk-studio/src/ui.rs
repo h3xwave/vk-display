@@ -1,5 +1,6 @@
 mod inspector;
 mod panels;
+mod runtime;
 #[cfg(windows)]
 pub mod win;
 mod workspace;
@@ -11,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
@@ -26,6 +27,8 @@ use vk_core::{
 use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
 enum Job {
     Request(Request),
+    WakePreview,
+    RestartMock { instance: String, demo: bool },
 }
 enum Output {
     Status(Box<State>),
@@ -82,11 +85,13 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>, monitor: bool) -> eframe::Re
             app.clean = monitor;
             app.output_mode.store(monitor, Ordering::Relaxed);
             let mode = app.output_mode.clone();
+            let demand = app.preview_demand.clone();
+            ctx.egui_ctx.set_zoom_factor(f32::from(app.ui_scale) / 100.);
             let dark = app.prefers_dark(&ctx.egui_ctx);
             Paint::from(dark, app.accent).apply(&ctx.egui_ctx, dark);
             thread::Builder::new()
                 .name("vk-studio-ipc".into())
-                .spawn(move || worker(p, rx, out, notify, mode))?;
+                .spawn(move || worker(p, rx, out, notify, mode, demand))?;
             Ok(Box::new(app))
         }),
     )
@@ -104,6 +109,9 @@ struct App {
     clean: bool,
     monitor: bool,
     output_mode: Arc<AtomicBool>,
+    preview_demand: Arc<AtomicU8>,
+    ui_scale: u16,
+    confirm_restart: Option<(String, bool)>,
     appearance: Appearance,
     accent: usize,
     search: String,
@@ -157,6 +165,9 @@ impl App {
             clean: false,
             monitor: false,
             output_mode: Arc::new(AtomicBool::new(false)),
+            preview_demand: Arc::new(AtomicU8::new(PREVIEW_CANVAS)),
+            ui_scale: runtime::ui_scale(preferences.ui_scale),
+            confirm_restart: None,
             appearance: match preferences.appearance.as_deref() {
                 Some("light") => Appearance::Light,
                 Some("system") => Appearance::System,
@@ -305,25 +316,7 @@ impl App {
         }
     }
     fn launch_mock(&mut self, demo: bool) {
-        let r = (|| {
-            let studio = std::env::current_exe()?;
-            let daemon = studio.with_file_name(if cfg!(windows) {
-                "vk-daemon.exe"
-            } else {
-                "vk-daemon"
-            });
-            let mut cmd = std::process::Command::new(daemon);
-            cmd.arg("serve").arg("--config").arg(&self.path);
-            if demo {
-                cmd.arg("--demo");
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            cmd.spawn()
-        })();
+        let r = runtime::launch_mock_at(&self.path, demo);
         if let Err(e) = r {
             self.error = Some(format!("无法启动模拟后台：{e}"));
         }
@@ -1072,11 +1065,16 @@ impl App {
                     let h = u.available_height();
                     self.preview(u, paint, h);
                 });
-            ctx.request_repaint_after(Duration::from_millis(50));
+            self.schedule_workspace(ctx);
             return;
         }
 
-        let before_style = (self.appearance, self.accent, ctx.style().visuals.dark_mode);
+        let before_style = (
+            self.appearance,
+            self.accent,
+            ctx.style().visuals.dark_mode,
+            self.ui_scale,
+        );
         if before_style.2 != dark {
             paint.apply(ctx, dark);
         }
@@ -1114,7 +1112,9 @@ impl App {
                         ink,
                     );
                     u.label(RichText::new("VK Display Studio").strong());
-                    u.label(eyebrow("STUDIO 2.0", paint));
+                    if u.available_width() > 680. {
+                        u.label(eyebrow("STUDIO 2.0", paint));
+                    }
                     u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                         if !self.online {
                             if u.button("启动模拟后台").clicked() {
@@ -1125,6 +1125,17 @@ impl App {
                             }
                         }
                         u.menu_button("应用外观", |u| {
+                            u.label("界面缩放（不改变副屏输出）");
+                            u.horizontal_wrapped(|u| {
+                                for scale in runtime::UI_SCALES {
+                                    u.selectable_value(
+                                        &mut self.ui_scale,
+                                        scale,
+                                        format!("{scale}%"),
+                                    );
+                                }
+                            });
+                            u.separator();
                             for (option, text) in [
                                 (Appearance::System, "跟随系统"),
                                 (Appearance::Light, "浅色"),
@@ -1161,7 +1172,9 @@ impl App {
                     });
                 });
             });
-        if (self.appearance, self.accent) != (before_style.0, before_style.1) {
+        if (self.appearance, self.accent, self.ui_scale)
+            != (before_style.0, before_style.1, before_style.3)
+        {
             let dark = self.appearance == Appearance::Dark
                 || self.appearance == Appearance::System
                     && ctx.system_theme() != Some(egui::Theme::Light);
@@ -1176,6 +1189,10 @@ impl App {
                 .into(),
             );
             prefs.accent = Some(self.accent);
+            prefs.ui_scale = Some(self.ui_scale);
+            if self.ui_scale != before_style.3 {
+                ctx.set_zoom_factor(f32::from(self.ui_scale) / 100.);
+            }
             match prefs.save(&self.path) {
                 Ok(()) => self.preferences = prefs,
                 Err(e) => self.error = Some(format!("外观保存失败：{e}")),
@@ -1329,6 +1346,7 @@ impl App {
                     });
                 });
         }
+        self.restart_dialog(ctx);
         const SMOKE_ACCENT: [u8; 4] = [90, 200, 250, 255];
         // The GUI regression drives the same edit queue as a color-picker action,
         // then waits for both the saved revision and the newly rendered frame.
@@ -1415,8 +1433,28 @@ impl App {
                 }
             }
         }
-        self.output_mode.store(self.clean, Ordering::Relaxed);
-        ctx.request_repaint_after(Duration::from_millis(50));
+        self.schedule_workspace(ctx);
+    }
+
+    fn schedule_workspace(&mut self, ctx: &egui::Context) {
+        let mode_changed = self.output_mode.swap(self.clean, Ordering::Relaxed) != self.clean;
+        let next = if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            PREVIEW_OFF
+        } else if self.monitor || self.view == View::Canvas {
+            PREVIEW_CANVAS
+        } else {
+            PREVIEW_OFF
+        };
+        if self.preview_demand.swap(next, Ordering::Relaxed) != next || mode_changed {
+            let _ = self.tx.try_send(Job::WakePreview);
+        }
+        if let Some(start) = self.pending_since.filter(|_| self.online && !self.inflight) {
+            ctx.request_repaint_after(
+                Duration::from_millis(55)
+                    .saturating_sub(start.elapsed())
+                    .max(Duration::from_millis(12)),
+            );
+        }
     }
 }
 impl eframe::App for App {
@@ -1443,18 +1481,32 @@ fn source(x: SensorSource) -> &'static str {
         SensorSource::Nvml => "NVIDIA NVML（直连）",
     }
 }
+const PREVIEW_OFF: u8 = 0;
+const PREVIEW_CANVAS: u8 = 1;
+const STATUS_PERIOD: Duration = Duration::from_millis(500);
+const ACTIVE_FRAME: Duration = Duration::from_millis(45);
+const IDLE_FRAME: Duration = Duration::from_millis(125);
+const OFFLINE_PERIOD: Duration = Duration::from_millis(500);
+
+fn frame_period(connected: bool, shown: bool, active: bool) -> Option<Duration> {
+    (connected && shown).then_some(if active { ACTIVE_FRAME } else { IDLE_FRAME })
+}
+
 fn worker(
     path: PathBuf,
     rx: mpsc::Receiver<Job>,
     tx: mpsc::SyncSender<Output>,
     ctx: egui::Context,
     output_mode: Arc<AtomicBool>,
+    demand: Arc<AtomicU8>,
 ) {
     let mut map: Option<(String, FrameReader)> = None;
     let mut seq = 0;
     let mut buf = vec![0; RGBA_BYTES];
     let mut status_at = Instant::now();
-    let mut frame_at = Instant::now();
+    let mut frame_at = status_at;
+    let mut fast_until = status_at;
+    let mut animated = false;
     let mut connected = false;
     let notify = |o| {
         if tx.try_send(o).is_ok() {
@@ -1462,56 +1514,89 @@ fn worker(
         }
     };
     loop {
-        let job = match rx.recv_timeout(Duration::from_millis(35)) {
+        let shown = demand.load(Ordering::Relaxed) == PREVIEW_CANVAS;
+        let deadline = if connected && shown {
+            status_at.min(frame_at)
+        } else {
+            status_at
+        };
+        let job = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(x) => Some(x),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        if job.is_none() && Instant::now() < frame_at {
-            continue;
-        }
         let ep = match Endpoint::client(&path) {
             Ok(e) => e,
             Err(_) => {
-                if connected || job.is_some() {
+                if connected || matches!(job, Some(Job::Request(_) | Job::RestartMock { .. })) {
                     notify(Output::Offline);
                 }
                 connected = false;
-                frame_at = Instant::now() + Duration::from_millis(300);
+                map = None;
+                seq = 0;
+                status_at = Instant::now() + OFFLINE_PERIOD;
                 continue;
             }
         };
-        if let Some(Job::Request(r)) = job {
-            let save = matches!(r, Request::Save);
-            match ep.send(r) {
-                Ok(v) if v.ok => {
-                    if let Some(sensors) = v.sensors {
-                        notify(Output::Sensors(sensors));
-                    }
-                    if let Some(s) = v.state {
-                        if tx.send(Output::Ack(Box::new(s))).is_err() {
-                            return;
+        match job {
+            Some(Job::Request(r)) => {
+                let save = matches!(r, Request::Save);
+                if matches!(
+                    r,
+                    Request::Update { .. } | Request::Pause | Request::Resume | Request::Black
+                ) {
+                    frame_at = Instant::now();
+                    fast_until = frame_at + Duration::from_millis(300);
+                }
+                match ep.send(r) {
+                    Ok(v) if v.ok => {
+                        if let Some(sensors) = v.sensors {
+                            notify(Output::Sensors(sensors));
                         }
-                        ctx.request_repaint();
-                    } else if save {
-                        notify(Output::Retry);
+                        if let Some(s) = v.state {
+                            if tx.send(Output::Ack(Box::new(s))).is_err() {
+                                return;
+                            }
+                            ctx.request_repaint();
+                        } else if save {
+                            notify(Output::Retry);
+                        }
                     }
-                }
-                Ok(v) => {
-                    notify(Output::Bad(
+                    Ok(v) => notify(Output::Bad(
                         v.error.unwrap_or_else(|| "后台拒绝请求".into()),
-                    ));
-                }
-                Err(e) => {
-                    notify(Output::Bad(format!("后台通信失败：{e}")));
-                    notify(Output::Offline);
+                    )),
+                    Err(e) => {
+                        notify(Output::Bad(format!("后台通信失败：{e}")));
+                        notify(Output::Offline);
+                        connected = false;
+                        map = None;
+                        seq = 0;
+                    }
                 }
             }
+            Some(Job::WakePreview) => {
+                frame_at = Instant::now();
+            }
+            Some(Job::RestartMock { instance, demo }) => {
+                match restart_mock(&ep, &path, instance, demo) {
+                    Ok(()) => {
+                        notify(Output::Offline);
+                        connected = false;
+                        map = None;
+                        seq = 0;
+                    }
+                    Err(e) => notify(Output::Bad(e)),
+                }
+                status_at = Instant::now();
+            }
+            None => {}
         }
         if Instant::now() >= status_at {
             match ep.send(Request::State) {
                 Ok(v) if v.ok => {
                     if let Some(s) = v.state {
+                        animated =
+                            !s.paused && !s.black && s.config.background.effect != Effect::Off;
                         notify(Output::Status(Box::new(s)));
                         connected = true;
                     }
@@ -1525,14 +1610,19 @@ fn worker(
                     seq = 0;
                 }
             }
-            status_at = Instant::now() + Duration::from_millis(260);
+            status_at = Instant::now() + STATUS_PERIOD;
         }
-        if connected {
-            match ep.send(if output_mode.load(Ordering::Relaxed) {
+        let shown = demand.load(Ordering::Relaxed) == PREVIEW_CANVAS;
+        if let Some(period) =
+            frame_period(connected, shown, animated || Instant::now() < fast_until)
+            && Instant::now() >= frame_at
+        {
+            let query = if output_mode.load(Ordering::Relaxed) {
                 Request::OutputFrame
             } else {
                 Request::Frame
-            }) {
+            };
+            match ep.send(query) {
                 Ok(v) if v.ok => {
                     if let Some(id) = v.frame_id {
                         if map.as_ref().is_none_or(|(a, _)| a != &id) {
@@ -1559,9 +1649,58 @@ fn worker(
                 }
                 Err(_) => {}
             }
+            frame_at = Instant::now() + period;
+        } else if !shown {
+            map = None;
+            seq = 0;
         }
-        frame_at = Instant::now() + Duration::from_millis(if connected { 55 } else { 300 });
     }
+}
+
+fn restart_mock(
+    ep: &Endpoint,
+    path: &std::path::Path,
+    instance: String,
+    demo: bool,
+) -> Result<(), String> {
+    let response = ep
+        .send(Request::QuitMock {
+            instance: instance.clone(),
+        })
+        .map_err(|_| "未确认模拟后台已退出，未启动新后台。".to_owned())?;
+    if !response.ok {
+        return Err(response
+            .error
+            .unwrap_or_else(|| "后台没有接受模拟重启。".to_owned()));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match ep.send(Request::State) {
+            Err(_) => {
+                return runtime::launch_mock_at(path, demo)
+                    .map_err(|e| format!("模拟后台退出后无法启动：{e}"));
+            }
+            Ok(response)
+                if response
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.instance != instance) =>
+            {
+                return Err("已有另一个后台启动，未启动重复进程。".into());
+            }
+            _ => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    Err("旧模拟后台未及时退出，未启动重复进程。".into())
+}
+
+#[cfg(test)]
+#[test]
+fn preview_cadence_backs_off_and_retains_interactive_rate() {
+    assert_eq!(frame_period(false, true, true), None);
+    assert_eq!(frame_period(true, false, true), None);
+    assert_eq!(frame_period(true, true, false), Some(IDLE_FRAME));
+    assert_eq!(frame_period(true, true, true), Some(ACTIVE_FRAME));
 }
 
 fn move_card(cards: &mut Vec<Card>, item: &CardDrag, to: usize) -> bool {
@@ -1670,7 +1809,7 @@ mod tests {
             ColorImage::filled([960, 360], Color32::RED),
             TextureOptions::NEAREST,
         ));
-        for width in [700.0, 1220.0] {
+        for width in [467.0, 700.0, 1220.0] {
             for view in View::ALL {
                 app.view = view;
                 for inspector in [Inspector::Card, Inspector::Background] {

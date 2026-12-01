@@ -83,6 +83,7 @@ pub struct Preferences {
     pub favorites: Vec<String>,
     pub appearance: Option<String>,
     pub accent: Option<usize>,
+    pub ui_scale: Option<u16>,
 }
 impl Preferences {
     pub fn path(config: &Path) -> PathBuf {
@@ -138,6 +139,7 @@ mod tests {
         let mut prefs = Preferences {
             appearance: Some("light".into()),
             accent: Some(2),
+            ui_scale: Some(125),
             ..Default::default()
         };
         prefs.toggle("午夜极光 Pro");

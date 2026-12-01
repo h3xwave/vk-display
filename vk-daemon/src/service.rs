@@ -565,6 +565,22 @@ pub fn run(opts: Options) -> io::Result<()> {
                     controls_changed = true;
                 }
                 Request::Quit => quit.store(true, Ordering::Relaxed),
+                Request::QuitMock { instance: expected } => {
+                    if !mock_restart_allowed(opts.usb, &instance, &expected) {
+                        response = Response::err("只允许重启当前已确认的模拟后台");
+                    } else {
+                        let saved = if version.dirty { cfg.save(&p) } else { Ok(()) };
+                        match saved {
+                            Ok(()) => {
+                                version.dirty = false;
+                                save_due = None;
+                                quit.store(true, Ordering::Relaxed);
+                            }
+                            Err(e) => response = Response::err(format!("重启前保存失败：{e}")),
+                        }
+                    }
+                }
+
                 Request::Autostart { enable: _enable } => {
                     #[cfg(windows)]
                     match crate::desktop::set_autostart(&p, opts.usb, _enable) {
@@ -580,6 +596,8 @@ pub fn run(opts: Options) -> io::Result<()> {
             if state {
                 let health = sink.health.lock().unwrap().clone();
                 response.state = Some(State {
+                    daemon_version: Some(vk_core::VERSION.to_owned()),
+                    daemon_build: vk_core::build_commit().map(str::to_owned),
                     instance: instance.clone(),
                     revision: version.number,
                     persisted: !version.dirty,
@@ -621,6 +639,18 @@ pub fn run(opts: Options) -> io::Result<()> {
     let save = if version.dirty { cfg.save(&p) } else { Ok(()) };
     log_event(profile_root, &format!("daemon stopped: {result:?}"));
     save
+}
+
+fn mock_restart_allowed(usb: bool, current: &str, expected: &str) -> bool {
+    !usb && current == expected
+}
+
+#[cfg(test)]
+#[test]
+fn restart_cannot_stop_usb_or_a_replaced_instance() {
+    assert!(mock_restart_allowed(false, "same", "same"));
+    assert!(!mock_restart_allowed(true, "same", "same"));
+    assert!(!mock_restart_allowed(false, "new", "old"));
 }
 
 fn demo_doctor(mode: vk_core::ipc::DemoDoctor, count: u64) -> crate::sink::Health {

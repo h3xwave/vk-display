@@ -9,17 +9,28 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      VK_BUILD_COMMIT: ${{ github.sha }}
+      VK_TEST_BIN: ${{ matrix.os == 'windows-latest' && 'target/x86_64-pc-windows-msvc/release' || 'target/release' }}
     steps:
       - uses: actions/checkout@v6.0.3
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, rust-docs
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo build --locked --workspace --release
+      - name: Build Linux release
+        if: runner.os == 'Linux'
+        run: cargo build --locked --workspace --release
+      - name: Build portable Windows x64 release
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --workspace --release --target x86_64-pc-windows-msvc
       - name: Verify protected boot script without registering a task
         if: runner.os == 'Windows'
         shell: powershell
@@ -36,7 +47,20 @@ jobs:
           }
       - name: Mock daemon plus editor framebuffer
         timeout-minutes: 2
-        run: python evidence/mock_e2e.py --bin target/release --portable
+        run: python evidence/mock_e2e.py --bin "${{ env.VK_TEST_BIN }}" --portable
+
+      - name: Verify preview-metric calculations
+        run: python -B -m unittest discover -s evidence -p test_measure_preview.py
+
+      - name: Sample Windows mock daemon and framebuffer latency
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        run: python evidence/measure_preview.py --bin "${{ env.VK_TEST_BIN }}" --daemon-only --seconds 2 --warmup 1 --edits 20
+
+      - name: Build and verify Windows portable ZIP (not published)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        run: python packaging/windows/package_portable.py --bin-dir "${{ env.VK_TEST_BIN }}" --output-dir "${{ runner.temp }}/vk-portable" --revision "${{ github.sha }}" --smoke
 
       - name: Install virtual display and CJK fonts
         if: runner.os == 'Linux'
@@ -51,6 +75,30 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/release --portable --gui --evidence "${{ runner.temp }}/vk-studio-evidence"
+      - name: Sample pinned RC2 baseline on the same runner when available
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        timeout-minutes: 12
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          baseline_commit=c849474de40ee522725b82e54df3694b2b0ded38fc62d3655734390b97a50fd9
+          if ! git cat-file -e "$baseline_commit^{commit}"; then
+            echo 'Pinned RC2 baseline is outside this checkout; skipping comparison.'
+            exit 0
+          fi
+          baseline=$(mktemp -d "$RUNNER_TEMP/vk-rc2.XXXXXX")
+          trap 'rm -rf -- "$baseline"' EXIT
+          git archive "$baseline_commit" | tar -xf - -C "$baseline"
+          VK_BUILD_COMMIT="$baseline_commit" CARGO_TARGET_DIR="$baseline/build" cargo build --manifest-path "$baseline/Cargo.toml" --locked --workspace --release
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin "$baseline/build/release" --seconds 2 --warmup 2 --edits 20
+      - name: Sample native mock Studio and framebuffer latency
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin target/release --seconds 2 --warmup 2 --edits 20
       - name: Keep native mock Studio screenshots
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7.0.0

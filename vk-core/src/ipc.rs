@@ -50,6 +50,9 @@ pub enum Request {
     Black,
     Reconnect,
     Quit,
+    QuitMock {
+        instance: String,
+    },
     Autostart {
         enable: bool,
     },
@@ -207,6 +210,10 @@ mod doctor_tests {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_build: Option<String>,
     pub instance: String,
     pub revision: u64,
     pub persisted: bool,

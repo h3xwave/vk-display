@@ -163,11 +163,11 @@ impl Paint {
         };
         use egui::TextStyle::{Body, Button, Heading, Monospace, Small};
         for (key, font) in [
-            (Body, FontId::proportional(12.)),
-            (Button, FontId::proportional(12.)),
+            (Body, FontId::proportional(14.)),
+            (Button, FontId::proportional(14.)),
             (Heading, FontId::proportional(17.)),
-            (Small, FontId::proportional(11.5)),
-            (Monospace, FontId::monospace(12.)),
+            (Small, FontId::proportional(13.)),
+            (Monospace, FontId::monospace(13.)),
         ] {
             style.text_styles.insert(key, font);
         }
@@ -343,7 +343,7 @@ pub(super) fn nav(
             r,
             6.,
             if selected {
-                paint.tint(paint.sidebar)
+                paint.tint(paint.strong)
             } else {
                 paint.control
             },
@@ -381,7 +381,7 @@ pub(super) fn nav(
         egui::pos2(r.left() + 34., r.center().y),
         egui::Align2::LEFT_CENTER,
         view.title(),
-        FontId::proportional(13.),
+        FontId::proportional(14.),
         paint.ink,
     );
     resp
