@@ -60,6 +60,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     Some("--usb") => options.usb = true,
                     Some("--demo") => options.demo = true,
                     Some("--no-tray") => options.tray = false,
+                    Some("--boot-profile") => options.boot_profile = true,
                     _ => return Err("unknown serve option".into()),
                 }
             }

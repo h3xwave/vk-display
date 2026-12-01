@@ -20,6 +20,7 @@ p.add_argument("--bin", required=True, type=Path)
 p.add_argument("--evidence", type=Path)
 p.add_argument("--gui", action="store_true")
 p.add_argument("--daemon-only", action="store_true")
+p.add_argument("--boot-only", action="store_true", help="only verify isolated boot mode; never opens a control socket")
 p.add_argument("--portable", action="store_true", help="stage the binaries and verify a portable-profile restart")
 a = p.parse_args()
 bin_dir = a.bin.resolve()
@@ -29,6 +30,32 @@ daemon, studio = bin_dir / ("vk-daemon"+suffix), bin_dir / ("vk-studio"+suffix)
 ev = a.evidence.resolve() if a.evidence else None
 if ev:
     ev.mkdir(parents=True, exist_ok=True)
+
+# The privileged-task executable profile must never expose Studio's control endpoint.
+# This check runs as the CI user with no devices and registers no scheduled task.
+with tempfile.TemporaryDirectory(prefix="vk-boot-isolated-") as boot_root:
+    boot_root=Path(boot_root)
+    boot_config=boot_root/"boot.toml"
+    boot_config.write_text("intentionally invalid; boot mode must not import settings")
+    boot=subprocess.Popen([daemon,"serve","--boot-profile","--no-tray","--config",boot_config],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if list((boot_root/"logs").glob("*.log")):
+                break
+            assert boot.poll() is None, "isolated boot profile exited unexpectedly"
+            time.sleep(.03)
+        assert list((boot_root/"logs").glob("*.log")), "isolated boot profile did not enter run loop"
+        assert not list(boot_root.glob("*.ipc-key"))
+        denied=subprocess.run([daemon,"ctl","--config",boot_config,"status"],capture_output=True,timeout=4)
+        assert denied.returncode!=0
+    finally:
+        if boot.poll() is None:
+            boot.terminate()
+            boot.wait(timeout=5)
+    print("protected boot mode: no imported config, tray or Studio IPC: PASS")
+if a.boot_only:
+    sys.exit(0)
 
 with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
     d = Path(d)

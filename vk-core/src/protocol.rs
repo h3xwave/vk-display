@@ -34,7 +34,7 @@ pub(crate) const SETUP: [Report; 9] = [
     KEEP,
 ];
 pub(crate) fn ramp() -> impl Iterator<Item = Report> {
-    (0..=0x7c).step_by(4).map(|v| c(0xb5, 0xc0, v, 0))
+    (0..RAMP_SET_COUNT as u8).map(|v| c(0xb5, 0xc0, v * 4, 0))
 }
 pub(crate) const TIMING: [Report; 18] = [
     c(0xa6, 5, 0, 0),
@@ -56,6 +56,12 @@ pub(crate) const TIMING: [Report; 18] = [
     KEEP,
     c(0xb5, 0xf2, 0x42, 0),
 ];
+/// Counts the reported cold block, excluding the four additional preflight identity SETs
+/// and commands after the first frame. GET replies are never counted as SETs.
+pub(crate) const RAMP_SET_COUNT: usize = 32;
+pub(crate) const COLD_SET_COUNT: usize =
+    POWER.len() + FLASH.len() * 2 + SETUP.len() + RAMP_SET_COUNT + 1 + TIMING.len();
+const _: () = assert!(COLD_SET_COUNT == 77);
 pub(crate) const SCAN: [Report; 4] = [
     c(0xb5, 0xf5, 7, 0),
     c(0xb6, 0xf5, 7, 0),

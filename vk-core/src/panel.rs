@@ -186,13 +186,30 @@ mod tests {
         let mut p = Panel::connect(m.clone()).unwrap();
         let n = {
             let s = m.0.borrow();
-            assert_eq!(
-                s.events
-                    .iter()
-                    .filter(|e| matches!(e, Event::Set(_)))
-                    .count(),
-                81
-            );
+            let set = s
+                .events
+                .iter()
+                .filter_map(|e| {
+                    if let Event::Set(r) = e {
+                        Some(*r)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(set.len(), FLASH.len() + crate::protocol::COLD_SET_COUNT);
+            let (preflight, cold) = set.split_at(FLASH.len());
+            let expected: Vec<_> = POWER
+                .into_iter()
+                .chain(FLASH)
+                .chain(SETUP)
+                .chain(ramp())
+                .chain(FLASH)
+                .chain([KEEP])
+                .chain(TIMING)
+                .collect();
+            assert_eq!(preflight, FLASH);
+            assert_eq!(cold, expected.as_slice());
             assert!(
                 s.events
                     .windows(2)

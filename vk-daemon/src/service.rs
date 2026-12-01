@@ -26,6 +26,7 @@ pub struct Options {
     pub usb: bool,
     pub demo: bool,
     pub tray: bool,
+    pub boot_profile: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -34,6 +35,7 @@ impl Default for Options {
             usb: false,
             demo: false,
             tray: true,
+            boot_profile: false,
         }
     }
 }
@@ -111,17 +113,40 @@ pub fn run(opts: Options) -> io::Result<()> {
             "--demo 和 --usb 不能同时用",
         ));
     }
+    if opts.boot_profile && (opts.config.is_none() || opts.demo || opts.tray) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--boot-profile requires --config and --no-tray; incompatible with --demo",
+        ));
+    }
     let p = match opts.config {
         Some(p) => p,
         None => default_path()?,
     };
-    let mut cfg = Config::load(&p)?;
+    let mut cfg = if opts.boot_profile {
+        // No settings from the interactive profile, no vendor DLL or HTTP sensor bridge.
+        let mut c = Config::default();
+        c.sensor.source = vk_core::config::SensorSource::Basic;
+        c
+    } else {
+        Config::load(&p)?
+    };
     let trace = opts.demo && std::env::var_os("VK_DISPLAY_MOCK_TRACE").is_some();
     let mut version = Version {
         number: 1,
         dirty: false,
     };
-    let (ep, listener) = Endpoint::server(&p)?;
+    let profile_root = p
+        .parent()
+        .ok_or_else(|| io::Error::other("profile must have a directory"))?;
+    let control = if opts.boot_profile {
+        None
+    } else {
+        Some(Endpoint::server(&p)?)
+    };
+    if opts.boot_profile {
+        log_event(profile_root, "protected boot profile started; IPC disabled");
+    }
     let instance = random_id()?;
     let mut sink = Sink::new(opts.usb)?;
     let quit = Arc::new(AtomicBool::new(false));
@@ -299,7 +324,7 @@ pub fn run(opts: Options) -> io::Result<()> {
             (ws, cpu) = health_sampler.read(now);
             let device = sink.health.lock().unwrap().clone();
             if device.desc != last_device {
-                log_event(ep.root(), &device.desc);
+                log_event(profile_root, &device.desc);
                 last_device = device.desc;
             }
             let count = device.count;
@@ -345,7 +370,7 @@ pub fn run(opts: Options) -> io::Result<()> {
                 }
                 &frame[..]
             } else {
-                frame.copy_from_slice(renderer.render(&cfg, &reading, ep.root(), animation_no));
+                frame.copy_from_slice(renderer.render(&cfg, &reading, profile_root, animation_no));
                 &frame[..]
             };
             if frame_no == 0 || !cfg.display.dirty_check || out != previous {
@@ -378,6 +403,9 @@ pub fn run(opts: Options) -> io::Result<()> {
             frozen_seen = None;
         }
         for _ in 0..8 {
+            let Some((ep, listener)) = &control else {
+                break;
+            };
             let mut stream = match listener.accept() {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -591,7 +619,7 @@ pub fn run(opts: Options) -> io::Result<()> {
         let _ = ack.try_send(());
     }
     let save = if version.dirty { cfg.save(&p) } else { Ok(()) };
-    log_event(ep.root(), &format!("daemon stopped: {result:?}"));
+    log_event(profile_root, &format!("daemon stopped: {result:?}"));
     save
 }
 

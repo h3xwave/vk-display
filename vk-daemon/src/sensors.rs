@@ -519,41 +519,110 @@ mod hwinfo {
             d.get(12..20).ok_or_else(bad)?.try_into().unwrap(),
         ))
     }
-    pub fn decode(d: &[u8], now: u64) -> io::Result<Vec<HwReading>> {
-        let n = boundary(d)?;
-        if n > d.len() {
+    fn pass(
+        header: &[u8; 44],
+        read: &mut impl FnMut(usize, &mut [u8]) -> io::Result<()>,
+        capture: bool,
+    ) -> io::Result<(Vec<HwReading>, u64)> {
+        use std::hash::Hasher;
+        let mut hash = std::hash::DefaultHasher::new();
+        let (a, b, c) = (
+            u32_at(header, 20)?,
+            u32_at(header, 24)?,
+            u32_at(header, 28)?,
+        );
+        let (x, y, z) = (
+            u32_at(header, 32)?,
+            u32_at(header, 36)?,
+            u32_at(header, 40)?,
+        );
+        let mut groups = if capture {
+            Vec::with_capacity(c)
+        } else {
+            Vec::new()
+        };
+        let mut field = [0u8; 128];
+        for i in 0..c {
+            read(a + i * b + 264, &mut field)?;
+            hash.write(&field);
+            if capture {
+                groups.push(string(&field).to_owned());
+            }
+        }
+        let mut out = if capture {
+            Vec::with_capacity(z)
+        } else {
+            Vec::new()
+        };
+        let mut group_id = [0u8; 4];
+        let mut reading = [0u8; 8];
+        let mut names = [0u8; 144];
+        for i in 0..z {
+            let base = x + i * y;
+            read(base + 4, &mut group_id)?;
+            read(base + 284, &mut reading)?;
+            read(base + 316, &mut names)?;
+            hash.write(&group_id);
+            hash.write(&reading);
+            hash.write(&names);
+            if capture {
+                let group = groups
+                    .get(u32::from_le_bytes(group_id) as usize)
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                let label = string(&names[..128]);
+                let unit = string(&names[128..]);
+                let value = f64::from_le_bytes(reading);
+                if !group.is_empty() && !label.is_empty() && value.is_finite() {
+                    out.push(HwReading {
+                        group: group.into(),
+                        label: label.into(),
+                        unit: unit.into(),
+                        value,
+                    });
+                }
+            }
+        }
+        Ok((out, hash.finish()))
+    }
+    fn coherent(
+        header: [u8; 44],
+        len: usize,
+        now: u64,
+        mut read: impl FnMut(usize, &mut [u8]) -> io::Result<()>,
+    ) -> io::Result<Vec<HwReading>> {
+        if boundary(&header)? > len {
             return Err(bad());
         }
-        let t = epoch(d)?;
+        let t = epoch(&header)?;
         if t > now.saturating_add(5) || now.saturating_sub(t) > 15 {
             return Err(io::Error::other("HWiNFO 读数已过期"));
         }
-        let (a, b, c) = (u32_at(d, 20)?, u32_at(d, 24)?, u32_at(d, 28)?);
-        let (x, y, z) = (u32_at(d, 32)?, u32_at(d, 36)?, u32_at(d, 40)?);
-        let group = |i| {
-            if i < c {
-                let base = a + i * b;
-                string(&d[base + 264..base + 392])
-            } else {
-                ""
-            }
-        };
-        let mut out = Vec::new();
-        for row in d[x..x + y * z].chunks_exact(y) {
-            let group = group(u32_at(row, 4)?);
-            let label = string(&row[316..444]);
-            let unit = string(&row[444..460]);
-            let value = f64::from_le_bytes(row[284..292].try_into().unwrap());
-            if !group.is_empty() && !label.is_empty() && value.is_finite() {
-                out.push(HwReading {
-                    group: group.into(),
-                    label: label.into(),
-                    unit: unit.into(),
-                    value,
-                });
-            }
+        let changed = || io::Error::other("HWiNFO 正更新，跳过本次采样");
+        let mut current = [0u8; 44];
+        read(0, &mut current)?;
+        if current != header {
+            return Err(changed());
         }
-        Ok(out)
+        let (result, first) = pass(&header, &mut read, true)?;
+        read(0, &mut current)?;
+        if current != header {
+            return Err(changed());
+        }
+        let (_, second) = pass(&header, &mut read, false)?;
+        read(0, &mut current)?;
+        if current != header || first != second {
+            return Err(changed());
+        }
+        Ok(result)
+    }
+    #[cfg(test)]
+    fn decode(d: &[u8], now: u64) -> io::Result<Vec<HwReading>> {
+        let header = d.get(..44).ok_or_else(bad)?.try_into().unwrap();
+        coherent(header, d.len(), now, |offset, dst| {
+            dst.copy_from_slice(d.get(offset..offset + dst.len()).ok_or_else(bad)?);
+            Ok(())
+        })
     }
 
     #[cfg(windows)]
@@ -573,7 +642,7 @@ mod hwinfo {
                 }
             }
         }
-        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS, usize);
         impl Drop for View {
             fn drop(&mut self) {
                 unsafe {
@@ -586,16 +655,21 @@ mod hwinfo {
             if p.Value.is_null() {
                 Err(bad())
             } else {
-                Ok(View(p))
+                Ok(View(p, len))
             }
         }
         impl View {
-            fn snapshot(&self, n: usize) -> Vec<u8> {
-                // Foreign process can update asynchronously. Copy its bytes and
-                // check the documented timestamp and header before publishing.
-                (0..n)
-                    .map(|i| unsafe { std::ptr::read_volatile(self.0.Value.cast::<u8>().add(i)) })
-                    .collect()
+            fn copy(&self, offset: usize, dst: &mut [u8]) -> io::Result<()> {
+                if offset.checked_add(dst.len()).is_none_or(|n| n > self.1) {
+                    return Err(bad());
+                }
+                // Never make a Rust slice reference to foreign, concurrently mutable memory.
+                for (i, d) in dst.iter_mut().enumerate() {
+                    *d = unsafe {
+                        std::ptr::read_volatile(self.0.Value.cast::<u8>().add(offset + i))
+                    };
+                }
+                Ok(())
             }
         }
         let w = "Global\\HWiNFO_SENS_SM2"
@@ -608,18 +682,15 @@ mod hwinfo {
         }
         let h = H(h);
         let head = map(h.0, 44)?;
-        let a = head.snapshot(44);
-        let size = boundary(&a)?;
+        let mut header = [0; 44];
+        head.copy(0, &mut header)?;
+        let size = boundary(&header)?;
         let full = map(h.0, size)?;
-        let data = full.snapshot(size);
-        if data.get(..44) != Some(&a) || head.snapshot(44) != a {
-            return Err(io::Error::other("HWiNFO 正更新，跳过本次采样"));
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        decode(&data, now)
+        coherent(header, size, now, |offset, dst| full.copy(offset, dst))
     }
     #[cfg(test)]
     mod tests {
@@ -667,6 +738,30 @@ mod hwinfo {
             d[o + 316..o + 329].copy_from_slice(b"GPU Core Load");
             d[o + 444] = b'%';
             d[o + 284..o + 292].copy_from_slice(&43f64.to_le_bytes());
+            let header = d[..44].try_into().unwrap();
+            let mut value_reads = 0;
+            let mut bytes_read = 0;
+            let copy = |offset: usize, dst: &mut [u8]| {
+                bytes_read += dst.len();
+                dst.copy_from_slice(&d[offset..offset + dst.len()]);
+                Ok(())
+            };
+            assert_eq!(coherent(header, d.len(), 1003, copy).unwrap().len(), 1);
+            assert!(bytes_read < d.len(), "never copies the entire mapping");
+            let changes = coherent(header, d.len(), 1003, |offset, dst| {
+                dst.copy_from_slice(&d[offset..offset + dst.len()]);
+                if offset == o + 284 {
+                    value_reads += 1;
+                    if value_reads == 2 {
+                        dst.copy_from_slice(&44f64.to_le_bytes());
+                    }
+                }
+                Ok(())
+            });
+            assert!(
+                changes.is_err(),
+                "must reject a changed sample even if the header stays identical"
+            );
             let list = decode(&d, 1003).unwrap();
             assert_eq!(list.len(), 1);
             let mut r = vk_core::monitor::Reading::default();

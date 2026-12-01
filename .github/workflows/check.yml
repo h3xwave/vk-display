@@ -20,6 +20,20 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace --release
+      - name: Verify protected boot script without registering a task
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $tokens = $null
+          $parseErrors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'packaging/windows/vk-boot-task.ps1').Path, [ref]$tokens, [ref]$parseErrors
+          )
+          if ($parseErrors.Count -ne 0) { throw ($parseErrors -join "`n") }
+          $caller = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($caller.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            & 'packaging/windows/vk-boot-task.ps1' -Enable -BinaryPath 'not-used.exe' -BinarySha256 ('0' * 64) -WhatIf
+          }
       - name: Mock daemon plus editor framebuffer
         timeout-minutes: 2
         run: python evidence/mock_e2e.py --bin target/release --portable
