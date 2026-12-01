@@ -12,8 +12,15 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
-    System::{LibraryLoader::GetModuleHandleW, Threading::CREATE_NO_WINDOW},
+    System::{
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        Threading::CREATE_NO_WINDOW,
+    },
     UI::{
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
         Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
@@ -63,6 +70,29 @@ struct Local {
     names: Vec<String>,
     tray: bool,
 }
+// Only the Win32 UI thread changes awareness. The daemon's sensor, USB and
+// fullscreen-detection threads are unaffected. Look up the API dynamically so
+// older Windows 10 builds can still load the daemon.
+fn enable_ui_thread_dpi() {
+    type SetContext = unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
+    unsafe {
+        let user32 = GetModuleHandleW(w("user32.dll").as_ptr());
+        if user32.is_null() {
+            return;
+        }
+        let Some(address) = GetProcAddress(user32, c"SetThreadDpiAwarenessContext".as_ptr().cast())
+        else {
+            return;
+        };
+        let set_context =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetContext>(address);
+        if set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
+            // Per-monitor V1 fallback on Windows 10 1607, before V2 was available.
+            set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
+    }
+}
+
 pub fn start(tray: bool, cfg: PathBuf, _usb: bool) -> Desktop {
     let (out, events) = mpsc::channel();
     let (state, rx) = mpsc::sync_channel(1);
@@ -70,6 +100,7 @@ pub fn start(tray: bool, cfg: PathBuf, _usb: bool) -> Desktop {
     let _ = thread::Builder::new()
         .name("vk-tray".into())
         .spawn(move || {
+            enable_ui_thread_dpi();
             let data = RefCell::new(Local {
                 out,
                 cfg,
@@ -94,8 +125,8 @@ pub fn start(tray: bool, cfg: PathBuf, _usb: bool) -> Desktop {
                     WS_OVERLAPPED,
                     0,
                     0,
-                    0,
-                    0,
+                    1,
+                    1,
                     null_mut(),
                     null_mut(),
                     instance,
@@ -238,6 +269,23 @@ fn show_menu(h: HWND, data: &mut Local) {
     while let Ok(list) = data.rx.try_recv() {
         data.names = list;
     }
+    let mut pos = POINT::default();
+    if unsafe { GetCursorPos(&mut pos) } == 0 {
+        return;
+    }
+    // Keep the invisible popup owner on the monitor where the tray menu opens.
+    // This also covers a secondary taskbar on a different DPI display.
+    unsafe {
+        SetWindowPos(
+            h,
+            null_mut(),
+            pos.x,
+            pos.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return;
@@ -269,9 +317,7 @@ fn show_menu(h: HWND, data: &mut Local) {
     item(menu, ID_RECONNECT, "安全重连");
     item(menu, ID_LOG, "打开配置与日志文件夹");
     item(menu, ID_EXIT, "退出（按设置清屏）");
-    let mut pos = POINT::default();
     unsafe {
-        GetCursorPos(&mut pos);
         SetForegroundWindow(h);
     }
     let selected = unsafe {
@@ -388,4 +434,28 @@ pub fn set_autostart(config: &Path, usb: bool, enable: bool) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dpi_tests {
+    use super::*;
+    use windows_sys::Win32::UI::HiDpi::{
+        AreDpiAwarenessContextsEqual, GetWindowDpiAwarenessContext,
+    };
+
+    // Modern Windows CI should exercise the actual window creation. No tray
+    // registration, USB access or system setting is needed.
+    #[test]
+    fn hidden_tray_owner_is_per_monitor_v2() {
+        let desktop = start(false, PathBuf::new(), false);
+        assert_ne!(desktop.hwnd, 0, "could not create the hidden tray owner");
+        unsafe {
+            let context = GetWindowDpiAwarenessContext(desktop.hwnd as HWND);
+            assert_ne!(
+                AreDpiAwarenessContextsEqual(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2),
+                0,
+                "the popup owner is not Per-Monitor V2"
+            );
+        }
+    }
 }
