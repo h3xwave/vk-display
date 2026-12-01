@@ -31,18 +31,21 @@ if ev:
 with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
     d = Path(d)
     cfg = d / "config.toml"
+    trace = d / "daemon-stderr.log"
+    trace_file = trace.open("wb")
     proc = subprocess.Popen([daemon, "serve", "--demo", "--no-tray", "--config", cfg],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            env={**os.environ, "VK_DISPLAY_MOCK_TRACE":"1"},
+                            stdout=subprocess.DEVNULL, stderr=trace_file)
     try:
         for _ in range(100):
             result = subprocess.run([daemon,"ctl","--config",cfg,"status"],capture_output=True)
             if result.returncode == 0:
                 break
             if proc.poll() is not None:
-                raise RuntimeError(proc.communicate())
+                raise RuntimeError(trace.read_text(errors="replace"))
             time.sleep(.04)
         else:
-            raise RuntimeError("daemon not ready: " + result.stderr.decode())
+            raise RuntimeError("daemon not ready: " + result.stderr.decode() + "\n" + trace.read_text(errors="replace")[-3500:])
         # Synthetic IPC only: no TCP or USB.
         key = cfg.with_suffix(".ipc-key").read_text()
         path = (r"\\.\pipe" + "\\" if win else "\0") + "vk_display_ctl_" + key
@@ -178,3 +181,4 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             proc.terminate()
             try: proc.wait(timeout=4)
             except subprocess.TimeoutExpired: proc.kill();proc.wait()
+        trace_file.close()

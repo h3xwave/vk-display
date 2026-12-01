@@ -66,6 +66,7 @@ pub fn run(opts: Options) -> io::Result<()> {
         None => default_path()?,
     };
     let mut cfg = Config::load(&p)?;
+    let trace = opts.demo && std::env::var_os("VK_DISPLAY_MOCK_TRACE").is_some();
     let mut version = Version {
         number: 1,
         dirty: false,
@@ -264,7 +265,12 @@ pub fn run(opts: Options) -> io::Result<()> {
             };
             let rq = match ep.request(&mut stream) {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(e) => {
+                    if trace {
+                        eprintln!("mock request failed: {e}");
+                    }
+                    continue;
+                }
             };
             let mut response = Response::ok();
             let mut state = true;
@@ -392,7 +398,11 @@ pub fn run(opts: Options) -> io::Result<()> {
                     autostart: task_state,
                 });
             }
-            let _ = ep.reply(&mut stream, &response);
+            if let Err(e) = ep.reply(&mut stream, &response) {
+                if trace {
+                    eprintln!("mock response failed: {e}");
+                }
+            }
         }
         thread::sleep(Duration::from_millis(if map.is_some() || animated {
             10

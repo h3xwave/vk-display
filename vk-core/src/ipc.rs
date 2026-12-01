@@ -16,7 +16,10 @@ use std::{
 };
 
 const IO_LIMIT: usize = MAX_CONFIG * 2;
-const TIMEOUT: Duration = Duration::from_millis(650);
+const TIMEOUT: Duration = Duration::from_millis(1800);
+const PACKET_TIMEOUT: Duration = Duration::from_millis(700);
+#[cfg(windows)]
+const WINDOWS_WRITE_CHUNK: usize = 256;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
@@ -188,7 +191,7 @@ impl Endpoint {
     }
     pub fn request(&self, s: &mut Stream) -> io::Result<Request> {
         s.set_nonblocking(true)?;
-        let v: Envelope = read_packet(&mut Deadline::new(s, Duration::from_millis(120)))?;
+        let v: Envelope = read_packet(&mut Deadline::new(s, PACKET_TIMEOUT))?;
         if v.key != self.key {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -198,7 +201,7 @@ impl Endpoint {
         Ok(v.cmd)
     }
     pub fn reply(&self, s: &mut Stream, r: &Response) -> io::Result<()> {
-        write_packet(&mut Deadline::new(s, Duration::from_millis(120)), r)
+        write_packet(&mut Deadline::new(s, PACKET_TIMEOUT), r)
     }
 }
 struct Deadline<'a> {
@@ -282,6 +285,12 @@ impl Write for Deadline<'_> {
         if b.is_empty() {
             return Ok(0);
         }
+        // Byte-mode named pipes use a 512-byte default buffer in interprocess.
+        // In non-blocking mode a request exceeding available capacity can
+        // report zero bytes. Progress in bounded chunks instead of repeatedly
+        // attempting to fit the whole serialized configuration at once.
+        #[cfg(windows)]
+        let b = &b[..b.len().min(WINDOWS_WRITE_CHUNK)];
         self.transfer(|s| s.write(b), true)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -352,6 +361,42 @@ mod tests {
         let x = Endpoint::client(&cfg).unwrap().send(Request::Probe);
         worker.join().unwrap();
         assert!(x.unwrap().ok);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_handles_full_config_and_large_reply() {
+        let dir = std::env::temp_dir().join(random_id().unwrap());
+        let cfg = dir.join("large-named-test.toml");
+        let (server, listener) = Endpoint::server(&cfg).unwrap();
+        let mut draft = Config::default();
+        draft.background.path = format!("{}.png", "a".repeat(1800));
+        let reply = "status:".to_owned() + &"x".repeat(11_000);
+        let expected = reply.clone();
+        let worker = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(4);
+            let mut s = loop {
+                match listener.accept() {
+                    Ok(c) => break c,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                        std::thread::sleep(Duration::from_millis(3))
+                    }
+                    Err(e) => panic!("unable to accept test connection: {e}"),
+                }
+            };
+            let Request::Update { config, .. } = server.request(&mut s).unwrap() else {
+                panic!("wrong request")
+            };
+            assert!(config.background.path.len() > 1800);
+            server.reply(&mut s, &Response::err(reply)).unwrap();
+        });
+        let read = Endpoint::client(&cfg).unwrap().send(Request::Update {
+            instance: "local".into(),
+            base: 1,
+            config: Box::new(draft),
+        });
+        worker.join().unwrap();
+        assert_eq!(read.unwrap().error, Some(expected));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
