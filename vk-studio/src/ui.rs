@@ -12,7 +12,7 @@ use std::{
 };
 use vk_core::{
     HEIGHT, RGBA_BYTES, WIDTH,
-    config::{Card, Config, Effect, Metric, Preset, SensorSource},
+    config::{Card, Config, Effect, Metric, Preset, SensorSource, layout},
     ipc::{Endpoint, FrameReader, Request, State},
     monitor::{fonts, tiles, wallpaper_thumbnail},
 };
@@ -279,20 +279,18 @@ impl App {
                         );
                         self.active = i;
                     }
-                    let target = tile
+                    let hovered_card = tile
                         .dnd_hover_payload::<CardDrag>()
-                        .is_some_and(|item| item.from != i && item.cards == self.draft.cards);
-                    if target || i == self.active || tile.hovered() {
-                        painter.rect_stroke(
-                            q,
-                            3.,
-                            if target {
+                        .filter(|item| item.from != i && item.cards == self.draft.cards);
+                    if hovered_card.is_some() || i == self.active || tile.hovered() {
+                        let stroke = match hovered_card {
+                            Some(item) if reordered(&self.draft.cards, item.from, i).is_some() => {
                                 egui::Stroke::new(3.0_f32, Color32::LIGHT_GREEN)
-                            } else {
-                                egui::Stroke::new(1.5_f32, Color32::from_rgb(133, 179, 241))
-                            },
-                            egui::StrokeKind::Inside,
-                        );
+                            }
+                            Some(_) => egui::Stroke::new(3.0_f32, Color32::LIGHT_RED),
+                            None => egui::Stroke::new(1.5_f32, Color32::from_rgb(133, 179, 241)),
+                        };
+                        painter.rect_stroke(q, 3., stroke, egui::StrokeKind::Inside);
                     }
                     if tile.clicked() {
                         self.active = i;
@@ -385,13 +383,21 @@ impl App {
         self.active = self.active.min(self.draft.cards.len().saturating_sub(1));
         ui.horizontal(|u| {
             let n = self.draft.cards.len();
-            if self.active > 0 && u.button("↑ 提前").clicked() {
-                self.draft.cards.swap(self.active, self.active - 1);
-                self.active -= 1;
-            }
-            if self.active + 1 < n && u.button("↓ 后移").clicked() {
-                self.draft.cards.swap(self.active, self.active + 1);
-                self.active += 1;
+            for (to, label) in [
+                (self.active.checked_sub(1), "↑ 提前"),
+                ((self.active + 1 < n).then_some(self.active + 1), "↓ 后移"),
+            ] {
+                if let Some(to) = to {
+                    let next = reordered(&self.draft.cards, self.active, to);
+                    let clicked = u
+                        .add_enabled(next.is_some(), egui::Button::new(label))
+                        .on_disabled_hover_text("移动后会超出四行布局")
+                        .clicked();
+                    if let Some(next) = next.filter(|_| clicked) {
+                        self.draft.cards = next;
+                        self.active = to;
+                    }
+                }
             }
             if n > 1 && u.button("删除卡片").clicked() {
                 self.draft.cards.remove(self.active);
@@ -929,12 +935,23 @@ fn worker(
 }
 
 fn move_card(cards: &mut Vec<Card>, item: &CardDrag, to: usize) -> bool {
-    if item.cards != *cards || item.from >= cards.len() || to >= cards.len() || item.from == to {
+    if item.cards != *cards {
         return false;
     }
-    let card = cards.remove(item.from);
-    cards.insert(to, card);
+    let Some(next) = reordered(cards, item.from, to) else {
+        return false;
+    };
+    *cards = next;
     true
+}
+fn reordered(cards: &[Card], from: usize, to: usize) -> Option<Vec<Card>> {
+    if from >= cards.len() || to >= cards.len() || from == to {
+        return None;
+    }
+    let mut next = cards.to_vec();
+    let card = next.remove(from);
+    next.insert(to, card);
+    (layout(&next).1 <= 4).then_some(next)
 }
 
 fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4]> {
@@ -956,6 +973,19 @@ fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reordering_cannot_create_a_fifth_row() {
+        let cards: Vec<_> = [2, 1, 2, 1, 2, 1, 2, 1]
+            .into_iter()
+            .map(|span| Card {
+                span,
+                ..Card::default()
+            })
+            .collect();
+        assert_eq!(layout(&cards).1, 4);
+        assert!(reordered(&cards, 1, 7).is_none());
+        assert!(reordered(&cards, 0, 1).is_some());
+    }
     #[test]
     fn card_drag_moves_in_both_directions_and_preserves_fields() {
         let original = vec![
