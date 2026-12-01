@@ -148,6 +148,33 @@ impl Default for Background {
 pub struct Preset {
     pub name: String,
     pub cards: Vec<Card>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<PresetVisual>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PresetVisual {
+    pub background: Background,
+    pub flip: bool,
+}
+impl Preset {
+    pub fn capture(name: String, config: &Config) -> Self {
+        Self {
+            name,
+            cards: config.cards.clone(),
+            visual: Some(PresetVisual {
+                background: config.background.clone(),
+                flip: config.display.flip,
+            }),
+        }
+    }
+    pub fn apply(&self, config: &mut Config) {
+        config.cards.clone_from(&self.cards);
+        if let Some(visual) = &self.visual {
+            config.background.clone_from(&visual.background);
+            config.display.flip = visual.flip;
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -188,14 +215,17 @@ impl Default for Config {
                 Preset {
                     name: "全能监控".into(),
                     cards: full,
+                    visual: None,
                 },
                 Preset {
                     name: "监控 + 音乐".into(),
                     cards: music,
+                    visual: None,
                 },
                 Preset {
                     name: "双大卡".into(),
                     cards: wide,
+                    visual: None,
                 },
             ],
         }
@@ -204,12 +234,11 @@ impl Default for Config {
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
-impl Config {
-    pub fn validate(&self) -> io::Result<()> {
-        let b = &self.background;
+impl Background {
+    fn validate(&self) -> io::Result<()> {
+        let b = self;
         let [x, y, w, h] = b.crop;
-        if !(1..=5).contains(&self.display.fps)
-            || b.blur > 20
+        if b.blur > 20
             || b.dim > 90
             || !(1..=15).contains(&b.effect_fps)
             || !(1..=10).contains(&b.effect_speed)
@@ -218,7 +247,6 @@ impl Config {
             || h == 0
             || x as u32 + w as u32 > 10000
             || y as u32 + h as u32 > 10000
-            || !(1000..=5000).contains(&self.sensor.interval_ms)
         {
             return Err(invalid("配置数值超出范围"));
         }
@@ -229,6 +257,16 @@ impl Config {
             || b.path.contains('\0')
         {
             return Err(invalid("背景仅接受本地路径"));
+        }
+        Ok(())
+    }
+}
+impl Config {
+    pub fn validate(&self) -> io::Result<()> {
+        self.background.validate()?;
+        if !(1..=5).contains(&self.display.fps) || !(1000..=5000).contains(&self.sensor.interval_ms)
+        {
+            return Err(invalid("配置数值超出范围"));
         }
         let valid_cards = |c: &[Card]| {
             !c.is_empty()
@@ -246,6 +284,9 @@ impl Config {
                 || self.presets[..i].iter().any(|a| a.name == p.name)
             {
                 return Err(invalid("无效或重复的预设"));
+            }
+            if let Some(visual) = &p.visual {
+                visual.background.validate()?;
             }
         }
         Ok(())
@@ -266,12 +307,15 @@ impl Config {
         Ok(c)
     }
     pub fn save(&self, p: &Path) -> io::Result<()> {
+        atomic_write(p, self.to_toml()?.as_bytes())
+    }
+    pub fn to_toml(&self) -> io::Result<String> {
         self.validate()?;
         let text = toml::to_string_pretty(self).map_err(|e| invalid(e.to_string()))?;
         if text.len() > MAX_CONFIG {
             return Err(invalid("配置过大"));
         }
-        atomic_write(p, text.as_bytes())
+        Ok(text)
     }
 }
 pub fn layout(cards: &[Card]) -> (Vec<(u8, u8, u8)>, u8) {
@@ -345,6 +389,59 @@ pub fn atomic_write(p: &Path, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visual_preset_persists_and_applies_only_visual_fields() {
+        let mut c = Config::default();
+        c.background.crop = [20, 30, 9000, 8000];
+        c.background.effect = Effect::Stars;
+        c.background.path = "wallpaper.png".into();
+        c.cards[0].accent = [10, 20, 30, 255];
+        c.display.flip = true;
+        c.presets.push(Preset::capture("夜间".into(), &c));
+        let decoded: Config = toml::from_str(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(decoded, c);
+        let mut target = Config::default();
+        target.sensor.interval_ms = 4000;
+        target.display.fps = 4;
+        target.display.clear_on_exit = false;
+        let sensors = target.sensor.clone();
+        decoded.presets.last().unwrap().apply(&mut target);
+        assert_eq!(target.background, c.background);
+        assert_eq!(target.cards, c.cards);
+        assert!(target.display.flip && !target.display.clear_on_exit);
+        assert_eq!(target.display.fps, 4);
+        assert_eq!(target.sensor, sensors);
+    }
+    #[test]
+    fn old_preset_changes_cards_without_resetting_visuals() {
+        let p: Preset = toml::from_str("name = 'old'\n[[cards]]\nmetric = 'gpu'\n").unwrap();
+        assert!(p.visual.is_none());
+        let mut c = Config::default();
+        c.display.flip = true;
+        c.background.dim = 67;
+        p.apply(&mut c);
+        assert_eq!(c.cards[0].metric, Metric::Gpu);
+        assert!(c.display.flip);
+        assert_eq!(c.background.dim, 67);
+    }
+    #[test]
+    fn invalid_or_oversized_visual_preset_cannot_be_persisted() {
+        let mut c = Config::default();
+        c.presets = vec![Preset::capture("bad".into(), &c)];
+        c.presets[0].visual.as_mut().unwrap().background.path = "//remote/file".into();
+        assert!(c.to_toml().is_err());
+        c.presets[0].visual.as_mut().unwrap().background.path = "a".repeat(2048);
+        c.presets[0].visual.as_mut().unwrap().background.crop = [9999, 0, 2, 4];
+        assert!(c.to_toml().is_err());
+        let mut c = Config::default();
+        c.background.path = "\\".repeat(2048);
+        c.background.path.replace_range(..2, "C:");
+        c.presets = (0..12)
+            .map(|i| Preset::capture(i.to_string(), &c))
+            .collect();
+        assert!(c.validate().is_ok());
+        assert!(c.to_toml().is_err());
+    }
     #[test]
     fn distribution_and_validation() {
         let c = Config::default();

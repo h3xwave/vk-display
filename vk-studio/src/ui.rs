@@ -328,8 +328,13 @@ impl App {
     fn layout(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|u| {
             for p in self.draft.presets.clone() {
-                if u.button(p.name).clicked() {
-                    self.draft.cards = p.cards;
+                let scope = if p.visual.is_some() {
+                    "恢复卡片、背景、动效和画面方向"
+                } else {
+                    "仅恢复卡片布局，保留当前背景和画面方向"
+                };
+                if u.button(&p.name).on_hover_text(scope).clicked() {
+                    p.apply(&mut self.draft);
                     self.active = 0;
                 }
             }
@@ -339,13 +344,10 @@ impl App {
                     .hint_text("新预设名")
                     .desired_width(105.),
             );
-            if u.button("存为预设").clicked() {
+            if u.button("存为视觉预设").clicked() {
                 let name = self.name.trim();
                 if !name.is_empty() {
-                    let v = Preset {
-                        name: name.into(),
-                        cards: self.draft.cards.clone(),
-                    };
+                    let v = Preset::capture(name.into(), &self.draft);
                     if let Some(p) = self.draft.presets.iter_mut().find(|p| p.name == name) {
                         *p = v;
                     } else if self.draft.presets.len() < 12 {

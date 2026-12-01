@@ -116,6 +116,10 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         config["cards"]=[{"metric":"music","span":2,"accent":[255,110,172,255]},
                          {"metric":"memory","span":1,"accent":[114,228,169,255]}]
         config["display"]["flip"]=True
+        config["presets"][0]["visual"]={
+            "background": {**config["background"], "dim": 42, "effect": "stars"},
+            "flip": True,
+        }
         change=time.monotonic()
         ok=request("update",instance=base["instance"],base=base["revision"],config=config)
         assert ok["ok"] and not ok["state"]["persisted"]
@@ -130,6 +134,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         with cfg.open("rb") as f:
             saved=tomllib.load(f)
         assert saved["cards"]==config["cards"] and saved["display"]["flip"]
+        assert saved["presets"][0]["visual"]==config["presets"][0]["visual"]
         assert not list(d.glob(".vk-*.tmp"))
         print("debounced TOML save and atomic replace: PASS")
 
@@ -198,6 +203,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             assert restarted["mock"] and restarted["instance"] != base["instance"]
             assert restarted["config"]["cards"] == persisted["cards"]
             assert restarted["config"]["display"]["flip"] == persisted["display"]["flip"]
+            assert restarted["config"]["presets"][0]["visual"] == persisted["presets"][0]["visual"]
             wait_until(lambda: state()["frame_no"])
             assert any(snap("reopened.bmp"))
             assert request("quit")["ok"] and proc.wait(timeout=5) == 0

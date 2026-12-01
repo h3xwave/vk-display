@@ -144,12 +144,20 @@ pub fn run(opts: Options) -> io::Result<()> {
                 }
                 Event::Preset(n) => {
                     if let Some(x) = cfg.presets.get(n) {
-                        cfg.cards = x.cards.clone();
-                        version.number += 1;
-                        version.dirty = true;
-                        save_due = Some(now + Duration::from_millis(300));
-                        updated = true;
-                        controls_changed = true;
+                        let mut next = cfg.clone();
+                        x.apply(&mut next);
+                        match next.to_toml() {
+                            Ok(_) => {
+                                cfg = next;
+                                version.number += 1;
+                                version.dirty = true;
+                                save_due = Some(now + Duration::from_millis(300));
+                                updated = true;
+                                controls_changed = true;
+                                sensor_due = now;
+                            }
+                            Err(e) => diagnostics = Some(e.to_string()),
+                        }
                     }
                 }
             }
@@ -323,7 +331,7 @@ pub fn run(opts: Options) -> io::Result<()> {
                 } => {
                     if req != instance {
                         response = Response::err("后台已重启，请先刷新");
-                    } else if let Err(e) = config.validate().and_then(|_| version.accept(base)) {
+                    } else if let Err(e) = config.to_toml().and_then(|_| version.accept(base)) {
                         response = Response::err(e);
                     } else {
                         cfg = *config;
