@@ -12,6 +12,10 @@ pub struct Basic {
     sample_no: u64,
     demo: bool,
     cpu_name: String,
+    #[cfg(windows)]
+    nvml: Option<crate::nvml::Nvml>,
+    #[cfg(windows)]
+    retry_nvml: Instant,
 }
 impl Basic {
     pub fn new(demo: bool) -> Self {
@@ -33,6 +37,10 @@ impl Basic {
             sample_no: 0,
             demo,
             cpu_name,
+            #[cfg(windows)]
+            nvml: None,
+            #[cfg(windows)]
+            retry_nvml: Instant::now(),
         }
     }
     pub fn sample_for(&mut self, source: SensorSource, music: bool, now: Instant) -> Reading {
@@ -118,6 +126,20 @@ impl Basic {
             {
                 r.hwinfo = "HWiNFO 仅在 Windows 可用".into();
             }
+        }
+        #[cfg(windows)]
+        if source == SensorSource::Auto && r.gpu_name.is_empty() {
+            if self.nvml.is_none() && now >= self.retry_nvml {
+                self.retry_nvml = now + std::time::Duration::from_secs(60);
+                self.nvml = crate::nvml::Nvml::init().ok();
+            }
+            if let Some(nvml) = &self.nvml {
+                if nvml.apply(&mut r) {
+                    r.hwinfo.push_str("；GPU 使用 NVIDIA NVML");
+                }
+            }
+        } else {
+            self.nvml = None;
         }
         r
     }

@@ -8,6 +8,8 @@ compile_error!("vk-display supports Windows and Linux simulation");
 mod desktop;
 #[cfg(windows)]
 mod media;
+#[cfg(any(windows, test))]
+mod nvml;
 mod sink;
 use std::{env, error::Error, fs::File, io::BufWriter, path::Path, process::ExitCode};
 use vk_core::{
