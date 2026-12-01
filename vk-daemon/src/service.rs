@@ -16,9 +16,9 @@ use std::{
 };
 use vk_core::{
     RGBA_BYTES,
-    config::{Config, Effect, Metric, default_path, random_id},
+    config::{Config, Effect, Metric, Sensors, default_path, random_id},
     ipc::{Endpoint, FrameWriter, Request, Response, State},
-    monitor::Renderer,
+    monitor::{Reading, Renderer, visible_reading_changed},
 };
 
 pub struct Options {
@@ -51,6 +51,56 @@ impl Version {
         self.number += 1;
         self.dirty = true;
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct SamplingPlan {
+    sensors: Sensors,
+    music: bool,
+    epoch: u64,
+}
+impl SamplingPlan {
+    fn new(cfg: &Config) -> Self {
+        Self {
+            sensors: cfg.sensor.clone(),
+            music: Self::music_card(cfg),
+            epoch: 0,
+        }
+    }
+    fn music_card(cfg: &Config) -> bool {
+        cfg.cards.iter().any(|c| c.metric == Metric::Music)
+    }
+    fn sync(&mut self, cfg: &Config, current: &mut Reading) -> bool {
+        let music = Self::music_card(cfg);
+        if self.sensors == cfg.sensor && self.music == music {
+            return false;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.sensors != cfg.sensor {
+            self.sensors = cfg.sensor.clone();
+            // Immediately remove readings from the previous source/adapter.
+            *current = Reading {
+                music: current.music.take().filter(|_| music),
+                media: current.media.clone(),
+                hwinfo: "等待新采样".into(),
+                ..Reading::default()
+            };
+        }
+        self.music = music;
+        if !music {
+            current.music = None;
+            current.media = "已停用".into();
+        }
+        true
+    }
+    fn apply(&self, epoch: u64, next: Reading, current: &mut Reading, cfg: &Config) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        let redraw = visible_reading_changed(cfg, current, &next);
+        *current = next;
+        redraw
     }
 }
 
@@ -87,11 +137,20 @@ pub fn run(opts: Options) -> io::Result<()> {
         .name("vk-sensors".into())
         .spawn(move || {
             let mut s = Basic::new(opts.demo);
-            while let Ok((mode, music)) = rx.recv() {
-                let _ = read_tx.try_send(s.sample_for(&mode, music, Instant::now()));
+            while let Ok((epoch, mode, music)) = rx.recv() {
+                if read_tx
+                    .send((epoch, s.sample_for(&mode, music, Instant::now())))
+                    .is_err()
+                {
+                    break;
+                }
             }
         })?;
-    let mut reading = vk_core::monitor::Reading::default();
+    let mut reading = Reading::default();
+    let mut sampling = SamplingPlan::new(&cfg);
+    let mut sensor_busy = false;
+    #[cfg(windows)]
+    let mut media_due = Instant::now();
     let mut renderer = Renderer::new();
     let mut frame = vec![0; RGBA_BYTES];
     let mut previous = vec![0; RGBA_BYTES];
@@ -162,30 +221,42 @@ pub fn run(opts: Options) -> io::Result<()> {
                 }
             }
         }
-        if now >= sensor_due {
-            let music = cfg.cards.iter().any(|c| c.metric == Metric::Music);
-            let _ = tx.try_send((cfg.sensor.clone(), music));
-            sensor_due = now + Duration::from_millis(u64::from(cfg.sensor.interval_ms));
+        if sampling.sync(&cfg, &mut reading) {
+            sensor_due = now;
             #[cfg(windows)]
-            media.request(music && !opts.demo);
+            {
+                media_due = now;
+                if !sampling.music {
+                    media.request(false);
+                }
+            }
         }
-        if let Ok(mut v) = read_rx.try_recv() {
+        if let Ok((epoch, mut v)) = read_rx.try_recv() {
+            sensor_busy = false;
             #[cfg(windows)]
             if !opts.demo {
                 media.apply(&mut v);
             }
             #[cfg(not(windows))]
-            if cfg.cards.iter().any(|c| c.metric == Metric::Music) && !opts.demo {
+            if sampling.music && !opts.demo {
                 v.media = "GSMTC 仅在 Windows 可用".into();
             }
-            if reading != v {
-                reading = v;
-                updated = true;
-            }
+            updated |= sampling.apply(epoch, v, &mut reading, &cfg);
+        }
+        if !sensor_busy && now >= sensor_due {
+            sensor_busy = tx
+                .try_send((sampling.epoch, sampling.sensors.clone(), sampling.music))
+                .is_ok();
+            sensor_due = now + Duration::from_millis(u64::from(sampling.sensors.interval_ms));
         }
         #[cfg(windows)]
-        if !opts.demo && media.pump(&mut reading) {
-            updated = true;
+        if !opts.demo {
+            if now >= media_due {
+                media.request(sampling.music);
+                media_due = now + Duration::from_millis(u64::from(sampling.sensors.interval_ms));
+            }
+            // The media pump returns true only for changes that can reach the canvas.
+            updated |= media.pump(&mut reading);
         }
         if now >= health_due {
             (ws, cpu) = health_sampler.read(now);
@@ -335,6 +406,15 @@ pub fn run(opts: Options) -> io::Result<()> {
                         response = Response::err(e);
                     } else {
                         cfg = *config;
+                        if sampling.sync(&cfg, &mut reading) {
+                            #[cfg(windows)]
+                            {
+                                media_due = Instant::now();
+                                if !sampling.music {
+                                    media.request(false);
+                                }
+                            }
+                        }
                         updated = true;
                         controls_changed = true;
                         sensor_due = Instant::now();
@@ -469,6 +549,56 @@ fn log_event(root: &std::path::Path, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accepts_only_samples_for_the_current_plan_even_after_switching_back() {
+        use vk_core::config::{Card, SensorSource};
+        let mut cfg = Config::default();
+        let mut live = Reading {
+            gpu_name: "old GPU".into(),
+            gpu_pct: Some(40),
+            ..Reading::default()
+        };
+        let mut plan = SamplingPlan::new(&cfg);
+        let old = plan.epoch;
+        cfg.sensor.source = SensorSource::Nvml;
+        assert!(plan.sync(&cfg, &mut live));
+        assert!(live.gpu_name.is_empty());
+        cfg.sensor.source = SensorSource::Auto;
+        assert!(plan.sync(&cfg, &mut live));
+        let data = Reading {
+            gpu_name: "old in-flight GPU".into(),
+            gpu_pct: Some(55),
+            ..Reading::default()
+        };
+        assert!(!plan.apply(old, data.clone(), &mut live, &cfg));
+        assert!(live.gpu_name.is_empty());
+        assert!(plan.apply(plan.epoch, data, &mut live, &cfg));
+        assert_eq!(live.gpu_pct, Some(55));
+        let status_only = Reading {
+            hwinfo: "new diagnostic".into(),
+            ..live.clone()
+        };
+        assert!(!plan.apply(plan.epoch, status_only, &mut live, &cfg));
+        assert_eq!(live.hwinfo, "new diagnostic");
+
+        cfg.cards = vec![Card::metric(Metric::Music)];
+        assert!(plan.sync(&cfg, &mut live));
+        live.music = Some(Default::default());
+        let media_epoch = plan.epoch;
+        cfg.cards = vec![Card::metric(Metric::Gpu)];
+        assert!(plan.sync(&cfg, &mut live));
+        assert!(live.music.is_none());
+        assert!(!plan.apply(
+            media_epoch,
+            Reading {
+                music: Some(Default::default()),
+                ..Reading::default()
+            },
+            &mut live,
+            &cfg
+        ));
+        assert!(live.music.is_none());
+    }
     #[test]
     fn rejects_outdated_edit() {
         let mut v = Version {

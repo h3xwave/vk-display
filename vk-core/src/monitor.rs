@@ -137,6 +137,17 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
     }
 }
 
+/// Compare formatted card data instead of provider diagnostics and hidden metrics.
+pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
+    c.cards.iter().any(|card| {
+        let metric = card.metric;
+        value(metric, a) != value(metric, b)
+            || metric == Metric::Music
+                && a.music.as_ref().map(|m| m.cover.as_slice())
+                    != b.music.as_ref().map(|m| m.cover.as_slice())
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tile {
     pub x: u32,
@@ -518,6 +529,7 @@ fn effects(p: &mut Pixmap, b: &Background, n: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Card;
     #[test]
     fn independent_card_colors_render_and_roundtrip() {
         let mut c = Config::default();
@@ -540,6 +552,35 @@ mod tests {
         assert_eq!(&themed[edge..edge + 4], &[240, 20, 30, 255]);
         assert_eq!(&themed[bar..bar + 4], &[10, 220, 35, 255]);
         assert_ne!(&old[bar..bar + 4], &themed[bar..bar + 4]);
+    }
+    #[test]
+    fn quiet_samples_preserve_frame_until_formatted_card_changes() {
+        let mut c = Config {
+            cards: vec![Card::metric(Metric::Network)],
+            ..Config::default()
+        };
+        let a = Reading {
+            down: Some(2048),
+            up: Some(3072),
+            ..Reading::default()
+        };
+        let mut b = a.clone();
+        b.down = Some(2049);
+        b.gpu_pct = Some(77);
+        b.hwinfo = "fresh provider status".into();
+        assert!(!visible_reading_changed(&c, &a, &b));
+        b.down = Some(3100);
+        assert!(visible_reading_changed(&c, &a, &b));
+        c.cards = vec![Card::metric(Metric::Music)];
+        let mut a = a;
+        a.music = Some(Music {
+            title: "测试曲目".into(),
+            cover: vec![0; 48 * 48 * 4],
+            ..Music::default()
+        });
+        b.music = a.music.clone();
+        b.music.as_mut().unwrap().cover[11] = 2;
+        assert!(visible_reading_changed(&c, &a, &b));
     }
     #[test]
     fn layout_and_render() {

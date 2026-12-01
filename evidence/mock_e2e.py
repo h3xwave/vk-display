@@ -161,6 +161,21 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             assert (seq:=struct.unpack_from("<Q",data)[0]) != 0 and seq % 2 == 0
             return bytes(x for i,x in enumerate(data[8:]) if i%4!=3)
 
+        # A provider change invalidates previously published GPU data before
+        # the new sampling cycle starts, even if that provider is simulated.
+        original = state()
+        alternate = json.loads(json.dumps(config))
+        alternate["sensor"]["source"] = "basic"
+        alternate["sensor"]["interval_ms"] = 1000
+        switched = request("update",instance=original["instance"],base=original["revision"],config=alternate)
+        assert switched["ok"] and switched["state"]["reading"]["gpu_pct"] is None
+        wait_until(lambda: state()["reading"]["gpu_pct"] is not None)
+        current = state()
+        restored = request("update",instance=current["instance"],base=current["revision"],config=config)
+        assert restored["ok"] and restored["state"]["reading"]["gpu_pct"] is None
+        wait_until(lambda: state()["reading"]["gpu_pct"] is not None)
+        print("provider change clears the previous adapter sample immediately: PASS")
+
         before=snap("shown.bmp")
         assert any(before)
         assert request("pause")["state"]["paused"]

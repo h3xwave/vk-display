@@ -67,8 +67,8 @@ impl Media {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let changed = r.music != self.value || r.media != self.status;
-        if changed {
+        let changed = r.music != self.value;
+        if changed || r.media != self.status {
             self.apply(r);
         }
         changed
