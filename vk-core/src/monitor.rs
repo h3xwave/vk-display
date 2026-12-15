@@ -12,7 +12,9 @@ use std::{
 };
 mod clock;
 mod instruments;
+mod music;
 pub use clock::ClockDate;
+pub use music::MusicProgress;
 use tiny_skia::{Paint, Pixmap, Rect, Transform};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -102,6 +104,8 @@ pub struct Reading {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_kind: Option<String>,
     pub music: Option<Music>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_progress: Option<MusicProgress>,
     pub hwinfo: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lhm: String,
@@ -155,6 +159,7 @@ impl Reading {
                 playing: music.playing,
                 cover: Vec::new(),
             }),
+            music_progress: self.track_progress(),
             hwinfo: self.hwinfo.clone(),
             lhm: self.lhm.clone(),
             adlx: self.adlx.clone(),
@@ -381,8 +386,9 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
         }
         value(metric, a) != value(metric, b)
             || metric == Metric::Music
-                && a.music.as_ref().map(|m| m.cover.as_slice())
+                && (a.music.as_ref().map(|m| m.cover.as_slice())
                     != b.music.as_ref().map(|m| m.cover.as_slice())
+                    || a.music_bar(card, tile) != b.music_bar(card, tile))
     })
 }
 
@@ -689,7 +695,12 @@ impl Renderer {
             let gauge = style == CardStyle::Gauge && b.h >= 88 && b.w >= 188;
             let max =
                 b.w.saturating_sub(if art.is_some() || gauge { 82 } else { 26 });
-            self.txt(b.x + 13, b.y + 6, 0, t.label(), max, sub_ink);
+            let label = if t == Metric::Music {
+                "音乐"
+            } else {
+                t.label()
+            };
+            self.txt(b.x + 13, b.y + 6, 0, label, max, sub_ink);
             if card.show_divider {
                 rect(
                     &mut self.frame,
@@ -769,14 +780,24 @@ impl Renderer {
                     sub_ink,
                 );
             }
+            let bar = if t == Metric::Music {
+                r.music_bar(card, b).map(|bar| {
+                    if let Some(label) = bar.label() {
+                        self.txt(b.x + 13, b.y + b.h - 32, 0, &label, b.w - 26, sub_ink);
+                    }
+                    (b.w - 26, bar.fill)
+                })
+            } else {
+                activity.map(|p| (max, max * u32::from(p) / 100))
+            };
             if card.show_bar
-                && let Some(p) = activity
+                && let Some((width, fill)) = bar
             {
                 rect(
                     &mut self.frame,
                     b.x + 13,
                     b.y + b.h - 8,
-                    max,
+                    width,
                     3,
                     [73, 94, 120, 155],
                 );
@@ -784,7 +805,7 @@ impl Renderer {
                     &mut self.frame,
                     b.x + 13,
                     b.y + b.h - 8,
-                    max * u32::from(p) / 100,
+                    fill,
                     3,
                     card.progress.unwrap_or(card.accent),
                 );

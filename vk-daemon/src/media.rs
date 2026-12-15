@@ -9,9 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 use vk_core::{
-    config::random_id,
+    config::{Config, random_id},
     ipc::{MediaAction, MediaControlError as Failure, MediaControls},
-    monitor::{Music, Reading},
+    monitor::{Music, MusicProgress, Reading},
 };
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::{
@@ -23,6 +23,9 @@ use windows::{
     Storage::Streams::DataReader,
 };
 use windows_future::{AsyncStatus, IAsyncOperation};
+
+mod timeline;
+use timeline::{Report, Timeline};
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(1200);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(1600);
@@ -36,8 +39,12 @@ enum Job {
         deadline: Instant,
     },
 }
+struct Track {
+    music: Music,
+    progress: Option<MusicProgress>,
+}
 struct Snapshot {
-    music: Option<Music>,
+    music: Option<Track>,
     controls: Option<MediaControls>,
 }
 enum Event {
@@ -49,7 +56,7 @@ type MediaLink = (mpsc::SyncSender<Job>, mpsc::Receiver<Event>);
 #[derive(Default)]
 pub struct Media {
     link: Option<MediaLink>,
-    value: Option<Music>,
+    value: Option<Track>,
     controls: Option<MediaControls>,
     status: String,
     enabled: bool,
@@ -129,7 +136,7 @@ impl Media {
         Ok(())
     }
 
-    pub fn pump(&mut self, r: &mut Reading) -> bool {
+    pub fn pump(&mut self, r: &mut Reading, cfg: &Config) -> bool {
         if let Some((_, x)) = &self.link {
             let epoch = self.epoch.load(Ordering::Acquire);
             match x.try_recv() {
@@ -175,6 +182,9 @@ impl Media {
                         ) {
                             // Disable stale/uncertain control capabilities until
                             // the worker has polled the current session.
+                            if let Some(track) = &mut self.value {
+                                track.progress = None;
+                            }
                             caps.previous = false;
                             caps.toggle = false;
                             caps.next = false;
@@ -194,18 +204,22 @@ impl Media {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let changed = r.music != self.value;
+        let changed = r.music.as_ref() != self.value.as_ref().map(|t| &t.music);
+        let progress_changed =
+            r.update_music_progress(cfg, self.value.as_ref().and_then(|t| t.progress));
         if changed || r.media != self.status {
             self.apply(r);
         }
-        changed
+        changed || progress_changed
     }
     pub fn apply(&self, r: &mut Reading) {
         if self.enabled {
-            r.music = self.value.clone();
+            r.music = self.value.as_ref().map(|t| t.music.clone());
+            r.music_progress = self.value.as_ref().and_then(|t| t.progress);
             r.media = self.status.clone();
         } else {
             r.music = None;
+            r.music_progress = None;
             r.media = "已停用".into();
         }
     }
@@ -323,6 +337,18 @@ fn terminal(operation: &IAsyncOperation<bool>) -> bool {
     )
 }
 
+fn read_timeline(session: &Session) -> Option<Report> {
+    let t = session.GetTimelineProperties().ok()?;
+    Some(Report {
+        start: t.StartTime().ok()?.Duration,
+        end: t.EndTime().ok()?.Duration,
+        position: t.Position().ok()?.Duration,
+        min_seek: t.MinSeekTime().ok()?.Duration,
+        max_seek: t.MaxSeekTime().ok()?.Duration,
+        updated: t.LastUpdatedTime().ok()?.UniversalTime,
+    })
+}
+
 fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<AtomicU64>) {
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
         let _ = out.try_send(Event::Sample(
@@ -340,7 +366,9 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
     let _guard = Uninit;
     let mut manager: Option<Manager> = None;
     let mut current: Option<(String, Session)> = None;
-    let mut old = String::new();
+    let mut track_key = None;
+    let mut timeline = Timeline::default();
+    let mut timeline_session = None;
     let mut artwork = Vec::new();
     let mut last_epoch = None;
     let mut unresolved = None;
@@ -351,7 +379,9 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
         let active = || generation == epoch.load(Ordering::Acquire);
         if last_epoch != Some(generation) {
             current = None;
-            old.clear();
+            timeline = Timeline::default();
+            timeline_session = None;
+            track_key = None;
             artwork.clear();
             last_epoch = Some(generation);
         }
@@ -387,10 +417,13 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
                         result
                     })
                 };
-                if result == Err(Failure::SessionChanged)
+                if matches!(result, Err(Failure::SessionChanged | Failure::TimedOut))
                     && current.as_ref().is_some_and(|(token, _)| token == &session)
                 {
-                    current = None;
+                    timeline.invalidate();
+                    if result == Err(Failure::SessionChanged) {
+                        current = None;
+                    }
                 }
                 Event::Control(generation, session, result)
             }
@@ -406,14 +439,21 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
                     }
                     let m = manager.as_ref().unwrap();
                     let Ok(s) = m.GetCurrentSession() else {
+                        timeline.invalidate();
                         current = None;
-                        old.clear();
+                        track_key = None;
                         artwork.clear();
                         return Ok(None);
                     };
+                    // Keep the timestamp watermark through temporary query
+                    // failures; a genuinely new session gets its own timeline.
+                    if timeline_session.as_ref() != Some(&s) {
+                        timeline = Timeline::default();
+                        timeline_session = Some(s.clone());
+                    }
                     if current.as_ref().is_none_or(|(_, prev)| prev != &s) {
                         current = random_id().ok().map(|token| (token, s.clone()));
-                        old.clear();
+                        track_key = None;
                         artwork.clear();
                     }
                     let mut controls = current
@@ -431,7 +471,7 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
                         .TryGetMediaPropertiesAsync()
                         .ok()
                         .and_then(|op| bounded(&op, deadline).ok());
-                    let music = item.and_then(|item| -> Option<Music> {
+                    let music = item.and_then(|item| -> Option<Track> {
                         let title = item
                             .Title()
                             .ok()?
@@ -446,22 +486,47 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
                             .chars()
                             .take(120)
                             .collect::<String>();
-                        let key = format!("{title}|{artist}");
-                        if key != old {
+                        let key = (title.clone(), artist.clone(), item.TrackNumber().ok());
+                        let track_changed = track_key.as_ref() != Some(&key);
+                        if track_changed {
                             artwork = cover(&item, deadline).unwrap_or_default();
-                            old = key;
+                            track_key = Some(key);
                         }
-                        let playing = s
-                            .GetPlaybackInfo()
-                            .and_then(|x| x.PlaybackStatus())
-                            .is_ok_and(|x| x == Playback::Playing);
-                        Some(Music {
-                            title,
-                            artist,
-                            playing,
-                            cover: artwork.clone(),
+                        let status = s.GetPlaybackInfo().and_then(|x| x.PlaybackStatus()).ok();
+                        let report = if matches!(status, Some(Playback::Playing | Playback::Paused))
+                            && !title.trim().is_empty()
+                            && Instant::now() < deadline
+                        {
+                            read_timeline(&s)
+                        } else {
+                            None
+                        };
+                        let mut progress = timeline.observe(track_changed, report);
+                        if Instant::now() >= deadline {
+                            timeline.invalidate();
+                            progress = None;
+                        }
+                        Some(Track {
+                            music: Music {
+                                title,
+                                artist,
+                                playing: status == Some(Playback::Playing),
+                                cover: artwork.clone(),
+                            },
+                            progress,
                         })
                     });
+                    if music.is_none() {
+                        // Metadata can fail or time out before reaching the
+                        // timeline query; don't reuse its previous confirmation.
+                        timeline.invalidate();
+                    }
+                    // A session may change while metadata or artwork is in flight.
+                    if !active() || m.GetCurrentSession().ok().as_ref() != Some(&s) {
+                        timeline.invalidate();
+                        current = None;
+                        return Ok(None);
+                    }
                     Ok(Some(Snapshot { music, controls }))
                 })()
                 .map_err(|e| match e {
@@ -469,6 +534,7 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
                     _ => "GSMTC 查询失败".to_owned(),
                 });
                 if answer.is_err() {
+                    timeline.invalidate();
                     manager = None;
                     current = None;
                 }
@@ -555,6 +621,56 @@ mod tests {
     }
 
     #[test]
+    fn media_poll_updates_progress_without_controls_or_stale_session_data() {
+        use vk_core::config::{Card, Metric};
+        let Harness {
+            mut media,
+            work,
+            events,
+        } = simulated_worker();
+        let mut reading = Reading::default();
+        let cfg = Config {
+            cards: vec![Card::metric(Metric::Music)],
+            ..Config::default()
+        };
+        let song = |generation, position| {
+            Event::Sample(
+                generation,
+                Ok(Some(Snapshot {
+                    music: Some(Track {
+                        music: Music {
+                            title: "Fixture".into(),
+                            ..Music::default()
+                        },
+                        progress: Some(MusicProgress {
+                            position_ms: position,
+                            duration_ms: 180_000,
+                        }),
+                    }),
+                    controls: None,
+                })),
+            )
+        };
+        events.send(song(0, 60_000)).unwrap();
+        assert!(media.pump(&mut reading, &cfg));
+        assert_eq!(reading.music_progress.unwrap().position_ms, 60_000);
+        events.send(song(0, 60_001)).unwrap();
+        assert!(!media.pump(&mut reading, &cfg));
+        assert_eq!(reading.music_progress.unwrap().position_ms, 60_001);
+        events.send(song(0, 5_000)).unwrap();
+        assert!(media.pump(&mut reading, &cfg));
+        assert_eq!(reading.music_progress.unwrap().position_ms, 5_000);
+        events.send(Event::Sample(0, Ok(None))).unwrap();
+        assert!(media.pump(&mut reading, &cfg));
+        assert!(reading.music.is_none() && reading.music_progress.is_none());
+        media.request(false);
+        events.send(song(0, 90_000)).unwrap();
+        media.pump(&mut reading, &cfg);
+        assert!(reading.music.is_none() && reading.music_progress.is_none());
+        assert!(work.try_recv().is_err());
+    }
+
+    #[test]
     fn only_current_supported_actions_enter_the_bounded_media_queue() {
         let Harness {
             mut media,
@@ -599,7 +715,7 @@ mod tests {
                     Err(Failure::NotConfirmed),
                 ))
                 .unwrap();
-            media.pump(&mut reading);
+            media.pump(&mut reading, &Config::default());
             let caps = media.controls().unwrap();
             assert!(!caps.pending);
             assert_eq!(caps.error, Some(Failure::NotConfirmed));
@@ -637,12 +753,12 @@ mod tests {
             panic!("no queued action");
         };
         let mut reading = Reading::default();
-        media.pump(&mut reading); // New observation B arrives before the queued A reply.
+        media.pump(&mut reading, &Config::default()); // New observation B arrives before the queued A reply.
         assert!(media.controls().unwrap().pending);
         events
             .send(Event::Control(epoch, session, Err(Failure::SessionChanged)))
             .unwrap();
-        media.pump(&mut reading);
+        media.pump(&mut reading, &Config::default());
         let caps = media.controls().unwrap();
         assert!(!caps.pending);
         assert_eq!(caps.session, "replacement-token");
@@ -675,7 +791,7 @@ mod tests {
         events
             .send(Event::Control(epoch, "fixture-token".into(), Ok(())))
             .unwrap();
-        media.pump(&mut Reading::default());
+        media.pump(&mut Reading::default(), &Config::default());
         assert!(media.controls().is_none());
         assert!(work.try_recv().is_err());
     }

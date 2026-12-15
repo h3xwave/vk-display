@@ -98,6 +98,7 @@ impl SamplingPlan {
             // Immediately remove readings from the previous source/adapter.
             *current = Reading {
                 music: current.music.take().filter(|_| music),
+                music_progress: current.music_progress.filter(|_| music),
                 media: current.media.clone(),
                 hwinfo: "等待新采样".into(),
                 clock: current.clock,
@@ -108,6 +109,7 @@ impl SamplingPlan {
         self.music = music;
         if !music {
             current.music = None;
+            current.music_progress = None;
             current.media = "已停用".into();
         }
         true
@@ -130,6 +132,7 @@ impl SamplingPlan {
         *current = Reading {
             clock: current.clock,
             music: current.music.take(),
+            music_progress: current.music_progress,
             media: std::mem::take(&mut current.media),
             hwinfo: "采样超时，等待恢复".into(),
             clock_date: current.clock_date,
@@ -470,7 +473,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 media_due = now + Duration::from_millis(u64::from(sampling.sensors.interval_ms));
             }
             // The media pump returns true only for changes that can reach the canvas.
-            updated |= media.pump(&mut reading);
+            updated |= media.pump(&mut reading, &cfg);
         }
         if now >= health_due {
             (ws, cpu) = health_sampler.read(now);
@@ -1138,14 +1141,26 @@ mod tests {
         cfg.cards = vec![Card::metric(Metric::Music)];
         assert!(plan.sync(&cfg, &mut live));
         live.music = Some(Default::default());
+        let progress = Some(vk_core::monitor::MusicProgress {
+            position_ms: 37_000,
+            duration_ms: 240_000,
+        });
+        live.music_progress = progress;
+        cfg.sensor.source = SensorSource::Basic;
+        assert!(plan.sync(&cfg, &mut live));
+        assert_eq!(live.music_progress, progress);
+        assert!(plan.expire(plan.waiting_since + plan.timeout(), &mut live));
+        assert_eq!(live.music_progress, progress);
         let media_epoch = plan.epoch;
         cfg.cards = vec![Card::metric(Metric::Gpu)];
         assert!(plan.sync(&cfg, &mut live));
         assert!(live.music.is_none());
+        assert!(live.music_progress.is_none());
         assert!(!plan.apply(
             media_epoch,
             Reading {
                 music: Some(Default::default()),
+                music_progress: progress,
                 ..Reading::default()
             },
             &mut live,
@@ -1154,7 +1169,57 @@ mod tests {
             now
         ));
         assert!(live.music.is_none());
+        assert!(live.music_progress.is_none());
     }
+    #[test]
+    fn combined_clock_date_and_music_progress_survive_sensor_reconfiguration() {
+        use vk_core::{
+            config::{Card, SensorSource},
+            monitor::{ClockDate, MusicProgress},
+        };
+
+        let mut cfg = Config {
+            cards: vec![Card::metric(Metric::Music), Card::metric(Metric::Clock)],
+            ..Config::default()
+        };
+        let mut plan = SamplingPlan::new(&cfg);
+        let clock = Some((23, 59, 59));
+        let date = ClockDate::new(2026, 12, 27, 0);
+        assert!(date.is_some());
+        let progress = Some(MusicProgress {
+            position_ms: 25_000,
+            duration_ms: 200_000,
+        });
+        let mut reading = Reading {
+            clock,
+            clock_date: date,
+            music: Some(Default::default()),
+            music_progress: progress,
+            ..Reading::default()
+        };
+
+        cfg.sensor.source = SensorSource::Basic;
+        assert!(plan.sync(&cfg, &mut reading));
+        assert_eq!((reading.clock, reading.clock_date), (clock, date));
+        assert_eq!(reading.music_progress, progress);
+
+        let overdue = plan.waiting_since + plan.timeout();
+        assert!(plan.expire(overdue, &mut reading));
+        assert_eq!((reading.clock, reading.clock_date), (clock, date));
+        assert_eq!(reading.music_progress, progress);
+        let status = reading.for_status();
+        assert!(
+            status.clock_date.is_none(),
+            "the renderer owns the local date"
+        );
+        assert_eq!(status.music_progress, progress);
+
+        cfg.cards.remove(0);
+        assert!(plan.sync(&cfg, &mut reading));
+        assert_eq!((reading.clock, reading.clock_date), (clock, date));
+        assert!(reading.music.is_none() && reading.music_progress.is_none());
+    }
+
     #[test]
     fn every_network_shape_tracks_both_streams_and_settles_when_constant() {
         use vk_core::config::{Card, InstrumentShape};
