@@ -528,7 +528,14 @@ pub(super) fn draw(
     let main = card.highlight.unwrap_or(ink);
     match meter.shape {
         InstrumentShape::Dial | InstrumentShape::Ring => {
-            let layout = dial_layout(b, detail_rows(card), meter.ticks);
+            let clock = card.metric == Metric::Clock;
+            let mut layout = dial_layout(b, detail_rows(card), meter.ticks);
+            if clock && card.show_details && layout.detail.is_none() {
+                // The calendar is useful even when the dial is too short for
+                // optional telemetry. Reserve its row by shrinking the dial.
+                layout = dial_layout(Tile { h: b.h - 19, ..b }, 0, meter.ticks);
+                layout.detail = Some(b.y + b.h - 19);
+            }
             let center = layout.center;
             let radius = layout.radius;
             if let Some(y) = layout.title {
@@ -664,17 +671,27 @@ pub(super) fn draw(
                     },
                 );
                 let number_position = center.1 + if has_icon { 2. } else { -9. };
+                let width = b.w - 16;
+                let size = if wide { 2 } else { 1 };
+                let size = if clock {
+                    renderer.clock_text_size(&number, width, size)
+                } else {
+                    size
+                };
                 renderer.draw_text(
                     (b.x + 8, number_position as u32),
-                    if wide { 2 } else { 1 },
+                    size,
                     &number,
-                    b.w - 16,
+                    width,
                     main,
                     true,
                 );
             }
             if let Some(y) = layout.detail {
-                renderer.draw_text((b.x + 8, y), 0, &info.detail, b.w - 16, subtitle, true);
+                let width = b.w - 16;
+                let date = clock.then(|| renderer.clock_detail(r, width));
+                let detail = date.as_deref().unwrap_or(&info.detail);
+                renderer.draw_text((b.x + 8, y), 0, detail, width, subtitle, true);
             }
             if let Some(y) = layout.detail_extra
                 && let Some(extra) = &info.detail_extra
@@ -701,6 +718,31 @@ pub(super) fn draw(
             };
             let cap = cap.saturating_sub(inset.saturating_sub(12));
             renderer.txt(b.x + inset, b.y + 10, 0, title, cap, subtitle);
+            if card.metric == Metric::Clock {
+                // Center under the asymmetric shoulder and inside the capsule
+                // rather than clipping a clock to the shorter title column.
+                let top = if shape == InstrumentShape::Asymmetric {
+                    24.max((b.h / 5).min(45) + 5)
+                } else {
+                    23
+                };
+                let width = b.w - 16;
+                let size = if b.h < 86 {
+                    0
+                } else if b.h < 104 {
+                    1
+                } else {
+                    2
+                };
+                let size = renderer.clock_text_size(&info.number, width, size);
+                renderer.draw_text((b.x + 8, b.y + top), size, &info.number, width, main, true);
+                if card.show_details {
+                    let detail = renderer.clock_detail(r, width);
+                    let y = b.y + top + [17, 23, 39][usize::from(size)];
+                    renderer.draw_text((b.x + 8, y), 0, &detail, width, subtitle, true);
+                }
+                return;
+            }
             let (number_y, number_width) =
                 non_radial_number_area(b, shape, card.metric, cap, inset);
             let (number, size, used_only) =

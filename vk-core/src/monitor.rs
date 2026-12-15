@@ -10,7 +10,9 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+mod clock;
 mod instruments;
+pub use clock::ClockDate;
 use tiny_skia::{Paint, Pixmap, Rect, Transform};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -118,6 +120,8 @@ pub struct Reading {
     pub network_up_trend: std::collections::VecDeque<Option<f32>>,
     #[serde(skip)]
     pub sensor_rows: Vec<SensorRow>,
+    #[serde(skip)]
+    pub clock_date: Option<ClockDate>,
 }
 impl Reading {
     /// Copy only the fields sent in the IPC status. The renderer keeps the
@@ -161,6 +165,7 @@ impl Reading {
             trends: Default::default(),
             network_up_trend: Default::default(),
             sensor_rows: Vec::new(),
+            clock_date: None,
         }
     }
 
@@ -281,7 +286,7 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
                 || "--:--:--".into(),
                 |(h, m, s)| format!("{h:02}:{m:02}:{s:02}"),
             ),
-            "本机时间".into(),
+            clock::TIME_DETAIL.into(),
             None,
         ),
         Metric::Music => r.music.as_ref().map_or_else(
@@ -367,6 +372,10 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
             return true;
         }
         let metric = card.metric;
+        if metric == Metric::Clock {
+            return a.clock != b.clock
+                || card.show_details && a.clock.is_some() && a.clock_date != b.clock_date;
+        }
         if let Some(instrument) = &card.instrument {
             return instruments::visible_changed(metric, instrument, a, b);
         }
@@ -713,21 +722,40 @@ impl Renderer {
                     card.progress.unwrap_or(card.accent),
                 );
             }
+            // A narrow free clock card still needs all eight time characters
+            // and a complete compact date, not an ellipsis.
+            let (readout_x, readout_width) = if t == Metric::Clock {
+                (b.x + 8, b.w - 16)
+            } else {
+                (b.x + 13, max)
+            };
+            let mut readout_size = if b.h > 90 { 2 } else { 1 };
+            if t == Metric::Clock {
+                readout_size = self.clock_text_size(&main, readout_width, readout_size);
+            }
             self.txt(
-                b.x + 13,
+                readout_x,
                 b.y + if soft && b.h >= 180 {
                     b.h * 35 / 100
                 } else {
                     23
                 },
-                if b.h > 90 { 2 } else { 1 },
+                readout_size,
                 &main,
-                max,
+                readout_width,
                 card.highlight.unwrap_or(main_ink),
             );
-            if b.h > 64 {
+            let show_details = if t == Metric::Clock {
+                card.show_details
+            } else {
+                b.h > 64
+            };
+            if show_details {
+                if t == Metric::Clock {
+                    detail = self.clock_detail(r, readout_width);
+                }
                 self.txt(
-                    b.x + 13,
+                    readout_x,
                     b.y + if soft && b.h >= 180 {
                         b.h * 35 / 100 + 43
                     } else if b.h > 90 {
@@ -737,7 +765,7 @@ impl Renderer {
                     },
                     0,
                     &detail,
-                    max,
+                    readout_width,
                     sub_ink,
                 );
             }

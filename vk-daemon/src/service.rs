@@ -21,7 +21,8 @@ use vk_core::{
     config::{CardStyle, Config, Effect, Metric, Sensors, default_path, random_id},
     ipc::{Endpoint, FrameWriter, Request, Response, State},
     monitor::{
-        Reading, Renderer, append_trends, has_animated_instruments, visible_reading_changed,
+        ClockDate, Reading, Renderer, append_trends, has_animated_instruments,
+        visible_reading_changed,
     },
 };
 
@@ -99,6 +100,8 @@ impl SamplingPlan {
                 music: current.music.take().filter(|_| music),
                 media: current.media.clone(),
                 hwinfo: "等待新采样".into(),
+                clock: current.clock,
+                clock_date: current.clock_date,
                 ..Reading::default()
             };
         }
@@ -129,6 +132,7 @@ impl SamplingPlan {
             music: current.music.take(),
             media: std::mem::take(&mut current.media),
             hwinfo: "采样超时，等待恢复".into(),
+            clock_date: current.clock_date,
             ..Reading::default()
         };
         true
@@ -149,6 +153,7 @@ impl SamplingPlan {
         self.last_sample = Some(started);
         self.stale = false;
         next.clock = current.clock;
+        next.clock_date = current.clock_date;
         // Instrument shapes can change without changing the underlying network stream.
         if cfg.cards.iter().any(|c| {
             c.style == CardStyle::Trend || c.metric == Metric::Network && c.instrument.is_some()
@@ -330,7 +335,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut last_preview: Option<Instant> = None;
     let mut published = 0;
     let mut sensor_due = Instant::now();
-    let mut clock_due = Instant::now();
+    let mut clock_due = None;
     let mut cadence = FrameCadence::new(Instant::now(), cfg.display.fps);
     let mut controls_changed = true;
     let mut motion = FrameMotion::default();
@@ -444,11 +449,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             updated |= sampling.apply(epoch, v, &mut reading, &cfg, started, now);
         }
-        if cfg.cards.iter().any(|c| c.metric == Metric::Clock) && now >= clock_due {
-            let current = local_clock();
-            updated |= reading.clock != current;
-            reading.clock = current;
-            clock_due = now + Duration::from_millis(200);
+        if cfg.cards.iter().any(|c| c.metric == Metric::Clock) {
+            if clock_due.is_none_or(|due| now >= due) {
+                updated |= update_clock(&mut reading, local_clock());
+                clock_due = Some(now + Duration::from_millis(200));
+            }
+        } else if clock_due.take().is_some() {
+            update_clock(&mut reading, None);
         }
         if !sensor_busy && now >= sensor_due {
             sensor_busy = tx
@@ -1000,31 +1007,55 @@ fn demo_doctor(mode: vk_core::ipc::DemoDoctor, count: u64) -> crate::sink::Healt
     h
 }
 
-fn local_clock() -> Option<(u8, u8, u8)> {
+type LocalClock = ((u8, u8, u8), Option<ClockDate>);
+
+fn update_clock(reading: &mut Reading, local: Option<LocalClock>) -> bool {
+    let (time, date) = local.map_or((None, None), |(time, date)| (Some(time), date));
+    let changed = (reading.clock, reading.clock_date) != (time, date);
+    (reading.clock, reading.clock_date) = (time, date);
+    changed
+}
+
+fn local_clock() -> Option<LocalClock> {
+    // Date and time must come from the same local-time conversion at midnight.
     #[cfg(windows)]
-    {
+    let ((hour, minute, second), date) = {
         use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
         let mut t = SYSTEMTIME::default();
         unsafe {
             GetLocalTime(&mut t);
         }
-        Some((t.wHour as u8, t.wMinute as u8, t.wSecond as u8))
-    }
+        (
+            (t.wHour.into(), t.wMinute.into(), t.wSecond.into()),
+            ClockDate::new(
+                t.wYear.into(),
+                t.wMonth.into(),
+                t.wDay.into(),
+                t.wDayOfWeek.into(),
+            ),
+        )
+    };
     #[cfg(target_os = "linux")]
-    {
+    let ((hour, minute, second), date) = {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
-            .as_secs() as libc::time_t;
+            .as_secs();
+        let secs = libc::time_t::try_from(secs).ok()?;
         let mut out = std::mem::MaybeUninit::<libc::tm>::uninit();
         let result = unsafe { libc::localtime_r(&secs, out.as_mut_ptr()) };
         if result.is_null() {
-            None
-        } else {
-            let t = unsafe { out.assume_init() };
-            Some((t.tm_hour as u8, t.tm_min as u8, t.tm_sec as u8))
+            return None;
         }
-    }
+        let t = unsafe { out.assume_init() };
+        let date = t
+            .tm_year
+            .checked_add(1900)
+            .and_then(|year| ClockDate::new(year, t.tm_mon + 1, t.tm_mday, t.tm_wday));
+        ((t.tm_hour, t.tm_min, t.tm_sec), date)
+    };
+    ((0..24).contains(&hour) && (0..60).contains(&minute) && (0..=60).contains(&second))
+        .then_some(((hour as u8, minute as u8, second as u8), date))
 }
 
 fn log_event(root: &std::path::Path, msg: &str) {
@@ -1378,8 +1409,10 @@ mod tests {
         cfg.sensor.interval_ms = 1000;
         let mut plan = SamplingPlan::new(&cfg);
         let t = plan.waiting_since;
+        let date = ClockDate::new(2026, 12, 31, 4);
         let mut current = Reading {
             clock: Some((8, 30, 0)),
+            clock_date: date,
             ..Default::default()
         };
         let mut data = Reading {
@@ -1395,7 +1428,10 @@ mod tests {
         assert!(plan.expire(end, &mut current));
         assert!(plan.stale && current.cpu_pct.is_none());
         assert!(current.sensor_rows.is_empty() && current.trends[0].is_empty());
-        assert_eq!(current.clock, Some((8, 30, 0)));
+        assert_eq!(
+            (current.clock, current.clock_date),
+            (Some((8, 30, 0)), date)
+        );
         assert!(!plan.expire(end, &mut current));
         assert!(!plan.apply(old, data.clone(), &mut current, &cfg, end, end));
         assert!(!plan.apply(plan.epoch, data.clone(), &mut current, &cfg, t, end));
@@ -1404,11 +1440,58 @@ mod tests {
         assert!(!plan.stale);
         assert_eq!(current.cpu_pct, Some(90));
         assert_eq!(current.sensor_rows.len(), 1);
+        assert_eq!(
+            (current.clock, current.clock_date),
+            (Some((8, 30, 0)), date)
+        );
         cfg.sensor.interval_ms = 5000;
         plan.sync(&cfg, &mut current);
         assert_eq!(plan.last_sample, None);
+        assert_eq!(
+            (current.clock, current.clock_date),
+            (Some((8, 30, 0)), date)
+        );
         assert_eq!(plan.timeout(), Duration::from_secs(15));
         assert!(plan.expire(plan.waiting_since + plan.timeout(), &mut current));
+    }
+
+    #[test]
+    fn clock_refresh_rolls_time_and_date_together_even_without_another_sensor_sample() {
+        let mut reading = Reading::default();
+        for (before, after) in [
+            (
+                ClockDate::new(2026, 11, 29, 0),
+                ClockDate::new(2026, 11, 30, 1),
+            ),
+            (
+                ClockDate::new(2024, 2, 28, 3),
+                ClockDate::new(2024, 2, 29, 4),
+            ),
+            (
+                ClockDate::new(2024, 2, 29, 4),
+                ClockDate::new(2024, 3, 1, 5),
+            ),
+            (
+                ClockDate::new(2026, 12, 31, 4),
+                ClockDate::new(2027, 1, 1, 5),
+            ),
+        ] {
+            assert!(update_clock(&mut reading, Some(((23, 59, 59), before))));
+            assert_eq!(
+                (reading.clock, reading.clock_date),
+                (Some((23, 59, 59)), before)
+            );
+            assert!(update_clock(&mut reading, Some(((0, 0, 0), after))));
+            assert_eq!(
+                (reading.clock, reading.clock_date),
+                (Some((0, 0, 0)), after)
+            );
+            assert!(!update_clock(&mut reading, Some(((0, 0, 0), after))));
+            assert!(update_clock(&mut reading, Some(((0, 0, 0), None))));
+            assert_eq!((reading.clock, reading.clock_date), (Some((0, 0, 0)), None));
+        }
+        assert!(update_clock(&mut reading, None));
+        assert_eq!((reading.clock, reading.clock_date), (None, None));
     }
 
     #[test]

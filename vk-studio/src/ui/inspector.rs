@@ -254,8 +254,10 @@ impl App {
                         });
                     settings_rule(u, paint);
                     setting_switch(u, "进度条", &mut c.show_bar, paint);
-                    settings_rule(u, paint);
-                    setting_switch(u, "温度、功耗和显存", &mut c.show_details, paint);
+                    if c.metric != Metric::Clock {
+                        settings_rule(u, paint);
+                        setting_switch(u, "温度、功耗和显存", &mut c.show_details, paint);
+                    }
                     settings_rule(u, paint);
                     setting_switch(u, "标题分割线", &mut c.show_divider, paint);
                     u.horizontal(|u| {
@@ -460,19 +462,24 @@ impl App {
             }
         });
 
-        if let Some(i) = &mut card.instrument
-            && radial(i.shape)
-        {
+        let clock = card.metric == Metric::Clock;
+        let dial = card.instrument.as_mut().filter(|i| radial(i.shape));
+        if dial.is_some() || clock {
             title(ui, "显示选项", paint);
             section(ui, paint, |u| {
-                u.horizontal_wrapped(|u| {
-                    u.checkbox(&mut i.center_icon, "显示中心图标");
-                    u.checkbox(&mut i.ticks, "显示刻度");
-                    if card.metric == Metric::Fan && i.shape == InstrumentShape::Dial {
-                        u.checkbox(&mut i.animate, "动态旋转动画")
-                            .on_hover_text("有有效转速时才旋转，不控制硬件风扇。");
-                    }
-                });
+                if let Some(i) = dial {
+                    u.horizontal_wrapped(|u| {
+                        u.checkbox(&mut i.center_icon, "显示中心图标");
+                        u.checkbox(&mut i.ticks, "显示刻度");
+                        if card.metric == Metric::Fan && i.shape == InstrumentShape::Dial {
+                            u.checkbox(&mut i.animate, "动态旋转动画")
+                                .on_hover_text("有有效转速时才旋转，不控制硬件风扇。");
+                        }
+                    });
+                }
+                if clock {
+                    setting_switch(u, "日期和星期", &mut card.show_details, paint);
+                }
             });
         }
     }
@@ -853,7 +860,7 @@ fn metric_info(metric: Metric) -> (&'static str, &'static str) {
         Metric::Memory => ("硬件监控", "显示内存用量与占用比例。"),
         Metric::Network => ("网络监控", "显示当前上传和下载速率。"),
         Metric::Music => ("媒体播放", "显示曲目、艺人和可用的封面。"),
-        Metric::Clock => ("时间", "按本机时区显示时、分、秒。"),
+        Metric::Clock => ("时间", "显示本机时间，可在显示选项里隐藏日期和星期。"),
         Metric::Fan => ("硬件监控", "读取当前可用风扇遥测，不控制硬件。"),
         Metric::SystemPower => ("硬件监控", "显示可用的系统功耗读数。"),
     }
@@ -980,6 +987,77 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clock_date_switch_is_visible_and_reuses_the_draft_setting_for_each_style() {
+        fn label_position(shape: &egui::Shape, expected: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == expected => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                egui::Shape::Vec(parts) => {
+                    parts.iter().find_map(|part| label_position(part, expected))
+                }
+                _ => None,
+            }
+        }
+        for style in [
+            None,
+            Some(InstrumentShape::Ring),
+            Some(InstrumentShape::Capsule),
+        ] {
+            let ctx = egui::Context::default();
+            let paint = Paint::from(true, 0);
+            paint.apply(&ctx, true);
+            let (tx, jobs) = mpsc::sync_channel(2);
+            let (_, read) = mpsc::sync_channel(1);
+            let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+            let mut state = super::super::tests::state("clock-panel", 3);
+            state.config.cards = vec![style.map_or_else(
+                || Card::metric(Metric::Clock),
+                |shape| Card::instrument(Metric::Clock, shape),
+            )];
+            app.apply_status(state);
+            let frame = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(240., 800.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |u| app.inspector_ui(u, paint));
+                    },
+                )
+            };
+            frame(&mut app, vec![]);
+            let out = frame(&mut app, vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    label_position(&s.shape, "日期和星期").filter(|p| s.clip_rect.contains(*p))
+                })
+                .unwrap_or_else(|| panic!("date switch not visible for {style:?}"));
+            let btn = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert!(app.draft.cards[0].show_details);
+            frame(&mut app, vec![egui::Event::PointerMoved(pos), btn(true)]);
+            frame(&mut app, vec![btn(false)]);
+            assert!(!app.draft.cards[0].show_details);
+            assert!(
+                jobs.try_recv().is_err(),
+                "the inspector only edits the draft"
+            );
+        }
+    }
+
     #[test]
     fn narrow_shape_options_fit_chinese_labels_and_respond_to_mouse_and_keyboard() {
         let ctx = egui::Context::default();
