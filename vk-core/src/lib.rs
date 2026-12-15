@@ -17,6 +17,8 @@ pub fn valid_build_commit(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|v| v.is_ascii_hexdigit())
 }
 
+pub mod touch_sim;
+
 pub const WIDTH: usize = 960;
 pub const HEIGHT: usize = 360;
 pub const RGBA_BYTES: usize = WIDTH * HEIGHT * 4;
