@@ -69,33 +69,35 @@ impl App {
                         if self.active == i || row.hovered() {
                             painter.rect_filled(
                                 area,
-                                6.,
+                                8,
                                 if self.active == i {
-                                    paint.tint(paint.strong)
+                                    paint.tint(paint.card)
                                 } else {
                                     paint.control
                                 },
                             );
                         }
-                        if self.active == i || row.has_focus() {
+                        if self.active == i {
                             painter.rect_stroke(
                                 area,
-                                6.,
-                                egui::Stroke::new(1.0_f32, paint.strong),
+                                8,
+                                egui::Stroke::new(1.0_f32, paint.line),
                                 egui::StrokeKind::Inside,
                             );
+                            workspace::selection_mark(&painter, area, paint);
                         }
+                        workspace::focus_ring(ui, &row, paint, 8);
                         let [r, g, b, _] = card.border.unwrap_or(card.accent);
                         painter.rect_filled(
                             egui::Rect::from_center_size(
-                                egui::pos2(area.left() + 13., area.center().y),
+                                egui::pos2(area.left() + 17., area.center().y),
                                 egui::vec2(8., 8.),
                             ),
                             2.,
                             Color32::from_rgb(r, g, b),
                         );
                         painter.text(
-                            egui::pos2(area.left() + 26., area.center().y),
+                            egui::pos2(area.left() + 29., area.center().y),
                             egui::Align2::LEFT_CENTER,
                             card.metric.label(),
                             egui::FontId::proportional(14.),
@@ -174,47 +176,63 @@ impl App {
         });
     }
     pub(super) fn workspace_header(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        ui.horizontal(|u| {
-            u.vertical(|u| {
-                u.heading(self.view.title());
-                u.label(eyebrow(self.view.subtitle(), paint));
-            });
-            if self.view == View::Canvas {
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+        let view = self.view;
+        let blocked = view != View::Device && self.connection(paint).1 == paint.error;
+        // Fixed-height toolbar: fit real buttons first, never put a critical action in a
+        // second row outside the panel's clip. Only the description is allowed to truncate.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            if view == View::Canvas {
+                let save = u.add_enabled(
+                    self.online && !self.draft_conflicted() && self.draft_error.is_none(),
+                    egui::Button::new(RichText::new("保存").strong())
+                        .fill(paint.tint(paint.card))
+                        .stroke(egui::Stroke::new(1.0_f32, paint.blue)),
+                );
+                workspace::focus_ring(u, &save, paint, 7);
+                if save.clicked() {
+                    self.save_next = true;
+                }
+                for (redo, label) in [(true, "重做"), (false, "撤销")] {
                     if u.add_enabled(
-                        self.online && !self.draft_conflicted() && self.draft_error.is_none(),
-                        egui::Button::new("保存"),
+                        self.online && self.history.available(redo),
+                        egui::Button::new(label),
                     )
+                    .on_hover_text(if redo { "Ctrl+Y" } else { "Ctrl+Z" })
                     .clicked()
                     {
-                        self.save_next = true;
+                        self.step_history(redo);
                     }
-                    for (redo, label) in [(true, "重做"), (false, "撤销")] {
-                        if u.add_enabled(
-                            self.online && self.history.available(redo),
-                            egui::Button::new(label),
-                        )
-                        .on_hover_text(if redo { "Ctrl+Y" } else { "Ctrl+Z" })
-                        .clicked()
-                        {
-                            self.step_history(redo);
-                        }
-                    }
-                });
+                }
             }
+            if blocked {
+                let inspect = u
+                    .button(RichText::new("查看自检").strong().color(paint.error))
+                    .on_hover_text("自检发现阻塞项");
+                workspace::focus_ring(u, &inspect, paint, 7);
+                if inspect.clicked() {
+                    self.view = View::Device;
+                }
+            }
+            let width = u.available_width();
+            let height = u.available_height();
+            u.allocate_ui_with_layout(
+                egui::vec2(width, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |u| {
+                    u.set_width(width);
+                    u.spacing_mut().item_spacing.y = 3.;
+                    u.add(
+                        egui::Label::new(RichText::new(view.title()).size(22.).strong()).truncate(),
+                    );
+                    let subtitle = if blocked {
+                        eyebrow("自检发现阻塞项。", paint).color(paint.error)
+                    } else {
+                        eyebrow(view.subtitle(), paint)
+                    };
+                    u.add(egui::Label::new(subtitle).truncate());
+                },
+            );
         });
-        ui.add_space(5.);
-        if self.connection(paint).1 == paint.error && self.view != View::Device {
-            paint.group(8).show(ui, |u| {
-                u.horizontal_wrapped(|u| {
-                    dot(u, paint.error);
-                    u.label("自检发现阻塞项。");
-                    if u.button("查看自检").clicked() {
-                        self.view = View::Device;
-                    }
-                })
-            });
-        }
     }
     pub(super) fn canvas_top(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal(|u| {
@@ -336,13 +354,10 @@ impl App {
             return;
         }
         ui.horizontal_wrapped(|u| {
-            u.vertical(|u| {
-                u.label(RichText::new("主题库").size(23.).strong());
-                u.label(eyebrow(
-                    "从预设开始，或保存你的专属布局。缩略图为示例数据。",
-                    paint,
-                ));
-            });
+            u.label(eyebrow(
+                "从预设开始，或保存你的专属布局。缩略图为示例数据。",
+                paint,
+            ));
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                 u.menu_button("将当前画布存为新预设", |u| {
                     u.add(
@@ -445,9 +460,9 @@ impl App {
             .into_iter()
             .enumerate()
             {
-                if u.add(active(text, self.theme_filter == i as u8, paint))
-                    .clicked()
-                {
+                let filter = u.add(active(text, self.theme_filter == i as u8, paint));
+                workspace::focus_ring(u, &filter, paint, 7);
+                if filter.clicked() {
                     self.theme_filter = i as u8;
                 }
             }
@@ -808,6 +823,125 @@ fn frame_rates(state: &State) -> String {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+    #[test]
+    fn workspace_toolbar_keeps_title_and_blocked_action_in_the_clip() {
+        fn text_rects(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(shape) => out.push((
+                    shape.galley.text().to_owned(),
+                    egui::Rect::from_min_size(shape.pos, shape.galley.size()),
+                    clip,
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        text_rects(shape, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for width in [467., 700., 1220.] {
+            for blocked in [false, true] {
+                let ctx = egui::Context::default();
+                let mut defs = FontDefinitions::default();
+                if let Some(font) = fonts().into_iter().find_map(|p| std::fs::read(p).ok()) {
+                    defs.font_data
+                        .insert("test-system-cjk".into(), FontData::from_owned(font).into());
+                    defs.families
+                        .entry(FontFamily::Proportional)
+                        .or_default()
+                        .push("test-system-cjk".into());
+                }
+                ctx.set_fonts(defs);
+                let paint = Paint::from(false, 0);
+                paint.apply(&ctx, false);
+                let (tx, _) = mpsc::sync_channel(1);
+                let (_, rx) = mpsc::sync_channel(1);
+                let mut app = App::new(tx, rx, Arc::default(), PathBuf::new(), None);
+                app.online = true;
+                if blocked {
+                    let mut state = super::super::tests::state("blocked", 1);
+                    state.doctor.levels.usb = CheckLevel::Blocked;
+                    app.state = Some(state);
+                }
+                let show = |app: &mut App, events| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 130.),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            // Offset exercised by the real workspace (main title and compact navigation).
+                            egui::TopBottomPanel::top("test-outer-title")
+                                .exact_height(49.)
+                                .show(ctx, |_| {});
+                            egui::TopBottomPanel::top("test-workspace-toolbar")
+                                .exact_height(62.)
+                                .frame(paint.panel(paint.inspector, 11))
+                                .show(ctx, |u| app.workspace_header(u, paint));
+                        },
+                    )
+                };
+                let mut drawn = Vec::new();
+                for shape in show(&mut app, vec![]).shapes {
+                    text_rects(&shape.shape, shape.clip_rect, &mut drawn);
+                }
+                let rect = |label| {
+                    let (_, rect, clip) =
+                        drawn.iter().find(|(text, ..)| text == label).expect(label);
+                    assert!(
+                        clip.expand(0.5).contains_rect(*rect),
+                        "{width}px: {label} clips; {drawn:?}"
+                    );
+                    *rect
+                };
+                let title = rect("画布");
+                let subtitle = rect(if blocked {
+                    "自检发现阻塞项。"
+                } else {
+                    View::Canvas.subtitle()
+                });
+                let mut last = title.union(subtitle);
+                if blocked {
+                    let action = rect("查看自检");
+                    assert!(
+                        last.right() < action.left(),
+                        "{width}px: blocked overlaps; {drawn:?}"
+                    );
+                    last = action;
+                    let pos = action.center();
+                    let mut events = vec![egui::Event::PointerMoved(pos)];
+                    for pressed in [true, false] {
+                        events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    let _ = show(&mut app, events);
+                    assert_eq!(app.view, View::Device);
+                }
+                for label in ["撤销", "重做", "保存"] {
+                    let next = rect(label);
+                    assert!(
+                        last.right() < next.left(),
+                        "{width}px: {label} overlaps; {drawn:?}"
+                    );
+                    last = next;
+                }
+            }
+        }
+    }
+
     #[test]
     fn frame_rates_distinguish_startup_from_measured_zero() {
         let mut state = super::super::tests::state("startup", 1);

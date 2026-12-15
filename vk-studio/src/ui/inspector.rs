@@ -10,8 +10,8 @@ impl App {
             });
         });
         paint
-            .panel(paint.canvas, 4)
-            .corner_radius(9)
+            .panel(paint.control, 4)
+            .corner_radius(10)
             .stroke(egui::Stroke::new(1.0_f32, paint.line))
             .show(ui, |u| {
                 let width = (u.available_width() - 5.) / 2.;
@@ -20,12 +20,7 @@ impl App {
                     for (item, label) in
                         [(Inspector::Card, "组件"), (Inspector::Background, "背景")]
                     {
-                        if u.add_sized(
-                            [width.max(1.), 30.],
-                            segment(label, item == self.inspector, paint),
-                        )
-                        .clicked()
-                        {
+                        if segment(u, label, item == self.inspector, width, paint).clicked() {
                             self.inspector = item;
                         }
                     }
@@ -81,27 +76,27 @@ impl App {
         title(ui, "布局与数据", paint);
         section(ui, paint, |u| {
             u.label(RichText::new("组件宽度").size(12.).strong());
-            u.horizontal(|u| {
-                let w = (u.available_width() - 2. * u.spacing().item_spacing.x) / 3.;
-                for span in 1..=3 {
-                    let next = with_span(&self.draft.cards, self.active, span);
-                    let selected = self.draft.cards[self.active].span == span;
-                    if u.add_enabled_ui(next.is_some(), |u| {
-                        u.add_sized(
-                            [w.max(1.), 30.],
-                            segment(&format!("{span} 栏"), selected, paint),
-                        )
-                    })
-                    .inner
-                    .on_disabled_hover_text("此宽度会让布局超过四行")
-                    .clicked()
-                        && let Some(next) = next
-                    {
-                        self.draft.cards = next;
+            paint.panel(paint.control, 4).corner_radius(9).show(u, |u| {
+                u.horizontal(|u| {
+                    u.spacing_mut().item_spacing.x = 4.;
+                    let w = (u.available_width() - 8.) / 3.;
+                    for span in 1..=3 {
+                        let next = with_span(&self.draft.cards, self.active, span);
+                        let selected = self.draft.cards[self.active].span == span;
+                        if u.add_enabled_ui(next.is_some(), |u| {
+                            segment(u, &format!("{span} 栏"), selected, w, paint)
+                        })
+                        .inner
+                        .on_disabled_hover_text("此宽度会让布局超过四行")
+                        .clicked()
+                            && let Some(next) = next
+                        {
+                            self.draft.cards = next;
+                        }
                     }
-                }
+                });
             });
-            u.separator();
+            settings_rule(u, paint);
             let c = &mut self.draft.cards[self.active];
             u.horizontal(|u| {
                 u.label("显示数据");
@@ -136,9 +131,9 @@ impl App {
         section(ui, paint, |u| {
             let c = &mut self.draft.cards[self.active];
             color_row(u, paint, "边框", &mut c.border, c.accent);
-            u.separator();
+            settings_rule(u, paint);
             color_row(u, paint, "进度条", &mut c.progress, c.accent);
-            u.separator();
+            settings_rule(u, paint);
             color_row(u, paint, "数值高亮", &mut c.highlight, [242, 246, 253, 255]);
         });
         ui.add_space(2.);
@@ -201,9 +196,12 @@ impl App {
                             u.selectable_value(&mut c.style, style, style.label());
                         }
                     });
-                u.checkbox(&mut c.show_bar, "进度条");
-                u.checkbox(&mut c.show_details, "温度、功耗和显存");
-                u.checkbox(&mut c.show_divider, "标题分割线");
+                settings_rule(u, paint);
+                setting_switch(u, "进度条", &mut c.show_bar, paint);
+                settings_rule(u, paint);
+                setting_switch(u, "温度、功耗和显存", &mut c.show_details, paint);
+                settings_rule(u, paint);
+                setting_switch(u, "标题分割线", &mut c.show_divider, paint);
                 u.horizontal(|u| {
                     for [r, g, b] in [
                         [0, 122, 255],
@@ -237,7 +235,6 @@ impl App {
 pub(super) fn section<R>(ui: &mut egui::Ui, paint: Paint, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     paint
         .group(10)
-        .corner_radius(9)
         .show(ui, |u| {
             let width = u.available_width();
             u.set_min_width(width);
@@ -253,21 +250,118 @@ pub(super) fn title(ui: &mut egui::Ui, label: &str, paint: Paint) {
             .color(paint.secondary),
     );
 }
-pub(super) fn segment(label: &str, selected: bool, paint: Paint) -> egui::Button<'static> {
-    let label = RichText::new(label.to_owned()).strong().color(if selected {
-        paint.ink
-    } else {
-        paint.secondary
+fn segment(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    width: f32,
+    paint: Paint,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(1.), 28.), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
     });
-    if selected {
-        egui::Button::new(label)
-            .fill(paint.tint(paint.control))
-            .stroke(egui::Stroke::new(1.0_f32, paint.strong))
-            .corner_radius(6)
-            .selected(true)
-    } else {
-        egui::Button::new(label).frame(false)
+    let painter = ui.painter_at(rect);
+    if selected || response.hovered() {
+        painter.rect_filled(rect, 7, if selected { paint.card } else { paint.hover });
     }
+    if selected {
+        painter.rect_stroke(
+            rect,
+            7,
+            egui::Stroke::new(1.0_f32, paint.strong),
+            egui::StrokeKind::Inside,
+        );
+        workspace::selection_mark(&painter, rect, paint);
+    }
+    // Preserve space for the selected mark, including at narrow inspector widths.
+    painter
+        .with_clip_rect(rect.shrink2(egui::vec2(10.0_f32.min(rect.width() / 2.), 0.)))
+        .text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(13.),
+            if selected { paint.ink } else { paint.secondary },
+        );
+    workspace::focus_ring(ui, &response, paint, 7);
+    response
+}
+fn settings_rule(ui: &mut egui::Ui, paint: Paint) {
+    let width = ui.available_width();
+    let (rule, _) = ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
+    let inset = 6.0_f32.min(width / 2.);
+    ui.painter().hline(
+        (rule.left() + inset)..=(rule.right() - inset),
+        rule.center().y,
+        egui::Stroke::new(1.0_f32, paint.line),
+    );
+}
+fn setting_switch(
+    ui: &mut egui::Ui,
+    label: &str,
+    checked: &mut bool,
+    paint: Paint,
+) -> egui::Response {
+    const TRACK: f32 = 34.;
+    let width = ui.available_width();
+    let galley = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        (width - TRACK - 16.).max(1.),
+        egui::TextStyle::Body,
+    );
+    let height = (galley.size().y + 8.).max(28.);
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *checked, label)
+    });
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter_at(rect);
+        if response.hovered() {
+            p.rect_filled(rect, 7, paint.tint(paint.card));
+        }
+        p.galley(
+            egui::pos2(rect.left() + 3., rect.center().y - galley.size().y / 2.),
+            galley,
+            paint.ink,
+        );
+        let track = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 3. - TRACK / 2., rect.center().y),
+            egui::vec2(TRACK, 18.),
+        );
+        let (fill, border, center) = if *checked {
+            (paint.blue, paint.blue, track.right() - 9.)
+        } else {
+            (paint.control, paint.muted, track.left() + 9.)
+        };
+        p.rect_filled(track, 9, fill);
+        p.rect_stroke(
+            track,
+            9,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let thumb = match (ui.visuals().dark_mode, *checked) {
+            (true, true) => paint.canvas,
+            (false, false) => paint.muted,
+            _ => egui::Color32::WHITE,
+        };
+        p.circle_filled(egui::pos2(center, track.center().y), 6., thumb);
+        workspace::focus_ring(ui, &response, paint, 7);
+    }
+    response
 }
 fn action(
     ui: &mut egui::Ui,
@@ -401,6 +495,113 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nonfocused_segments_paint_a_distinct_selection_mark() {
+        for dark in [false, true] {
+            for accent in 0..workspace::ACCENTS.len() {
+                let ctx = egui::Context::default();
+                let paint = Paint::from(dark, accent);
+                paint.apply(&ctx, dark);
+                let mut selected = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(194., 100.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |u| {
+                            u.horizontal(|u| {
+                                let on = segment(u, "Selected", true, 65., paint);
+                                let off = segment(u, "Other", false, 65., paint);
+                                assert!(!on.has_focus() && !off.has_focus());
+                                selected = Some(on.rect);
+                            });
+                        });
+                    },
+                );
+                let on = selected.unwrap();
+                let marks: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.fill == paint.blue => Some(r.rect),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(marks.len(), 1, "dark={dark}, accent={accent}");
+                assert!(on.contains_rect(marks[0]));
+                assert!(marks[0].width() <= 3. && marks[0].right() - on.left() < 10.);
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_controls_keep_geometry_and_keyboard_activation() {
+        for (dark, width) in [(true, 210.), (false, 280.)] {
+            let ctx = egui::Context::default();
+            let paint = Paint::from(dark, 0);
+            paint.apply(&ctx, dark);
+            let mut checked = false;
+            let mut current = 0;
+            let mut ids = None;
+            for key in [None, Some(egui::Key::Space), Some(egui::Key::Enter)] {
+                if let (Some((switch, segment)), Some(key)) = (ids, key) {
+                    ctx.memory_mut(|m| {
+                        m.request_focus(if key == egui::Key::Space {
+                            switch
+                        } else {
+                            segment
+                        });
+                    });
+                }
+                let events = key
+                    .into_iter()
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 190.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |u| {
+                            let right = u.max_rect().right();
+                            let w = u.available_width() / 2. - 4.;
+                            let tab = segment(u, "Background", current == 1, w, paint);
+                            if tab.clicked() {
+                                current = 1;
+                            }
+                            let sw = setting_switch(
+                                u,
+                                "Show temperature and power",
+                                &mut checked,
+                                paint,
+                            );
+                            assert!(tab.rect.right() <= right);
+                            assert!(sw.rect.right() <= right);
+                            assert!(!sw.rect.intersects(tab.rect));
+                            ids = Some((sw.id, tab.id));
+                        });
+                    },
+                );
+            }
+            assert!(checked, "Space must activate the focused checkbox");
+            assert_eq!(current, 1, "Enter must activate the focused segment");
+        }
+    }
     #[test]
     fn duplicating_keeps_visual_settings_without_exceeding_the_layout() {
         let mut c = Card::metric(Metric::Gpu);

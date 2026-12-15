@@ -77,6 +77,15 @@ impl App {
             if state.is_some() && version.is_none() {
                 u.label("旧后台可能不提供版本；请从旧托盘菜单退出后再启动新版。");
             }
+            let report = DiagnosticReport::from_state(state, self.error.is_some());
+            u.label(format!("状态：{}", report.status));
+            for fact in &report.facts {
+                u.small(fact);
+            }
+            for step in &report.next_steps {
+                u.small(format!("下一步：{step}"));
+            }
+            u.separator();
             u.label("配置目录（仅本机显示）");
             u.label(
                 self.path
@@ -91,10 +100,9 @@ impl App {
                     &local,
                     &remote,
                     mode,
-                    self.error.is_some(),
                     dpi,
                     self.ui_scale,
-                    state,
+                    &report,
                 ));
             }
             if let Some((instance, demo)) = &repairable {
@@ -150,74 +158,152 @@ impl App {
     }
 }
 
-// Only approved, bounded identity and state values are passed here, never paths,
-// service error messages, sensor values or full configuration.
+// Diagnose only fixed categories and numeric timing fields; never include raw errors,
+// sensor values, paths or machine identifiers in the visible findings or copy.
+struct DiagnosticReport {
+    status: &'static str,
+    facts: Vec<String>,
+    next_steps: Vec<&'static str>,
+}
+
+impl DiagnosticReport {
+    const DEMO_DEVICE_STEP: &'static str =
+        "这是样例演练。可在设备页切换到正常场景，无需操作实体设备。";
+
+    fn from_state(state: Option<&State>, has_error: bool) -> Self {
+        let mut report = Self {
+            status: "未连接",
+            facts: Vec::new(),
+            next_steps: Vec::new(),
+        };
+        let Some(state) = state else {
+            report
+                .next_steps
+                .push("先连接后台。只想预览时，可启动软件预览或样例演练。");
+            return report;
+        };
+        let mut issue = has_error || state.diagnostic.is_some();
+        if let Some(code) = state.device_fault.as_deref() {
+            let (category, next) = match code {
+                "busy" => ("设备占用", "退出其他设备控制软件，再尝试安全重连。"),
+                "unavailable" => ("设备不可用", "检查 USB 连接和驱动，再重新检测。"),
+                "cooldown" => ("设备冷却", "等待后台报告冷却结束，不要重复触发重连。"),
+                "blocked" => ("设备检查阻塞", "打开设备页，先处理标为阻塞的检查项。"),
+                "worker_stopped" => ("设备线程停止", "退出并重新启动后台；不要重复尝试安全重连。"),
+                _ => (
+                    "设备故障类别未知",
+                    "打开设备页重新检测；如仍异常，核对 Studio 与后台版本。",
+                ),
+            };
+            report.facts.push(format!("设备故障类别：{category}"));
+            let next = if state.demo {
+                Self::DEMO_DEVICE_STEP
+            } else if state.mock && matches!(code, "busy" | "unavailable") {
+                "当前为软件预览，不使用 USB。可在设备页重新检测软件输出。"
+            } else {
+                next
+            };
+            report.next_steps.push(next);
+            issue = true;
+            if code == "cooldown" {
+                let timing = match state.cooldown_ms {
+                    None | Some(0) => "剩余时间待后台确认".to_owned(),
+                    Some(ms) if ms < 1000 => "最近报告剩余不到 1 秒".to_owned(),
+                    Some(ms) => {
+                        let tenths = ms.div_ceil(100);
+                        format!("最近报告剩余 {}.{} 秒", tenths / 10, tenths % 10)
+                    }
+                };
+                report.facts.push(format!("设备冷却：{timing}"));
+            }
+        } else if [
+            state.doctor.levels.usb,
+            state.doctor.levels.bulk,
+            state.doctor.levels.official,
+            state.doctor.levels.descriptor,
+        ]
+        .contains(&CheckLevel::Blocked)
+        {
+            if state.mock && !state.demo {
+                report
+                    .facts
+                    .push("实体 USB 检查有阻塞项，不影响软件预览。".into());
+                report
+                    .next_steps
+                    .push("仅在准备连接实体 USB 屏时，到设备页处理阻塞项。");
+            } else {
+                issue = true;
+                report.facts.push("设备检查有阻塞项。".into());
+                report.next_steps.push(if state.demo {
+                    Self::DEMO_DEVICE_STEP
+                } else {
+                    "打开设备页，先处理标为阻塞的检查项。"
+                });
+            }
+        }
+        if let Some(ms) = state.sample_age_ms {
+            let age = match ms {
+                0 => "刚刚".to_owned(),
+                1..=999 => "不到 1 秒前".to_owned(),
+                1_000..=59_999 => format!("{:.1} 秒前", ms as f64 / 1000.),
+                60_000..=3_599_999 => format!("{} 分钟前", ms / 60_000),
+                3_600_000..=86_399_999 => format!("{} 小时前", ms / 3_600_000),
+                _ => "至少 1 天前".to_owned(),
+            };
+            let stale = if state.sample_stale {
+                "（已过期）"
+            } else {
+                ""
+            };
+            report.facts.push(format!("最近有效采样：{age}{stale}"));
+        } else if state.sample_stale {
+            report.facts.push("采样已过期；后台未报告采样时间。".into());
+        } else {
+            report.facts.push("后台未报告最近采样时间。".into());
+        }
+        if state.sample_stale {
+            issue = true;
+            report.next_steps.push(if state.demo {
+                "样例读数长时间未恢复时，可重启样例后台；无需操作本机传感器。"
+            } else {
+                "打开设备页查看所选传感器来源；读数恢复前不要把旧值当作当前值。"
+            });
+        }
+        if issue && report.next_steps.is_empty() {
+            report
+                .next_steps
+                .push("查看 Studio 当前的状态提示，再对照刚执行的操作。");
+        }
+        report.status = if issue {
+            "需检查"
+        } else {
+            "无已知异常"
+        };
+        report
+    }
+}
+
 fn diagnostic_text(
     local: &str,
     remote: &str,
     mode: &str,
-    has_error: bool,
     dpi: Option<f32>,
     scale: u16,
-    state: Option<&State>,
+    report: &DiagnosticReport,
 ) -> String {
     let native = dpi
         .filter(|v| v.is_finite() && (0.5..=8.).contains(v))
         .map_or_else(|| "unknown".to_owned(), |v| format!("{:.0}%", v * 100.));
     use std::fmt::Write as _;
-    let category = match state.and_then(|s| s.device_fault.as_deref()) {
-        Some("busy") => Some("占用"),
-        Some("unavailable") => Some("不可用"),
-        Some("cooldown") => Some("冷却"),
-        Some("blocked") => Some("检查阻塞"),
-        Some("worker_stopped") => Some("设备线程停止"),
-        _ => None,
-    };
-    let fault = if has_error
-        || category.is_some()
-        || state.is_some_and(|s| {
-            s.sample_stale
-                || s.diagnostic.is_some()
-                || [
-                    s.doctor.levels.usb,
-                    s.doctor.levels.bulk,
-                    s.doctor.levels.official,
-                    s.doctor.levels.descriptor,
-                ]
-                .contains(&CheckLevel::Blocked)
-        }) {
-        "需检查"
-    } else if state.is_some() {
-        "无已知异常"
-    } else {
-        "未连接"
-    };
     let mut text = format!(
-        "VK Display Studio {local}\n后台 {remote}\n系统 DPI {native} · 界面 {scale}%\n模式 {mode}\n状态 {fault}"
+        "VK Display Studio {local}\n后台 {remote}\n系统 DPI {native} · 界面 {scale}%\n模式 {mode}\n状态 {}",
+        report.status,
     );
-    if let Some(s) = state {
-        if let Some(category) = category {
-            let _ = write!(text, "\n设备故障类别 {category}");
-        }
-        if s.device_fault.as_deref() == Some("cooldown")
-            && let Some(ms) = s.cooldown_ms
-        {
-            let _ = write!(text, "\n最近报告的冷却剩余 {:.1} 秒", ms as f64 / 1000.);
-        }
-        if let Some(ms) = s.sample_age_ms {
-            let _ = write!(
-                text,
-                "\n最近有效采样 {:.1} 秒前{}",
-                ms as f64 / 1000.,
-                if s.sample_stale {
-                    "（已过期）"
-                } else {
-                    ""
-                }
-            );
-        } else if s.sample_stale {
-            text.push_str("\n采样已过期");
-        }
+    for fact in &report.facts {
+        let _ = write!(text, "\n{fact}");
+    }
+    for step in &report.next_steps {
+        let _ = write!(text, "\n下一步：{step}");
     }
     text
 }
@@ -254,12 +340,20 @@ mod tests {
         state.cooldown_ms = Some(1500);
         state.sample_age_ms = Some(6120);
         state.sample_stale = true;
-        let summary =
-            |s: Option<&State>| diagnostic_text("0.1.1", "未知", "模拟", false, None, 100, s);
+        let summary = |s: Option<&State>| {
+            diagnostic_text(
+                "0.1.1",
+                "未知",
+                "模拟",
+                None,
+                100,
+                &DiagnosticReport::from_state(s, false),
+            )
+        };
         let known = summary(Some(&state));
         assert!(
             known.contains("状态 需检查")
-                && known.contains("类别 冷却")
+                && known.contains("类别：设备冷却")
                 && known.contains("1.5 秒")
         );
         assert!(known.contains("6.1 秒前（已过期）"));
@@ -273,10 +367,94 @@ mod tests {
             "stale data alone must be surfaced"
         );
         assert!(!unknown.contains("private-"));
-        assert!(!unknown.contains("冷却剩余"));
+        assert!(!unknown.contains("最近报告剩余"));
         state.sample_stale = false;
+        assert!(summary(Some(&state)).contains("设备故障类别未知"));
+        assert!(summary(Some(&state)).contains("状态 需检查"));
+        state.device_fault = None;
         assert!(summary(Some(&state)).contains("状态 无已知异常"));
         assert!(!summary(None).contains("采样"));
+    }
+
+    #[test]
+    fn diagnostic_guidance_matches_device_mode_and_cooldown_boundaries() {
+        let mut state = super::super::tests::state("private-instance", 1);
+        state.mock = false;
+        state.device_fault = Some("worker_stopped".into());
+        let report = DiagnosticReport::from_state(Some(&state), false);
+        assert!(report.next_steps[0].contains("重新启动后台"));
+        state.device_fault = Some("cooldown".into());
+        for (remaining, expected) in [
+            (None, "待后台确认"),
+            (Some(0), "待后台确认"),
+            (Some(1), "不到 1 秒"),
+            (Some(1001), "1.1 秒"),
+        ] {
+            state.cooldown_ms = remaining;
+            let report = DiagnosticReport::from_state(Some(&state), false);
+            assert!(report.facts.iter().any(|line| line.contains(expected)));
+            assert!(report.next_steps[0].contains("等待后台报告冷却结束"));
+        }
+
+        state.demo = true;
+        state.device_fault = Some("unavailable".into());
+        let report = DiagnosticReport::from_state(Some(&state), false);
+        assert!(report.next_steps[0].contains("样例演练"));
+        assert!(!report.next_steps[0].contains("驱动"));
+
+        // Older demo daemons provided blocked checks but no device fault category.
+        state.device_fault = None;
+        state.doctor.levels.official = CheckLevel::Blocked;
+        let report = DiagnosticReport::from_state(Some(&state), false);
+        assert_eq!(report.status, "需检查");
+        assert!(report.next_steps[0].contains("切换到正常场景"));
+        assert!(report.next_steps[0].contains("无需操作实体设备"));
+
+        state.demo = false;
+        state.mock = true;
+        let report = DiagnosticReport::from_state(Some(&state), false);
+        assert_eq!(report.status, "无已知异常");
+        assert!(report.facts[0].contains("不影响软件预览"));
+        assert!(report.next_steps[0].contains("仅在准备连接实体 USB"));
+
+        state.mock = false;
+        let report = DiagnosticReport::from_state(Some(&state), false);
+        assert_eq!(report.status, "需检查");
+        assert!(report.next_steps[0].contains("先处理标为阻塞"));
+
+        state.device_fault = Some("unavailable".into());
+        state.demo = false;
+        state.mock = true;
+        let report = DiagnosticReport::from_state(Some(&state), false);
+        assert!(report.next_steps[0].contains("不使用 USB"));
+    }
+
+    #[test]
+    fn diagnostic_sampling_separates_unknown_fresh_and_expired_ages() {
+        let mut state = super::super::tests::state("first", 1);
+        for (age, expected) in [
+            (None, "未报告最近采样时间"),
+            (Some(0), "刚刚"),
+            (Some(1), "不到 1 秒前"),
+            (Some(123_000), "2 分钟前"),
+            (Some(u64::MAX), "至少 1 天前"),
+        ] {
+            state.sample_age_ms = age;
+            let report = DiagnosticReport::from_state(Some(&state), false);
+            assert_eq!(report.status, "无已知异常");
+            assert!(report.facts.iter().any(|line| line.contains(expected)));
+        }
+        state.sample_age_ms = None;
+        state.sample_stale = true;
+        let report = DiagnosticReport::from_state(Some(&state), false);
+        assert_eq!(report.status, "需检查");
+        assert!(report.facts[0].contains("采样已过期"));
+        assert!(report.next_steps[0].contains("传感器来源"));
+
+        state.demo = true;
+        let report = DiagnosticReport::from_state(Some(&state), false);
+        assert!(report.next_steps[0].contains("重启样例后台"));
+        assert!(!report.next_steps[0].contains("传感器来源"));
     }
 
     #[test]
@@ -284,7 +462,8 @@ mod tests {
         assert_eq!(ui_scale(Some(125)), 125);
         assert_eq!(ui_scale(Some(999)), 100);
         let remote = display_version(Some("C:\\Users\\MyName"), Some("example.log"));
-        let summary = diagnostic_text("0.1.1", &remote, "模拟", true, Some(1.5), 110, None);
+        let report = DiagnosticReport::from_state(None, true);
+        let summary = diagnostic_text("0.1.1", &remote, "模拟", Some(1.5), 110, &report);
         assert!(summary.contains("未知") && summary.contains("150%"));
         assert!(!summary.contains("MyName"));
         assert!(mismatch(Some("0.1.0"), None));

@@ -1,5 +1,6 @@
 mod inspector;
 mod panels;
+mod preview_mailbox;
 mod runtime;
 #[cfg(windows)]
 pub mod win;
@@ -8,6 +9,7 @@ use eframe::egui::{
     self, Color32, ColorImage, FontData, FontDefinitions, FontFamily, RichText, TextureHandle,
     TextureOptions,
 };
+use preview_mailbox::{PreviewMailbox, PreviewTarget};
 use std::{
     path::PathBuf,
     sync::{
@@ -41,11 +43,6 @@ enum Output {
     Bad(String),
     Offline,
 }
-struct PreviewFrame {
-    stream: u64,
-    pixels: Box<[u8]>,
-}
-
 /// The backend state from which the local draft was actually derived.
 #[derive(Debug, PartialEq, Eq)]
 enum DraftBase {
@@ -107,8 +104,9 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>, monitor: bool) -> eframe::Re
             ctx.egui_ctx.set_fonts(defs);
             let (tx, rx) = mpsc::sync_channel(12);
             let (out, read) = mpsc::sync_channel(4);
-            // A slow preview may drop frames, but must not block delivery of IPC results.
-            let (frames, preview) = mpsc::sync_channel(1);
+            // A slow preview may skip frames, but must not block IPC results.
+            let preview = Arc::new(PreviewMailbox::default());
+            let frames = Arc::clone(&preview);
             let notify = ctx.egui_ctx.clone();
             let p = cfg.clone();
             let mut app = App::new(tx, read, preview, cfg, smoke);
@@ -137,7 +135,7 @@ struct AutostartConfirmation {
 struct App {
     tx: mpsc::SyncSender<Job>,
     read: mpsc::Receiver<Output>,
-    preview: mpsc::Receiver<PreviewFrame>,
+    preview: Arc<PreviewMailbox>,
     preview_stream: u64,
     path: PathBuf,
     state: Option<State>,
@@ -191,7 +189,7 @@ impl App {
     fn new(
         tx: mpsc::SyncSender<Job>,
         read: mpsc::Receiver<Output>,
-        preview: mpsc::Receiver<PreviewFrame>,
+        preview: Arc<PreviewMailbox>,
         cfg: PathBuf,
         smoke: Option<PathBuf>,
     ) -> Self {
@@ -266,9 +264,6 @@ impl App {
         }
     }
     fn poll(&mut self, ctx: &egui::Context) {
-        // Status for a stream is queued before its first frame. Take the frame
-        // first, then drain control messages, so reconnect cannot lose a newer frame.
-        let frame = self.preview.try_recv().ok();
         while let Ok(r) = self.read.try_recv() {
             match r {
                 Output::Sensors(v) => {
@@ -299,8 +294,13 @@ impl App {
                 }
             }
         }
-        if let Some(frame) = frame.filter(|p| self.online && p.stream == self.preview_stream) {
-            let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &frame.pixels);
+        // An already-published frame for a not-yet-drained status stays pending.
+        if self.online
+            && let Some(image) = self.preview.take_image(PreviewTarget {
+                stream: self.preview_stream,
+                output: self.clean,
+            })
+        {
             const FILTER: TextureOptions = TextureOptions {
                 minification: egui::TextureFilter::Linear,
                 ..TextureOptions::NEAREST
@@ -1802,14 +1802,15 @@ fn worker(
     path: PathBuf,
     rx: mpsc::Receiver<Job>,
     tx: mpsc::SyncSender<Output>,
-    frames: mpsc::SyncSender<PreviewFrame>,
+    frames: Arc<PreviewMailbox>,
     ctx: egui::Context,
     output_mode: Arc<AtomicBool>,
     demand: Arc<AtomicU8>,
 ) {
     let mut map: Option<(String, FrameReader)> = None;
     let mut seq = 0;
-    let mut buf = vec![0; RGBA_BYTES];
+    let mut buf = Vec::new();
+    let mut last_output = output_mode.load(Ordering::Relaxed);
     let mut status_at = Instant::now();
     let mut frame_at = status_at;
     let mut fast_until = status_at;
@@ -1954,7 +1955,12 @@ fn worker(
             frame_period(connected, shown, animated || Instant::now() < fast_until)
             && Instant::now() >= frame_at
         {
-            let query = if output_mode.load(Ordering::Relaxed) {
+            let output = output_mode.load(Ordering::Relaxed);
+            if output != last_output {
+                seq = 0;
+                last_output = output;
+            }
+            let query = if output {
                 Request::OutputFrame
             } else {
                 Request::Frame
@@ -1966,17 +1972,14 @@ fn worker(
                             map = FrameReader::open(ep.root(), &id).ok().map(|r| (id, r));
                             seq = 0;
                         }
-                        if let Some((_, reader)) = &map
-                            && let Ok(Some(n)) = reader.read(seq, &mut buf)
-                            && frames
-                                .try_send(PreviewFrame {
-                                    stream,
-                                    pixels: buf.clone().into_boxed_slice(),
-                                })
-                                .is_ok()
-                        {
-                            seq = n;
-                            ctx.request_repaint();
+                        if let Some((_, reader)) = &map {
+                            buf.resize(RGBA_BYTES, 0);
+                            if let Ok(Some(n)) = reader.read(seq, &mut buf)
+                                && frames.offer(PreviewTarget { stream, output }, &mut buf)
+                            {
+                                seq = n;
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 }
@@ -1988,6 +1991,7 @@ fn worker(
         } else if !shown {
             map = None;
             seq = 0;
+            frames.discard();
         }
     }
 }
@@ -2087,26 +2091,19 @@ fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4
 mod tests {
     use super::*;
     #[test]
-    fn full_preview_queue_does_not_hide_control_failure() {
+    fn pending_preview_does_not_hide_control_failure() {
         let (tx, _) = mpsc::sync_channel(4);
         let (out, read) = mpsc::sync_channel(1);
-        let (frames, preview) = mpsc::sync_channel(1);
+        let preview = Arc::new(PreviewMailbox::default());
+        let frames = Arc::clone(&preview);
         let mut app = App::new(tx, read, preview, PathBuf::new(), None);
         app.inflight = true;
-        frames
-            .send(PreviewFrame {
-                stream: 0,
-                pixels: vec![0; RGBA_BYTES].into_boxed_slice(),
-            })
-            .ok()
-            .unwrap();
-        assert!(matches!(
-            frames.try_send(PreviewFrame {
-                stream: 0,
-                pixels: Box::new([])
-            }),
-            Err(mpsc::TrySendError::Full(_))
-        ));
+        let target = PreviewTarget {
+            stream: 0,
+            output: false,
+        };
+        assert!(frames.offer(target, &mut vec![0; RGBA_BYTES]));
+        assert!(frames.offer(target, &mut vec![1; RGBA_BYTES]));
         out.send(Output::DraftResult(Err("配置未保存".into())))
             .ok()
             .unwrap();
@@ -2121,11 +2118,23 @@ mod tests {
     fn reconnect_keeps_the_first_frame_of_the_new_stream() {
         let (tx, _) = mpsc::sync_channel(4);
         let (out, read) = mpsc::sync_channel(4);
-        let (frames, preview) = mpsc::sync_channel(1);
+        let preview = Arc::new(PreviewMailbox::default());
+        let frames = Arc::clone(&preview);
         let mut app = App::new(tx, read, preview, PathBuf::new(), None);
         let ctx = egui::Context::default();
         app.apply_status(state("before", 1));
         app.preview_stream = 1;
+        // Model a new first frame arriving just after the old poll checked for a
+        // status. That poll must not discard it before the next status is read.
+        assert!(frames.offer(
+            PreviewTarget {
+                stream: 2,
+                output: false
+            },
+            &mut vec![0; RGBA_BYTES]
+        ));
+        app.poll(&ctx);
+        assert!(app.texture.is_none());
         out.send(Output::Offline).ok().unwrap();
         out.send(Output::Status {
             state: Box::new(state("after", 1)),
@@ -2133,14 +2142,6 @@ mod tests {
         })
         .ok()
         .unwrap();
-        frames
-            .send(PreviewFrame {
-                stream: 2,
-                pixels: vec![0; RGBA_BYTES].into_boxed_slice(),
-            })
-            .ok()
-            .unwrap();
-
         app.poll(&ctx);
 
         assert!(app.online);
@@ -2184,7 +2185,7 @@ mod tests {
     fn refreshed_state_cannot_rebase_a_pending_draft() {
         let (tx, jobs) = mpsc::sync_channel(4);
         let (out, read) = mpsc::sync_channel(4);
-        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
         let ctx = egui::Context::default();
         app.apply_status(state("first", 7));
         app.draft.display.flip = true;
@@ -2210,7 +2211,7 @@ mod tests {
     fn only_matching_update_receipt_advances_a_draft_with_new_edits() {
         let (tx, jobs) = mpsc::sync_channel(4);
         let (out, read) = mpsc::sync_channel(4);
-        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
         let ctx = egui::Context::default();
         let edit_time = Instant::now() - Duration::from_millis(100);
         app.apply_status(state("first", 7));
@@ -2249,7 +2250,7 @@ mod tests {
     fn restart_with_same_revision_cannot_rebase_a_draft() {
         let (tx, jobs) = mpsc::sync_channel(4);
         let (_, read) = mpsc::sync_channel(1);
-        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
         app.apply_status(state("first", 7));
         app.draft.display.flip = true;
         app.mark_draft_edited(Instant::now() - Duration::from_millis(100));
@@ -2267,7 +2268,7 @@ mod tests {
     fn autostart_requires_a_confirmed_non_demo_backend() {
         let (tx, _) = mpsc::sync_channel(1);
         let (_, read) = mpsc::sync_channel(1);
-        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
         let mut state = state("first", 7);
         app.apply_status(state.clone());
         assert_eq!(app.autostart_setting(), None);
@@ -2351,7 +2352,7 @@ mod tests {
     fn stale_recovery_and_daemon_restart_discard_sensor_pages() {
         let (tx, _) = mpsc::sync_channel(1);
         let (_, read) = mpsc::sync_channel(1);
-        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
         let mut initial = state("first", 7);
         app.apply_status(initial.clone());
         app.sensor_page = Some(vk_core::ipc::SensorPage::from_rows(&[], 0));
@@ -2389,7 +2390,7 @@ mod tests {
         for width in [700.0, 1220.0] {
             let (tx, _) = mpsc::sync_channel(4);
             let (_, rx) = mpsc::sync_channel(4);
-            let mut app = App::new(tx, rx, mpsc::sync_channel(1).1, PathBuf::new(), None);
+            let mut app = App::new(tx, rx, Arc::default(), PathBuf::new(), None);
             app.online = true;
             app.view = View::Themes;
             let ctx = egui::Context::default();
@@ -2424,7 +2425,7 @@ mod tests {
     fn native_views_and_compact_inspector_fit_within_their_viewports() {
         let (tx, _) = mpsc::sync_channel(4);
         let (_, read) = mpsc::sync_channel(4);
-        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
         app.online = true;
         let ctx = egui::Context::default();
         app.texture = Some(ctx.load_texture(

@@ -9,6 +9,7 @@ import math
 import mmap
 import os
 from pathlib import Path
+import platform
 import re
 import socket
 import struct
@@ -25,6 +26,9 @@ FRAME_SIZE = 8 + 960 * 360 * 4
 # Two opaque backgrounds sufficiently far apart that unrelated sensor frames
 # cannot satisfy the wait for either color at (0,0).
 COLORS = ((21, 47, 91), (79, 28, 53))
+SECONDS_RANGE = (1, 7200)
+WARMUP_RANGE = (0, 60)
+EDITS_RANGE = (20, 500)
 
 
 def eventually(check, seconds, pause=.005):
@@ -220,7 +224,8 @@ def sample_processes(processes, seconds):
     peak = {name: stat[1] for name, stat in first.items()}
     peak_total = sum(peak.values())
     samples = 1
-    while time.monotonic() - start < seconds:
+    last = start
+    while last - start < seconds:
         time.sleep(min(.25, max(.001, seconds - (time.monotonic() - start))))
         last, end = read_all()
         peak_total = max(peak_total, sum(v[1] for v in end.values()))
@@ -276,16 +281,218 @@ def bounded_float(s):
     return v
 
 
+def environment(args):
+    return {
+        "context": args.context,
+        "build_profile": args.build_profile,
+        "os_release": platform.release(),
+        "architecture": platform.machine(),
+        "logical_cpus": os.cpu_count() or 1,
+        "display": ("none" if args.daemon_only else "windows"
+                    if WIN else "+".join(name for name, variable in
+                    (("x11", "DISPLAY"), ("wayland", "WAYLAND_DISPLAY")) if os.getenv(variable))),
+        "software_gl": os.getenv("LIBGL_ALWAYS_SOFTWARE", "").lower() in ("true", "1"),
+    }
+
+
+def binary_names(daemon_only, windows):
+    names = ("vk-daemon",) if daemon_only else ("vk-daemon", "vk-studio")
+    return tuple(name + (".exe" if windows else "") for name in names)
+
+
+def binary_hashes(directory, names):
+    return {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in names}
+
+
+def config_digest(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def valid_digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+
+
+def finite(value, field, minimum=0):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < minimum:
+        raise ValueError(f"invalid numeric value: {field}")
+    return value
+
+
+def valid_settings(seconds, warmup, edits):
+    return (
+        type(seconds) in (int, float) and SECONDS_RANGE[0] <= seconds <= SECONDS_RANGE[1]
+        and type(warmup) in (int, float) and WARMUP_RANGE[0] <= warmup <= WARMUP_RANGE[1]
+        and type(edits) is int and EDITS_RANGE[0] <= edits <= EDITS_RANGE[1]
+    )
+
+
+def compare_metadata(before, after):
+    parity = {
+        "settings": ("seconds", "warmup", "edits", "daemon_only"),
+        "environment": ("context", "build_profile", "os_release", "architecture",
+                        "logical_cpus", "display", "software_gl"),
+    }
+    for name, report in (("baseline", before), ("candidate", after)):
+        if not isinstance(report, dict) or report.get("schema") != 2:
+            raise ValueError(f"{name}: expected schema 2; resample using this version of the tool")
+        settings, env = report["settings"], report["environment"]
+        if not isinstance(env["context"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", env["context"]):
+            raise ValueError(f"{name}: resample with the shared --context label for your test setup")
+        if env["build_profile"] not in ("release", "debug"):
+            raise ValueError(f"{name}: resample with --build-profile release or debug")
+        if type(settings["daemon_only"]) is not bool or type(env["software_gl"]) is not bool:
+            raise ValueError(f"{name}: invalid measurement mode")
+        if not valid_settings(settings["seconds"], settings["warmup"], settings["edits"]):
+            raise ValueError(f"{name}: sample seconds, warmup or edit count out of range")
+        if settings["daemon_only"] and "studio_idle" in report:
+            raise ValueError(f"{name}: daemon-only report contains Studio measurements")
+        system = report["platform"]
+        if system not in ("win32", "linux"):
+            raise ValueError(f"{name}: unknown measurement platform")
+        hashes = report["binary_sha256"]
+        if (set(hashes) != set(binary_names(settings["daemon_only"], system == "win32"))
+                or not all(valid_digest(value) for value in hashes.values())):
+            raise ValueError(f"{name}: invalid binary SHA-256 inventory")
+        for field in ("harness_sha256", "workload_config_sha256"):
+            if not valid_digest(report[field]):
+                raise ValueError(f"{name}: invalid {field}")
+    for group, fields in parity.items():
+        for field in fields:
+            if before[group][field] is None or before[group][field] != after[group][field]:
+                raise ValueError(f"different or missing {group}.{field}; resample with the same setup")
+    for field in ("platform", "mode", "cpu_scope", "working_set", "latency_scope",
+                  "latency_poll_ms", "harness_sha256", "workload_config_sha256"):
+        if not before[field] or before[field] != after[field]:
+            raise ValueError(f"different or missing {field}; resample with identical conditions")
+
+
+def comparison_metrics(report):
+    rows = {}
+    phases = ("daemon_idle",) if report["settings"]["daemon_only"] else ("daemon_idle", "studio_idle")
+    for phase in phases:
+        section = report[phase]
+        elapsed = finite(section["actual_seconds"], phase + ".duration", .001)
+        # The sampler rounds recorded wall time to milliseconds. Allow that rounding,
+        # but never compare a partial phase as if the requested window completed.
+        requested = report["settings"]["seconds"]
+        if requested - elapsed > .0005 + 1e-9:
+            raise ValueError(f"{phase}: actual duration {elapsed:g}s is shorter than requested {requested:g}s")
+        samples = section["samples"]
+        if type(samples) is not int or samples < 2:
+            raise ValueError(f"{phase}: invalid resource sample count")
+        rows[phase, "Actual duration (s)"] = elapsed
+        rows[phase, "Resource samples"] = samples
+        if section["logical_cpus"] != report["environment"]["logical_cpus"]:
+            raise ValueError(f"{phase}: processor count does not match the environment")
+        processes = section["per_process"]
+        expected = {"daemon"} if phase == "daemon_idle" else {"daemon", "studio"}
+        if set(processes) != expected:
+            raise ValueError(f"{phase}: missing or unexpected processes")
+        for name, stats in sorted(processes.items()):
+            rows[phase, f"{name} CPU (% of one core)"] = finite(
+                stats["avg_cpu_pct_of_one_core"], f"{phase}.{name}.CPU")
+            rows[phase, f"{name} peak working set (MiB)"] = finite(
+                stats["peak_working_set_bytes"], f"{phase}.{name}.peak") / 1024**2
+        rows[phase, "Combined peak working set (MiB)"] = finite(
+            section["peak_combined_working_set_bytes"], phase + ".combined_peak") / 1024**2
+    latency = report["edit_to_observable_framebuffer"]
+    raw = latency["samples_ms"]
+    if not isinstance(raw, list) or len(raw) != report["settings"]["edits"]:
+        raise ValueError("latency sample count differs from the stated edit count")
+    actual = p95([finite(value, "latency sample") for value in raw])
+    if actual != finite(latency["p95_ms"], "p95"):
+        raise ValueError("recorded p95 disagrees with raw latency samples")
+    rows["IPC edit to shared framebuffer", "p95 (ms)"] = actual
+    return rows
+
+
+def build_comparison(before, after, builds=None):
+    compare_metadata(before, after)
+    old, new = comparison_metrics(before), comparison_metrics(after)
+    pairs = (("Baseline", before), ("Candidate", after))
+    if builds:
+        for (name, report), directory in zip(pairs, builds):
+            hashes = report["binary_sha256"]
+            if binary_hashes(directory, hashes) != hashes:
+                raise ValueError(f"{name}: local binaries do not match the recorded SHA-256 digests")
+    mode = "daemon only; no Studio window" if before["settings"]["daemon_only"] else "daemon with Studio window"
+    env, settings = before["environment"], before["settings"]
+    lines = [
+        "# Mock preview comparison",
+        "",
+        f"Declared setup: `{env['context']}`; {mode}.",
+        f"Build profile: {env['build_profile']}; requested {settings['seconds']:g} s per phase, "
+        f"{settings['warmup']:g} s warm-up, {settings['edits']} edits.",
+        "Recorded conditions match. The label is a same-setup attestation, not proof of host identity.",
+        "One pair of mock runs, not a performance gate. Compare several alternating runs before drawing conclusions.",
+        "",
+        "| Phase | Metric | Baseline | Candidate | Δ candidate − baseline |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+    for (phase, label), a in old.items():
+        b = new[phase, label]
+        if label == "Resource samples":
+            lines.append(f"| {phase} | {label} | {a:d} | {b:d} | {b - a:+d} |")
+        else:
+            lines.append(f"| {phase} | {label} | {a:.3f} | {b:.3f} | {b - a:+.3f} |")
+    lines += ["", "CPU deltas are percentage points. Memory values are sampled peaks.",
+              "Framebuffer p95 excludes user input, Studio painting, USB and the physical panel.", ""]
+    if before["binary_sha256"] == after["binary_sha256"]:
+        lines += ["Both reports identify the same binaries. This is repeatability, not a build change.", ""]
+    lines += ["## Binary SHA-256", "",
+              "Local binaries verified." if builds else "Recorded digests only; local binaries not supplied.", ""]
+    for name, report in pairs:
+        for binary, digest in sorted(report["binary_sha256"].items()):
+            lines.append(f"- {name} `{binary}`: `{digest}`")
+    return "\n".join(lines) + "\n"
+
+
+def compare_main(argv):
+    p = argparse.ArgumentParser(prog="measure_preview.py compare", description="Compare two mock reports.")
+    p.add_argument("baseline", type=Path)
+    p.add_argument("candidate", type=Path)
+    p.add_argument("--before-bin", type=Path, help="verify baseline binaries against the recorded digests")
+    p.add_argument("--after-bin", type=Path, help="verify candidate binaries against the recorded digests")
+    p.add_argument("--output", type=Path, help="save Markdown to a new file")
+    a = p.parse_args(argv)
+    if (a.before_bin is None) != (a.after_bin is None):
+        p.error("provide both --before-bin and --after-bin, or neither")
+    try:
+        before, after = (json.loads(p.read_text(encoding="utf-8")) for p in (a.baseline, a.candidate))
+        report = build_comparison(before, after, (a.before_bin, a.after_bin) if a.before_bin else None)
+        if a.output:
+            with a.output.open("x", encoding="utf-8") as f:
+                f.write(report)
+    except KeyError as err:
+        p.error(f"incomplete report: missing {err}")
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError) as err:
+        p.error(str(err))
+    print(report, end="")
+
+
+def context_label(value):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
+        raise argparse.ArgumentTypeError("use 1 to 80 letters, digits, dashes or underscores")
+    return value
+
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["compare"]:
+        compare_main(sys.argv[2:])
+        return
+    p = argparse.ArgumentParser(
+        description=__doc__, epilog="Compare existing reports with: measure_preview.py compare --help",
+    )
     p.add_argument("--bin", required=True, type=Path, help="built vk-daemon and vk-studio directory")
     p.add_argument("--seconds", type=bounded_float, default=60, help="sample time for each phase")
     p.add_argument("--warmup", type=bounded_float, default=8, help="warm-up time per phase")
     p.add_argument("--edits", type=int, default=40, help="number of timed IPC edits")
     p.add_argument("--daemon-only", action="store_true", help="omit Studio's visible-window sample")
+    p.add_argument("--context", type=context_label, help="same-setup label, required for later comparison")
+    p.add_argument("--build-profile", choices=("release", "debug"), help="build profile, required for comparison")
     p.add_argument("--output", type=Path, help="save JSON to a new file")
     a = p.parse_args()
-    if not (1 <= a.seconds <= 7200 and 0 <= a.warmup <= 60 and 20 <= a.edits <= 500):
+    if not valid_settings(a.seconds, a.warmup, a.edits):
         p.error("seconds range 1–7200, warmup range 0–60, edits range 20–500")
     if not (WIN or sys.platform.startswith("linux")):
         p.error("Windows or Linux required")
@@ -298,8 +505,7 @@ def main():
     if not a.daemon_only and not WIN and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         p.error("Studio mode needs an active graphical desktop (e.g. use xvfb-run on Linux)")
 
-    binaries = [daemon_path] if a.daemon_only else [daemon_path, studio_path]
-    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in binaries}
+    hashes = binary_hashes(a.bin, binary_names(a.daemon_only, WIN))
 
     with tempfile.TemporaryDirectory(prefix="vk-measure-mock-") as local:
         root = Path(local)
@@ -310,9 +516,12 @@ def main():
         control = Control(root, daemon)
         studio = None
         reply = {
-            "schema": 1,
+            "schema": 2,
             "platform": sys.platform,
             "binary_sha256": hashes,
+            "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "environment": environment(a),
+            "settings": {"seconds": a.seconds, "warmup": a.warmup, "edits": a.edits, "daemon_only": a.daemon_only},
             "mode": "isolated demo; no USB or tray; static 1 FPS",
             "cpu_scope": "logical-CPU denominator; see also one-core percentage",
             "working_set": "sampled Windows WS / Linux RSS bytes; summed WS can count shared pages twice",
@@ -330,7 +539,8 @@ def main():
             config = state["config"]
             config["display"].update(fps=1, dirty_check=True, flip=False)
             config["background"].update(path="", effect="off", dim=0)
-            control.edit(state, config)
+            config = control.edit(state, config)["config"]
+            reply["workload_config_sha256"] = config_digest(config)
             time.sleep(a.warmup)
             reply["daemon_idle"] = sample_processes({"daemon": daemon}, a.seconds)
             if not a.daemon_only:

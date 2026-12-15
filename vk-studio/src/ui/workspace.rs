@@ -92,50 +92,47 @@ pub(super) const ACCENTS: [(&str, [u8; 3]); 6] = [
 impl Paint {
     pub(super) fn from(dark: bool, accent: usize) -> Self {
         let c = Color32::from_rgb;
-        let [r, g, b] = ACCENTS[accent.min(5)].1;
+        let accent = c_from_accent(dark, accent);
         if dark {
             Self {
-                canvas: c(17, 22, 29),
-                sidebar: c(28, 34, 43),
-                inspector: c(24, 29, 36),
-                card: c(34, 41, 51),
-                ink: c(232, 237, 244),
-                control: c(41, 49, 61),
-                hover: c(51, 62, 77),
-                muted: c(132, 146, 165),
-                strong: c(67, 80, 100),
-                line: c(48, 57, 70),
-                secondary: c(174, 185, 201),
-                success: c(66, 201, 154),
-                warning: c(240, 178, 78),
-                error: c(255, 104, 120),
-                blue: c(r, g, b),
+                canvas: c(25, 25, 29),
+                sidebar: c(35, 35, 40),
+                inspector: c(32, 32, 37),
+                card: c(42, 42, 48),
+                ink: c(244, 244, 247),
+                control: c(49, 49, 56),
+                hover: c(61, 61, 69),
+                muted: c(177, 177, 187),
+                strong: c(85, 85, 96),
+                line: c(58, 58, 65),
+                secondary: c(203, 203, 213),
+                success: c(104, 221, 169),
+                warning: c(247, 199, 108),
+                error: c(255, 132, 144),
+                blue: accent,
             }
         } else {
             Self {
-                canvas: c(233, 237, 242),
-                sidebar: c(240, 243, 247),
-                inspector: c(249, 250, 252),
+                canvas: c(244, 244, 247),
+                sidebar: c(235, 235, 240),
+                inspector: c(246, 246, 249),
                 card: Color32::WHITE,
-                ink: c(32, 38, 46),
-                control: c(233, 237, 242),
-                hover: c(224, 229, 237),
-                muted: c(104, 116, 131),
-                strong: c(203, 211, 223),
-                line: c(223, 228, 235),
-                secondary: c(85, 95, 110),
-                success: c(39, 141, 104),
-                warning: c(190, 121, 12),
-                error: c(214, 61, 72),
-                blue: c(r, g, b),
+                ink: c(35, 35, 41),
+                control: c(234, 234, 240),
+                hover: c(225, 225, 232),
+                muted: c(83, 83, 97),
+                strong: c(173, 173, 186),
+                line: c(219, 219, 227),
+                secondary: c(73, 73, 86),
+                success: c(21, 111, 75),
+                warning: c(133, 83, 9),
+                error: c(177, 42, 58),
+                blue: accent,
             }
         }
     }
     pub(super) fn tint(self, base: Color32) -> Color32 {
-        let a = base.to_array();
-        let b = self.blue.to_array();
-        let channel = |i: usize| ((u16::from(a[i]) * 88 + u16::from(b[i]) * 12) / 100) as u8;
-        Color32::from_rgb(channel(0), channel(1), channel(2))
+        mix(base, self.blue, 16)
     }
     pub(super) fn panel(self, fill: Color32, padding: i8) -> egui::Frame {
         egui::Frame::new()
@@ -171,17 +168,30 @@ impl Paint {
         ] {
             style.text_styles.insert(key, font);
         }
-        style.spacing.item_spacing = Vec2::new(7., 7.);
-        style.spacing.button_padding = Vec2::new(9., 4.);
+        style.spacing.item_spacing = Vec2::new(8., 8.);
+        style.spacing.button_padding = Vec2::new(10., 4.);
         style.spacing.interact_size.y = 28.;
         style.spacing.slider_width = 102.;
         style.visuals.widgets.noninteractive.fg_stroke.color = self.ink;
         style.visuals.panel_fill = self.canvas;
         style.visuals.window_fill = self.inspector;
         style.visuals.extreme_bg_color = self.canvas;
-        style.visuals.faint_bg_color = self.tint(self.inspector);
+        style.visuals.faint_bg_color = self.inspector;
         style.visuals.selection.bg_fill = self.tint(self.control);
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, self.blue);
+        // Selection foreground is used by text and sliders; use readable ink over the tint.
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, self.ink);
+        style.visuals.hyperlink_color = self.blue;
+        style.visuals.warn_fg_color = self.warning;
+        style.visuals.error_fg_color = self.error;
+        style.visuals.window_corner_radius = CornerRadius::same(12);
+        style.visuals.menu_corner_radius = CornerRadius::same(10);
+        style.visuals.window_stroke = Stroke::new(1.0_f32, self.line);
+        style.visuals.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 5],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(if dark { 112 } else { 38 }),
+        };
         let widgets = &mut style.visuals.widgets;
         for (w, fill, border) in [
             (&mut widgets.inactive, self.control, self.line),
@@ -189,7 +199,7 @@ impl Paint {
             (&mut widgets.active, self.tint(self.hover), self.blue),
             (&mut widgets.open, self.card, self.strong),
         ] {
-            w.corner_radius = CornerRadius::same(6);
+            w.corner_radius = CornerRadius::same(7);
             w.bg_fill = fill;
             w.weak_bg_fill = fill;
             w.bg_stroke = Stroke::new(1.0_f32, border);
@@ -199,6 +209,45 @@ impl Paint {
         ctx.set_style(style);
     }
 }
+// Keep the accent picker’s identity while giving focus indicators enough contrast on each theme.
+fn c_from_accent(dark: bool, index: usize) -> Color32 {
+    let [r, g, b] = ACCENTS[index.min(ACCENTS.len() - 1)].1;
+    let accent = Color32::from_rgb(r, g, b);
+    if dark {
+        mix(accent, Color32::WHITE, 28)
+    } else {
+        mix(accent, Color32::BLACK, 27)
+    }
+}
+
+fn mix(base: Color32, color: Color32, percent: u16) -> Color32 {
+    let a = base.to_array();
+    let b = color.to_array();
+    let channel =
+        |i: usize| ((u16::from(a[i]) * (100 - percent) + u16::from(b[i]) * percent) / 100) as u8;
+    Color32::from_rgb(channel(0), channel(1), channel(2))
+}
+
+// A short solid mark conveys selection independently of both the fill and the full focus ring.
+pub(super) fn selection_mark(painter: &egui::Painter, rect: egui::Rect, paint: Paint) {
+    let mark = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 6., rect.center().y),
+        egui::vec2(3., 13.),
+    );
+    painter.rect_filled(mark, 1, paint.blue);
+}
+
+pub(super) fn focus_ring(ui: &egui::Ui, response: &egui::Response, paint: Paint, radius: u8) {
+    if response.has_focus() && response.enabled() {
+        ui.painter().rect_stroke(
+            response.rect,
+            radius,
+            Stroke::new(2.0_f32, paint.blue),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 pub(super) fn eyebrow(text: &str, paint: Paint) -> RichText {
     RichText::new(text).size(11.).color(paint.muted)
 }
@@ -208,13 +257,15 @@ pub(super) fn active(
     paint: Paint,
 ) -> egui::Button<'static> {
     let text = RichText::new(text.into()).strong();
+    let button = egui::Button::new(text)
+        .frame_when_inactive(selected)
+        .corner_radius(7);
     if selected {
-        egui::Button::new(text.color(paint.ink))
+        button
             .fill(paint.tint(paint.card))
-            .stroke(Stroke::new(1.0_f32, paint.strong))
-            .corner_radius(6)
+            .stroke(Stroke::new(1.0_f32, paint.blue))
     } else {
-        egui::Button::new(text).frame(false)
+        button
     }
 }
 pub(super) fn dot(ui: &mut egui::Ui, color: Color32) {
@@ -341,31 +392,22 @@ pub(super) fn nav(
     if selected || resp.hovered() {
         p.rect_filled(
             r,
-            6.,
+            8,
             if selected {
-                paint.tint(paint.strong)
+                paint.tint(paint.card)
             } else {
                 paint.control
             },
         );
     }
     if selected {
-        p.rect_filled(
-            egui::Rect::from_center_size(
-                egui::pos2(r.left() + 1.5, r.center().y),
-                egui::vec2(3., 18.),
-            ),
-            2.,
-            paint.blue,
-        );
-    }
-    if resp.has_focus() {
         p.rect_stroke(
             r,
-            6.,
-            Stroke::new(1.0_f32, paint.blue),
+            8,
+            Stroke::new(1.0_f32, paint.line),
             egui::StrokeKind::Inside,
         );
+        selection_mark(&p, r, paint);
     }
     icon(
         &p,
@@ -384,6 +426,7 @@ pub(super) fn nav(
         FontId::proportional(14.),
         paint.ink,
     );
+    focus_ring(ui, &resp, paint, 8);
     resp
 }
 pub(super) fn workbench(p: &egui::Painter, r: egui::Rect, paint: Paint) {
@@ -399,7 +442,7 @@ pub(super) fn workbench(p: &egui::Painter, r: egui::Rect, paint: Paint) {
     while y < clip.bottom() {
         let mut x = x0;
         while x < clip.right() {
-            p.circle_filled(egui::pos2(x, y), 0.65, paint.strong);
+            p.circle_filled(egui::pos2(x, y), 0.6, paint.line);
             x += step;
         }
         y += step;
@@ -436,6 +479,51 @@ pub(super) fn bezel(p: &egui::Painter, screen: egui::Rect, scale: f32) {
 mod tests {
     use super::*;
     use vk_core::config::SensorSource;
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        fn luminance(c: Color32) -> f64 {
+            let linear = |n: u8| {
+                let s = f64::from(n) / 255.;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+        }
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn graphite_themes_keep_text_and_focus_distinguishable_for_all_accents() {
+        for dark in [false, true] {
+            for accent in 0..ACCENTS.len() {
+                let p = Paint::from(dark, accent);
+                for bg in [
+                    p.card,
+                    p.control,
+                    p.hover,
+                    p.tint(p.card),
+                    p.tint(p.control),
+                ] {
+                    for text in [p.ink, p.secondary, p.muted] {
+                        assert!(
+                            contrast(text, bg) >= 4.5,
+                            "dark={dark} accent={accent} {text:?} {bg:?}"
+                        );
+                    }
+                    assert!(
+                        contrast(p.blue, bg) >= 3.,
+                        "dark={dark} accent={accent} {bg:?}"
+                    );
+                }
+                let thumb = if dark { p.canvas } else { Color32::WHITE };
+                assert!(contrast(p.blue, thumb) >= 3., "dark={dark} accent={accent}");
+            }
+        }
+    }
 
     #[test]
     fn zoom_preserves_canvas_pixels_across_scaling() {

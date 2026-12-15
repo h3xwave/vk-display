@@ -65,8 +65,8 @@ jobs:
         timeout-minutes: 2
         run: python evidence/mock_e2e.py --bin "${{ env.VK_TEST_BIN }}" --portable
 
-      - name: Verify preview-metric calculations
-        run: python -B -m unittest discover -s evidence -p test_measure_preview.py
+      - name: Verify preview calculations and evidence comparison
+        run: python -B -m unittest discover -s evidence -p 'test_*preview.py'
 
       - name: Sample Windows mock daemon and framebuffer latency
         if: runner.os == 'Windows'
@@ -124,12 +124,19 @@ jobs:
               target/release/vk-daemon target/release/vk-studio
           ) > "$evidence/environment.txt"
           # Use the candidate measurement harness for both binaries on the same runner.
-          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin "$baseline/build/release" --seconds 2 --warmup 2 --edits 20 --output "$evidence/rc2.json"
-          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin target/release --seconds 2 --warmup 2 --edits 20 --output "$evidence/candidate.json"
-          echo 'status=complete' >> "$GITHUB_OUTPUT"
+          sample=(--seconds 2 --warmup 2 --edits 20 --context ci-linux-rc2 --build-profile release)
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin "$baseline/build/release" "${sample[@]}" --output "$evidence/rc2.json"
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin target/release "${sample[@]}" --output "$evidence/candidate.json"
+          if python3 evidence/measure_preview.py compare "$evidence/rc2.json" "$evidence/candidate.json" \
+            --before-bin "$baseline/build/release" --after-bin target/release --output "$evidence/comparison.md"; then
+            echo 'status=complete' >> "$GITHUB_OUTPUT"
+          else
+            echo 'status=not_compared' >> "$GITHUB_OUTPUT"
+            echo '::warning::Mock samples were collected but not compared. See the comparison error above.'
+          fi
       - name: Keep native mock baseline and candidate measurements
         id: mock_baseline_artifact
-        if: steps.mock_baseline.outputs.status == 'complete'
+        if: steps.mock_baseline.outputs.status == 'complete' || steps.mock_baseline.outputs.status == 'not_compared'
         continue-on-error: true
         uses: actions/upload-artifact@v7.0.0
         with:
@@ -145,7 +152,9 @@ jobs:
           ARTIFACT_OUTCOME: ${{ steps.mock_baseline_artifact.outcome }}
         run: |
           case "$COMPARISON_STATUS:$COMPARISON_OUTCOME:$ARTIFACT_OUTCOME" in
-            complete:success:success) echo 'RC2 comparison: completed. Download the comparison artifact for both JSON samples and runner details.' ;;
+            complete:success:success) echo 'RC2 comparison: completed. Download comparison.md, both JSON samples and runner details from the comparison artifact.' ;;
+            not_compared:success:success) echo 'RC2 comparison: samples collected but not compared. The artifact contains both JSON reports; see step logs for the reason.' ;;
+            not_compared:success:*) echo 'RC2 comparison: samples collected but not compared, and the artifact could not be retained.' ;;
             complete:success:*) echo 'RC2 comparison: sampling completed, but the comparison artifact could not be retained.' ;;
             unavailable:success:*) echo 'RC2 comparison: not run; pinned baseline could not be fetched.' ;;
             *) echo 'RC2 comparison: failed or did not run; see step logs.' ;;
