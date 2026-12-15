@@ -53,7 +53,12 @@ pub fn encode(src: &[u8], dst: &mut [u8], rotation: Rotation) -> Result<(), &'st
         let at = (sy * WIDTH + sx) * 4;
         [src[at] as i32, src[at + 1] as i32, src[at + 2] as i32]
     };
-    for (i, pair) in dst[8..8 + PIXEL_BYTES].chunks_exact_mut(4).enumerate() {
+    for (i, pair) in dst[8..8 + PIXEL_BYTES]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let x = (2 * i) % WIRE_WIDTH;
         let y = (2 * i) / WIRE_WIDTH;
         pair.copy_from_slice(&uyvy(rgb(x, y), rgb(x + 1, y)));

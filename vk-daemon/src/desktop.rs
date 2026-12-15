@@ -1,14 +1,16 @@
+use crate::preset_menu::PresetMenu;
 use std::{
     cell::RefCell,
     env, io,
     mem::{size_of, zeroed},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Stdio},
     ptr::{null, null_mut},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
+use vk_core::config::Preset;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
@@ -22,7 +24,8 @@ use windows_sys::Win32::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         },
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::*,
     },
@@ -40,18 +43,29 @@ pub enum Event {
     Wake,
     Pause,
     Reconnect,
-    Preset(usize),
+    Preset { shown: Arc<[Preset]>, index: usize },
     Quit,
     SessionEnd(mpsc::SyncSender<()>),
 }
 pub struct Desktop {
     pub events: mpsc::Receiver<Event>,
-    state: mpsc::SyncSender<Vec<String>>,
+    pub presets: Arc<PresetMenu>,
     hwnd: usize,
 }
 impl Desktop {
-    pub fn presets(&self, list: Vec<String>) {
-        let _ = self.state.try_send(list);
+    pub fn stale_menu(&self) {
+        let mut n: NOTIFYICONDATAW = unsafe { zeroed() };
+        n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        n.hWnd = self.hwnd as HWND;
+        n.uID = 1;
+        n.uFlags = NIF_INFO;
+        let hint = w("预设已更新，未切换布局。请重新打开托盘菜单。");
+        n.szInfo[..hint.len()].copy_from_slice(&hint);
+        let title = w("VK Display");
+        n.szInfoTitle[..title.len()].copy_from_slice(&title);
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &n);
+        }
     }
 }
 impl Drop for Desktop {
@@ -66,8 +80,7 @@ impl Drop for Desktop {
 struct Local {
     out: mpsc::Sender<Event>,
     cfg: PathBuf,
-    rx: mpsc::Receiver<Vec<String>>,
-    names: Vec<String>,
+    presets: Arc<PresetMenu>,
     tray: bool,
 }
 // Only the Win32 UI thread changes awareness. The daemon's sensor, USB and
@@ -93,9 +106,11 @@ fn enable_ui_thread_dpi() {
     }
 }
 
-pub fn start(tray: bool, cfg: PathBuf, _usb: bool) -> Desktop {
+pub fn start(tray: bool, cfg: PathBuf, initial: &[Preset]) -> Desktop {
     let (out, events) = mpsc::channel();
-    let (state, rx) = mpsc::sync_channel(1);
+    let presets = Arc::new(PresetMenu::default());
+    presets.publish(initial);
+    let first = presets.clone();
     let (ready, await_ready) = mpsc::sync_channel(1);
     let _ = thread::Builder::new()
         .name("vk-tray".into())
@@ -104,8 +119,7 @@ pub fn start(tray: bool, cfg: PathBuf, _usb: bool) -> Desktop {
             let data = RefCell::new(Local {
                 out,
                 cfg,
-                rx,
-                names: vec![],
+                presets: first,
                 tray,
             });
             let class = w("VKDisplayDaemonMsgV2");
@@ -161,7 +175,7 @@ pub fn start(tray: bool, cfg: PathBuf, _usb: bool) -> Desktop {
         .unwrap_or_default();
     Desktop {
         events,
-        state,
+        presets,
         hwnd,
     }
 }
@@ -244,10 +258,10 @@ fn open(d: &mut Local, id: usize) {
             }
         }
         ID_LOG => {
-            if let Ok(root) = win_root() {
-                if let Some(dir) = d.cfg.parent() {
-                    let _ = Command::new(root.join("explorer.exe")).arg(dir).spawn();
-                }
+            if let Ok(root) = win_root()
+                && let Some(dir) = d.cfg.parent()
+            {
+                let _ = Command::new(root.join("explorer.exe")).arg(dir).spawn();
             }
         }
         ID_PAUSE => {
@@ -259,16 +273,11 @@ fn open(d: &mut Local, id: usize) {
         ID_EXIT => {
             let _ = d.out.send(Event::Quit);
         }
-        n if n >= ID_PRESET && n - ID_PRESET < d.names.len() => {
-            let _ = d.out.send(Event::Preset(n - ID_PRESET));
-        }
         _ => {}
     }
 }
 fn show_menu(h: HWND, data: &mut Local) {
-    while let Ok(list) = data.rx.try_recv() {
-        data.names = list;
-    }
+    let shown = data.presets.snapshot();
     let mut pos = POINT::default();
     if unsafe { GetCursorPos(&mut pos) } == 0 {
         return;
@@ -295,14 +304,14 @@ fn show_menu(h: HWND, data: &mut Local) {
     };
     item(menu, ID_OPEN, "打开设置");
     item(menu, ID_MONITOR, "输出监视窗");
-    let submenu = if !data.names.is_empty() {
+    let submenu = if !shown.is_empty() {
         unsafe { CreatePopupMenu() }
     } else {
         null_mut()
     };
     if !submenu.is_null() {
-        for (i, s) in data.names.iter().enumerate() {
-            item(submenu, ID_PRESET + i, s);
+        for (i, preset) in shown.iter().enumerate() {
+            item(submenu, ID_PRESET + i, &preset.name);
         }
         if unsafe {
             AppendMenuW(menu, MF_POPUP, submenu as usize, w("切换布局预设").as_ptr())
@@ -335,7 +344,12 @@ fn show_menu(h: HWND, data: &mut Local) {
         DestroyMenu(menu);
         PostMessageW(h, WM_NULL, 0, 0);
     }
-    if selected > 0 {
+    if selected >= ID_PRESET as i32 {
+        let _ = data.out.send(Event::Preset {
+            shown,
+            index: selected as usize - ID_PRESET,
+        });
+    } else if selected > 0 {
         open(data, selected as usize);
     }
 }
@@ -378,62 +392,148 @@ fn task_name(config: &Path) -> io::Result<String> {
         });
     Ok(format!("VKDisplay-{v:016x}"))
 }
-fn scheduler(args: &[&str]) -> io::Result<Output> {
-    Command::new(win_root()?.join("System32").join("schtasks.exe"))
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+// Ask the local scheduler for this exact task. An inaccessible folder,
+// denied query or unavailable service is never equivalent to "off".
+fn query_task(name: &str, exe: &str, args: &str) -> Result<bool, &'static str> {
+    use windows::{
+        Win32::{
+            Foundation::ERROR_FILE_NOT_FOUND,
+            System::{
+                Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                    CoUninitialize,
+                },
+                TaskScheduler::{IExecAction, ITaskService, TaskScheduler},
+                Variant::VARIANT,
+            },
+        },
+        core::{BSTR, HRESULT, Interface},
+    };
+    // This disposable worker initializes its own COM apartment. Drop all
+    // interfaces before balancing successful initialization (including S_FALSE).
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
+        .map_err(|_| "unavailable")?;
+    let result = (|| -> windows::core::Result<Result<bool, &'static str>> {
+        unsafe {
+            let service: ITaskService =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            let empty = VARIANT::default();
+            service.Connect(&empty, &empty, &empty, &empty)?;
+            let root = service.GetFolder(&BSTR::from("\\"))?;
+            match root.GetTask(&BSTR::from(name)) {
+                Ok(task) => {
+                    // Never remove a same-name task that belongs to a different
+                    // binary, configuration, or screen mode. The OS does not
+                    // supply an atomic compare-and-delete: recheck before use.
+                    let actions = task.Definition()?.Actions()?;
+                    let mut count = 0;
+                    actions.Count(&mut count)?;
+                    if count != 1 {
+                        return Ok(Err("foreign"));
+                    }
+                    let Ok(action) = actions.get_Item(1)?.cast::<IExecAction>() else {
+                        return Ok(Err("foreign"));
+                    };
+                    let mut path = BSTR::new();
+                    let mut arguments = BSTR::new();
+                    action.Path(&mut path)?;
+                    action.Arguments(&mut arguments)?;
+                    if !crate::startup::owns_action(
+                        exe,
+                        args,
+                        &path.to_string(),
+                        &arguments.to_string(),
+                    ) {
+                        return Ok(Err("foreign"));
+                    }
+                    if !task.Enabled()?.as_bool() {
+                        return Ok(Err("disabled"));
+                    }
+                    Ok(Ok(true))
+                }
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => Ok(Ok(false)),
+                Err(e) => Err(e),
+            }
+        }
+    })();
+    unsafe { CoUninitialize() };
+    result.map_err(|_| "access")?
 }
-pub fn autostart_status(config: &Path) -> io::Result<bool> {
-    let name = task_name(config)?;
-    Ok(scheduler(&["/query", "/tn", &name])?.status.success())
+
+pub struct LoginTask {
+    path: PathBuf,
+    usb: bool,
 }
-pub fn set_autostart(config: &Path, usb: bool, enable: bool) -> io::Result<()> {
-    let name = task_name(config)?;
-    let out = if enable {
-        let exe = env::current_exe()?;
-        let cfg = std::path::absolute(config)?;
-        let exe = exe
-            .to_str()
-            .ok_or_else(|| io::Error::other("不支持的 exe 路径"))?;
-        let cfg = cfg
-            .to_str()
-            .ok_or_else(|| io::Error::other("不支持的配置路径"))?;
+
+impl LoginTask {
+    pub fn new(config: &Path, usb: bool) -> Self {
+        Self {
+            path: config.to_owned(),
+            usb,
+        }
+    }
+
+    fn action(&self) -> Result<(String, String), &'static str> {
+        let exe = env::current_exe().map_err(|_| "unavailable")?;
+        let cfg = std::path::absolute(&self.path).map_err(|_| "unavailable")?;
+        let exe = exe.to_str().ok_or("unavailable")?;
+        let cfg = cfg.to_str().ok_or("unavailable")?;
         if [exe, cfg]
             .iter()
             .any(|p| p.contains(['"', '\n', '\r']) || p.starts_with("\\\\"))
         {
-            return Err(io::Error::other("不支持的任务路径"));
+            return Err("unavailable");
         }
-        let act = format!(
-            "\"{exe}\" serve --config \"{cfg}\"{}",
-            if usb { " --usb" } else { "" }
-        );
-        let user = env::var("USERNAME").map_err(io::Error::other)?;
-        let domain = env::var("USERDOMAIN").unwrap_or_default();
-        let user = if domain.is_empty() {
-            user
-        } else {
-            format!("{domain}\\{user}")
-        };
-        // Interactive user only. Never elevates privilege or stores passwords.
-        scheduler(&[
-            "/create", "/sc", "onlogon", "/tn", &name, "/tr", &act, "/ru", &user, "/it", "/rl",
-            "LIMITED", "/f",
-        ])?
-    } else {
-        if !autostart_status(config)? {
-            return Ok(());
-        }
-        scheduler(&["/delete", "/tn", &name, "/f"])?
-    };
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "Windows 拒绝注册或注销任务（{}）",
-            out.status
-        )));
+        Ok((
+            exe.to_owned(),
+            format!(
+                "serve --config \"{cfg}\"{}",
+                if self.usb { " --usb" } else { "" }
+            ),
+        ))
     }
-    Ok(())
+}
+
+impl crate::startup::Scheduler for LoginTask {
+    fn read(&self) -> Result<bool, &'static str> {
+        let name = task_name(&self.path).map_err(|_| "unavailable")?;
+        let (exe, args) = self.action()?;
+        query_task(&name, &exe, &args)
+    }
+
+    fn command(&self, enable: bool) -> Result<Command, &'static str> {
+        let name = task_name(&self.path).map_err(|_| "unavailable")?;
+        let mut cmd = Command::new(
+            win_root()
+                .map_err(|_| "unavailable")?
+                .join("System32")
+                .join("schtasks.exe"),
+        );
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if enable {
+            let (exe, args) = self.action()?;
+            let act = format!("\"{exe}\" {args}");
+            let user = env::var("USERNAME").map_err(|_| "unavailable")?;
+            let domain = env::var("USERDOMAIN").unwrap_or_default();
+            let user = if domain.is_empty() {
+                user
+            } else {
+                format!("{domain}\\{user}")
+            };
+            // No /f on create: never silently overwrite a task that appeared after the query.
+            cmd.args([
+                "/create", "/sc", "onlogon", "/tn", &name, "/tr", &act, "/ru", &user, "/it", "/rl",
+                "LIMITED",
+            ]);
+        } else {
+            cmd.args(["/delete", "/tn", &name, "/f"]);
+        }
+        Ok(cmd)
+    }
 }
 
 #[cfg(test)]
@@ -447,7 +547,7 @@ mod dpi_tests {
     // registration, USB access or system setting is needed.
     #[test]
     fn hidden_tray_owner_is_per_monitor_v2() {
-        let desktop = start(false, PathBuf::new(), false);
+        let desktop = start(false, PathBuf::new(), &[]);
         assert_ne!(desktop.hwnd, 0, "could not create the hidden tray owner");
         unsafe {
             let context = GetWindowDpiAwarenessContext(desktop.hwnd as HWND);

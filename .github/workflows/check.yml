@@ -3,6 +3,22 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  msrv:
+    name: Rust 1.88 minimum on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+      - run: cargo check --locked --workspace --all-targets
+
   checks:
     strategy:
       fail-fast: false
@@ -75,7 +91,8 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/release --portable --gui --evidence "${{ runner.temp }}/vk-studio-evidence"
-      - name: Sample pinned RC2 baseline on the same runner when available
+      - name: Compare native mock Studio with pinned RC2
+        id: mock_baseline
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/master'
         timeout-minutes: 12
         continue-on-error: true
@@ -84,15 +101,56 @@ jobs:
         run: |
           set -euo pipefail
           baseline_commit=c849474de40ee522725b82e54df3694b2b0ded38fc62d3655734390b97a50fd9
-          if ! git cat-file -e "$baseline_commit^{commit}"; then
-            echo 'Pinned RC2 baseline is outside this checkout; skipping comparison.'
-            exit 0
+          if ! git cat-file -e "$baseline_commit^{commit}" 2>/dev/null; then
+            if ! git fetch --no-tags --depth=1 origin "$baseline_commit"; then
+              echo 'status=unavailable' >> "$GITHUB_OUTPUT"
+              echo '::warning::Could not fetch the pinned RC2 baseline; no comparison was run.'
+              exit 0
+            fi
           fi
+          test "$(git rev-parse --verify "$baseline_commit^{commit}")" = "$baseline_commit"
           baseline=$(mktemp -d "$RUNNER_TEMP/vk-rc2.XXXXXX")
           trap 'rm -rf -- "$baseline"' EXIT
+          evidence="$RUNNER_TEMP/vk-rc2-comparison"
+          mkdir -p "$evidence"
           git archive "$baseline_commit" | tar -xf - -C "$baseline"
           VK_BUILD_COMMIT="$baseline_commit" CARGO_TARGET_DIR="$baseline/build" cargo build --manifest-path "$baseline/Cargo.toml" --locked --workspace --release
-          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin "$baseline/build/release" --seconds 2 --warmup 2 --edits 20
+          (
+            printf 'baseline_commit=%s\ncandidate_commit=%s\n' "$baseline_commit" "$GITHUB_SHA"
+            printf 'runner_os=%s\nrunner_arch=%s\nsoftware_rendering=%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$LIBGL_ALWAYS_SOFTWARE"
+            uname -srmo
+            rustc --version --verbose
+            sha256sum "$baseline/build/release/vk-daemon" "$baseline/build/release/vk-studio" \
+              target/release/vk-daemon target/release/vk-studio
+          ) > "$evidence/environment.txt"
+          # Use the candidate measurement harness for both binaries on the same runner.
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin "$baseline/build/release" --seconds 2 --warmup 2 --edits 20 --output "$evidence/rc2.json"
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin target/release --seconds 2 --warmup 2 --edits 20 --output "$evidence/candidate.json"
+          echo 'status=complete' >> "$GITHUB_OUTPUT"
+      - name: Keep native mock baseline and candidate measurements
+        id: mock_baseline_artifact
+        if: steps.mock_baseline.outputs.status == 'complete'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7.0.0
+        with:
+          name: vk-studio-native-mock-comparison
+          path: ${{ runner.temp }}/vk-rc2-comparison/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Report comparison outcome (informational)
+        if: ${{ always() && runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        env:
+          COMPARISON_STATUS: ${{ steps.mock_baseline.outputs.status }}
+          COMPARISON_OUTCOME: ${{ steps.mock_baseline.outcome }}
+          ARTIFACT_OUTCOME: ${{ steps.mock_baseline_artifact.outcome }}
+        run: |
+          case "$COMPARISON_STATUS:$COMPARISON_OUTCOME:$ARTIFACT_OUTCOME" in
+            complete:success:success) echo 'RC2 comparison: completed. Download the comparison artifact for both JSON samples and runner details.' ;;
+            complete:success:*) echo 'RC2 comparison: sampling completed, but the comparison artifact could not be retained.' ;;
+            unavailable:success:*) echo 'RC2 comparison: not run; pinned baseline could not be fetched.' ;;
+            *) echo 'RC2 comparison: failed or did not run; see step logs.' ;;
+          esac >> "$GITHUB_STEP_SUMMARY"
+          echo 'These shared-runner samples are diagnostic only, not a release performance gate.' >> "$GITHUB_STEP_SUMMARY"
       - name: Sample native mock Studio and framebuffer latency
         if: runner.os == 'Linux'
         timeout-minutes: 2

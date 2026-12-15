@@ -1,7 +1,10 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![deny(unsafe_op_in_unsafe_fn)]
+#[cfg(any(windows, test))]
+mod preset_menu;
 mod sensors;
 mod service;
+mod startup;
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("vk-display supports Windows and Linux simulation");
 #[cfg(any(windows, test))]

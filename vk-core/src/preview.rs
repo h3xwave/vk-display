@@ -16,7 +16,7 @@ pub fn test_chart(out: &mut [u8]) -> Result<(), &'static str> {
         [48, 87, 230],
         [12, 16, 25],
     ];
-    for (i, p) in out.chunks_exact_mut(4).enumerate() {
+    for (i, p) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (i % WIDTH, i / WIDTH);
         let rgb = if y < 225 {
             bars[x * 8 / WIDTH]
@@ -70,10 +70,12 @@ pub fn write_bmp(mut w: impl Write, rgba: &[u8]) -> io::Result<()> {
     w.write_all(&h)?;
     let mut row = [0u8; STRIDE];
     for y in (0..HEIGHT).rev() {
-        for (dst, px) in row[..WIDTH * 3]
-            .chunks_exact_mut(3)
-            .zip(rgba[y * WIDTH * 4..(y + 1) * WIDTH * 4].chunks_exact(4))
-        {
+        for (dst, px) in row[..WIDTH * 3].as_chunks_mut::<3>().0.iter_mut().zip(
+            rgba[y * WIDTH * 4..(y + 1) * WIDTH * 4]
+                .as_chunks::<4>()
+                .0
+                .iter(),
+        ) {
             dst.copy_from_slice(&[px[2], px[1], px[0]]);
         }
         w.write_all(&row)?;

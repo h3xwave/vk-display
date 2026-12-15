@@ -18,6 +18,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use vk_core::ipc::AutostartTarget;
 use vk_core::{
     HEIGHT, RGBA_BYTES, WIDTH,
     config::{Card, Config, Effect, Metric, Preset, SensorSource, layout},
@@ -27,18 +29,45 @@ use vk_core::{
 use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
 enum Job {
     Request(Request),
+    DraftUpdate(Request),
     WakePreview,
     RestartMock { instance: String, demo: bool },
 }
 enum Output {
-    Status(Box<State>),
+    Status { state: Box<State>, stream: u64 },
     Sensors(vk_core::ipc::SensorPage),
     Ack(Box<State>),
-    Frame(Box<[u8]>),
+    DraftResult(Result<Box<State>, String>),
     Bad(String),
     Offline,
-    Retry,
 }
+struct PreviewFrame {
+    stream: u64,
+    pixels: Box<[u8]>,
+}
+
+/// The backend state from which the local draft was actually derived.
+#[derive(Debug, PartialEq, Eq)]
+enum DraftBase {
+    Unloaded,
+    Known { instance: String, revision: u64 },
+}
+impl DraftBase {
+    fn from_state(state: Option<&State>) -> Self {
+        match state {
+            Some(s) => Self::Known {
+                instance: s.instance.clone(),
+                revision: s.revision,
+            },
+            None => Self::Unloaded,
+        }
+    }
+
+    fn matches(&self, state: &State) -> bool {
+        matches!(self, Self::Known { instance, revision } if instance == &state.instance && *revision == state.revision)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Inspector {
     Card,
@@ -78,9 +107,11 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>, monitor: bool) -> eframe::Re
             ctx.egui_ctx.set_fonts(defs);
             let (tx, rx) = mpsc::sync_channel(12);
             let (out, read) = mpsc::sync_channel(4);
+            // A slow preview may drop frames, but must not block delivery of IPC results.
+            let (frames, preview) = mpsc::sync_channel(1);
             let notify = ctx.egui_ctx.clone();
             let p = cfg.clone();
-            let mut app = App::new(tx, read, cfg, smoke);
+            let mut app = App::new(tx, read, preview, cfg, smoke);
             app.monitor = monitor;
             app.clean = monitor;
             app.output_mode.store(monitor, Ordering::Relaxed);
@@ -91,14 +122,23 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>, monitor: bool) -> eframe::Re
             Paint::from(dark, app.accent).apply(&ctx.egui_ctx, dark);
             thread::Builder::new()
                 .name("vk-studio-ipc".into())
-                .spawn(move || worker(p, rx, out, notify, mode, demand))?;
+                .spawn(move || worker(p, rx, out, frames, notify, mode, demand))?;
             Ok(Box::new(app))
         }),
     )
 }
+#[cfg(windows)]
+#[derive(Clone)]
+struct AutostartConfirmation {
+    target: AutostartTarget,
+    enable: bool,
+}
+
 struct App {
     tx: mpsc::SyncSender<Job>,
     read: mpsc::Receiver<Output>,
+    preview: mpsc::Receiver<PreviewFrame>,
+    preview_stream: u64,
     path: PathBuf,
     state: Option<State>,
     draft: Config,
@@ -130,6 +170,8 @@ struct App {
     name: String,
     error: Option<String>,
     pending_since: Option<Instant>,
+    draft_base: Option<DraftBase>,
+    draft_error: Option<String>,
     inflight: bool,
     online: bool,
     save_next: bool,
@@ -137,7 +179,8 @@ struct App {
     screenshot_sent: bool,
     smoke_page: usize,
     smoke_revision: Option<(u64, u64)>,
-    confirm_start: bool,
+    #[cfg(windows)]
+    confirm_start: Option<AutostartConfirmation>,
     descriptor_help: bool,
     wallpaper: Option<(String, TextureHandle)>,
     crop_start: Option<egui::Pos2>,
@@ -148,6 +191,7 @@ impl App {
     fn new(
         tx: mpsc::SyncSender<Job>,
         read: mpsc::Receiver<Output>,
+        preview: mpsc::Receiver<PreviewFrame>,
         cfg: PathBuf,
         smoke: Option<PathBuf>,
     ) -> Self {
@@ -155,6 +199,8 @@ impl App {
         Self {
             tx,
             read,
+            preview,
+            preview_stream: 0,
             path: cfg,
             state: None,
             draft: Config::default(),
@@ -193,6 +239,8 @@ impl App {
             name: String::new(),
             error: None,
             pending_since: None,
+            draft_base: None,
+            draft_error: None,
             inflight: false,
             online: false,
             save_next: false,
@@ -200,7 +248,8 @@ impl App {
             screenshot_sent: false,
             smoke_page: 0,
             smoke_revision: None,
-            confirm_start: false,
+            #[cfg(windows)]
+            confirm_start: None,
             descriptor_help: false,
             wallpaper: None,
             crop_start: None,
@@ -217,6 +266,9 @@ impl App {
         }
     }
     fn poll(&mut self, ctx: &egui::Context) {
+        // Status for a stream is queued before its first frame. Take the frame
+        // first, then drain control messages, so reconnect cannot lose a newer frame.
+        let frame = self.preview.try_recv().ok();
         while let Ok(r) = self.read.try_recv() {
             match r {
                 Output::Sensors(v) => {
@@ -225,93 +277,138 @@ impl App {
                         self.sensor_page = Some(v);
                     }
                 }
-                Output::Status(s) => {
-                    if !self.inflight && self.pending_since.is_none() {
-                        if self
-                            .state
-                            .as_ref()
-                            .is_none_or(|old| old.instance != s.instance)
-                            || Visual::of(&self.draft) != Visual::of(&s.config)
-                        {
-                            self.history = History::default();
-                            self.selected_theme = None;
-                        }
-                        self.draft = s.config.clone();
+                Output::Status { state, stream } => {
+                    if stream != self.preview_stream {
+                        self.texture = None;
+                        self.preview_stream = stream;
                     }
-                    self.state = Some(*s);
-                    self.online = true;
+                    self.apply_status(*state);
                 }
+
                 Output::Ack(s) => {
-                    self.inflight = false;
-                    self.online = true;
-                    if self.pending_since.is_none() {
-                        self.draft = s.config.clone();
-                    }
-                    self.state = Some(*s);
+                    self.apply_status(*s);
                     self.error = None;
                 }
-                Output::Bad(e) => {
-                    self.inflight = false;
-                    self.error = Some(e);
-                }
+                Output::DraftResult(result) => self.apply_draft_result(result),
+                Output::Bad(e) => self.error = Some(e),
                 Output::Offline => {
                     self.online = false;
                     self.sensor_page = None;
                     self.sensor_refresh = None;
-                    self.inflight = false;
                     self.texture = None;
                 }
-                Output::Retry => {
-                    self.inflight = false;
-                    self.pending_since = Some(Instant::now());
-                }
-                Output::Frame(p) => {
-                    let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &p);
-                    const FILTER: TextureOptions = TextureOptions {
-                        minification: egui::TextureFilter::Linear,
-                        ..TextureOptions::NEAREST
-                    };
-                    if let Some(t) = &mut self.texture {
-                        t.set(image, FILTER);
-                    } else {
-                        self.texture = Some(ctx.load_texture("daemon_rgba", image, FILTER));
-                    }
-                }
+            }
+        }
+        if let Some(frame) = frame.filter(|p| self.online && p.stream == self.preview_stream) {
+            let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &frame.pixels);
+            const FILTER: TextureOptions = TextureOptions {
+                minification: egui::TextureFilter::Linear,
+                ..TextureOptions::NEAREST
+            };
+            if let Some(t) = &mut self.texture {
+                t.set(image, FILTER);
+            } else {
+                self.texture = Some(ctx.load_texture("daemon_rgba", image, FILTER));
             }
         }
         if self.online
             && !self.inflight
+            && !self.draft_conflicted()
             && self
                 .pending_since
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(55))
+            && let Some(DraftBase::Known { instance, revision }) = &self.draft_base
         {
-            if let Some(s) = &self.state {
-                let r = Request::Update {
-                    instance: s.instance.clone(),
-                    base: s.revision,
-                    config: Box::new(self.draft.clone()),
-                };
-                match self.draft.validate() {
-                    Ok(()) => {
-                        if self.send(r) {
-                            self.inflight = true;
-                            self.pending_since = None;
-                        }
-                    }
-                    Err(e) => {
-                        self.error = Some(e.to_string());
+            let request = Request::Update {
+                instance: instance.clone(),
+                base: *revision,
+                config: Box::new(self.draft.clone()),
+            };
+            match self.draft.validate() {
+                Ok(()) => {
+                    if self.tx.try_send(Job::DraftUpdate(request)).is_ok() {
+                        self.inflight = true;
                         self.pending_since = None;
-                        self.save_next = false;
                     }
                 }
+                Err(e) => self.reject_draft(e.to_string()),
             }
         }
-        if self.online
-            && self.save_next
-            && !self.inflight
-            && self.pending_since.is_none()
-            && self.send(Request::Save)
+        if self.online && self.save_next && self.draft_base.is_none() && self.send(Request::Save) {
+            self.save_next = false;
+        }
+    }
+    fn draft_conflicted(&self) -> bool {
+        self.draft_base.as_ref().is_some_and(|base| {
+            self.state
+                .as_ref()
+                .is_some_and(|state| !base.matches(state))
+        })
+    }
+    fn apply_status(&mut self, s: State) {
+        if s.sample_stale
+            || self
+                .state
+                .as_ref()
+                .is_some_and(|old| old.sample_stale || old.instance != s.instance)
         {
+            self.sensor_page = None;
+            self.sensor_refresh = None;
+        }
+        if self.draft_base.is_none() {
+            if self
+                .state
+                .as_ref()
+                .is_none_or(|old| old.instance != s.instance)
+                || Visual::of(&self.draft) != Visual::of(&s.config)
+            {
+                self.history = History::default();
+                self.selected_theme = None;
+            }
+            self.draft = s.config.clone();
+        }
+        self.state = Some(s);
+        self.online = true;
+    }
+    fn reject_draft(&mut self, error: String) {
+        self.inflight = false;
+        self.pending_since = None;
+        self.save_next = false;
+        self.draft_error = Some(error);
+    }
+    fn apply_draft_result(&mut self, result: Result<Box<State>, String>) {
+        self.inflight = false;
+        match result {
+            Ok(s) => {
+                self.draft_error = None;
+                if self.pending_since.is_some() {
+                    // Only the corresponding successful Update may advance a draft
+                    // that was edited again while that same request was in flight.
+                    self.draft_base = Some(DraftBase::from_state(Some(&s)));
+                } else {
+                    self.draft_base = None;
+                    self.draft = s.config.clone();
+                }
+                self.apply_status(*s);
+            }
+            Err(e) => self.reject_draft(e),
+        }
+    }
+    fn mark_draft_edited(&mut self, now: Instant) {
+        self.draft_base
+            .get_or_insert_with(|| DraftBase::from_state(self.state.as_ref()));
+        self.pending_since = Some(now);
+        self.draft_error = None;
+    }
+    fn reload_draft(&mut self) {
+        if let Some(s) = &self.state {
+            self.draft = s.config.clone();
+            self.history = History::default();
+            self.selected_theme = None;
+            self.active = self.active.min(self.draft.cards.len().saturating_sub(1));
+            self.draft_base = None;
+            self.draft_error = None;
+            self.pending_since = None;
             self.save_next = false;
         }
     }
@@ -468,8 +565,14 @@ impl App {
         }
     }
     fn visual(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        let backend_wallpaper = self
+            .state
+            .as_ref()
+            .filter(|_| self.online)
+            .map(|state| state.config.background.path.as_str());
         let b = &mut self.draft.background;
         let mut load_crop = false;
+        let mut reload_wallpaper = false;
 
         inspector::title(ui, "背景动效", paint);
         inspector::section(ui, paint, |u| {
@@ -552,10 +655,10 @@ impl App {
             );
             ui.horizontal_wrapped(|u| {
                 #[cfg(windows)]
-                if u.button("浏览…").clicked() {
-                    if let Some(p) = win::choose_image() {
-                        b.path = p;
-                    }
+                if u.button("浏览…").clicked()
+                    && let Some(p) = win::choose_image()
+                {
+                    b.path = p;
                 }
                 if u.button("清除").clicked() {
                     b.path.clear();
@@ -564,6 +667,16 @@ impl App {
                     .clicked()
                 {
                     load_crop = true;
+                }
+                if u.add_enabled(
+                    !b.path.is_empty() && backend_wallpaper == Some(b.path.as_str()),
+                    egui::Button::new("重新加载后台壁纸"),
+                )
+                .on_hover_text("让后台重新读取当前壁纸文件，同时更新设备检查。")
+                .on_disabled_hover_text("后台未连接，或尚未应用此壁纸路径。")
+                .clicked()
+                {
+                    reload_wallpaper = true;
                 }
             });
             if load_crop {
@@ -593,12 +706,11 @@ impl App {
                 if resp.drag_started() {
                     self.crop_start = resp.interact_pointer_pos();
                 }
-                if let Some((a, p)) = self.crop_start.zip(resp.interact_pointer_pos()) {
-                    if resp.dragged() || resp.drag_stopped() {
-                        if let Some(c) = crop_from_drag(area, a, p) {
-                            b.crop = c;
-                        }
-                    }
+                if let Some((a, p)) = self.crop_start.zip(resp.interact_pointer_pos())
+                    && (resp.dragged() || resp.drag_stopped())
+                    && let Some(c) = crop_from_drag(area, a, p)
+                {
+                    b.crop = c;
                 }
                 if resp.drag_stopped() {
                     self.crop_start = None;
@@ -653,8 +765,42 @@ impl App {
                 });
             });
         });
+        if reload_wallpaper {
+            self.send(Request::Probe);
+        }
         ui.add_space(5.);
     }
+    #[cfg(windows)]
+    fn autostart_setting(&self) -> Option<bool> {
+        self.state
+            .as_ref()
+            .filter(|s| {
+                self.online
+                    && s.autostart_guarded
+                    && !s.demo
+                    && !s.autostart_pending
+                    && s.autostart_error.is_none()
+            })
+            .and_then(|s| s.autostart)
+    }
+
+    #[cfg(windows)]
+    fn autostart_target_is_current(&self, confirmation: &AutostartConfirmation) -> bool {
+        self.autostart_setting() == Some(!confirmation.enable)
+            && self.state.as_ref().is_some_and(|state| {
+                state.instance == confirmation.target.instance
+                    && state.mock == confirmation.target.mock
+            })
+    }
+
+    fn device_worker_stopped(&self) -> bool {
+        self.online
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.device_fault.as_deref() == Some("worker_stopped"))
+    }
+
     fn device(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal(|u| {
             u.label(RichText::new("一键环境自检").strong());
@@ -707,12 +853,33 @@ impl App {
                     u.label(eyebrow("释放句柄并等待冷却；不会调用 USB Reset。", paint));
                 });
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    if u.button("安全重连").clicked() {
+                    if u.add_enabled(!self.device_worker_stopped(), egui::Button::new("安全重连"))
+                        .on_disabled_hover_text("设备线程已停止，请重启后台。")
+                        .clicked()
+                    {
                         self.send(Request::Reconnect);
                     }
                 });
             });
         });
+        if let Some(s) = &self.state {
+            let advice = match s.device_fault.as_deref() {
+                Some("busy") => Some("设备被占用。退出其他控制软件后再尝试安全重连。"),
+                Some("unavailable") => Some("设备不可用。检查连接和驱动，再重新检测。"),
+                Some("cooldown") => Some("设备正在冷却。请等待，不要重复触发重连。"),
+                Some("blocked") => Some("设备检查有阻塞项。先查看上方检查结果。"),
+                Some("worker_stopped") => Some("设备线程已停止。请退出并重新启动后台。"),
+                _ => None,
+            };
+            if let Some(advice) = advice {
+                ui.colored_label(paint.warning, advice);
+                if s.device_fault.as_deref() == Some("cooldown")
+                    && let Some(ms) = s.cooldown_ms
+                {
+                    ui.small(format!("最近报告的剩余时间：{:.1} 秒", ms as f64 / 1000.));
+                }
+            }
+        }
         ui.add_space(13.);
         if self
             .state
@@ -781,14 +948,38 @@ impl App {
                     });
                 #[cfg(windows)]
                 {
-                    let current = self.state.as_ref().and_then(|s| s.autostart);
-                    let label = match current {
-                        Some(true) => "关闭登录自启…",
-                        Some(false) => "开启登录自启…",
-                        None => "配置登录自启…",
-                    };
-                    if u.button(label).clicked() {
-                        self.confirm_start = true;
+                    if self.state.as_ref().is_some_and(|s| s.demo) {
+                        u.small("样例数据演练不支持登录自启。");
+                    } else if self.state.as_ref().is_none_or(|s| !s.autostart_guarded) {
+                        u.small("此后台版本不支持安全修改登录自启，请先更新后台。");
+                    } else if let Some(current) = self.autostart_setting() {
+                        let label = if current {
+                            "关闭登录自启…"
+                        } else {
+                            "开启登录自启…"
+                        };
+                        if u.button(label).clicked()
+                            && let Some(state) = &self.state
+                        {
+                            self.confirm_start = Some(AutostartConfirmation {
+                                target: AutostartTarget {
+                                    instance: state.instance.clone(),
+                                    mock: state.mock,
+                                },
+                                enable: !current,
+                            });
+                        }
+                    } else if let Some(state) = &self.state {
+                        let (status, query_allowed) = autostart_status(
+                            state.autostart_pending,
+                            state.autostart_error.as_deref(),
+                        );
+                        u.small(status);
+                        if u.add_enabled(query_allowed, egui::Button::new("查询登录自启状态"))
+                            .clicked()
+                        {
+                            self.send(Request::Probe);
+                        }
                     }
                 }
                 if u.button("退出后台").clicked() {
@@ -911,6 +1102,18 @@ impl App {
         ui.add_space(12.);
         ui.label(RichText::new("实时传感器读数").strong());
         ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");
+        if let Some(state) = &self.state {
+            if state.sample_stale {
+                ui.colored_label(paint.warning, "采样超时：当前读数不可用，等待恢复。");
+                if let Some(age) = state.sample_age_ms {
+                    ui.small(format!("最近有效采样：{:.1} 秒前", age as f64 / 1000.));
+                }
+                return;
+            }
+            if let Some(age) = state.sample_age_ms {
+                ui.small(format!("最近有效采样：{:.1} 秒前", age as f64 / 1000.));
+            }
+        }
         if self
             .sensor_refresh
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
@@ -982,7 +1185,7 @@ impl App {
         if self.view != View::Themes {
             self.thumbs.clear();
         }
-        let before = self.draft.clone();
+        let mut before = self.draft.clone();
         let dark = match self.appearance {
             Appearance::Dark => true,
             Appearance::Light => false,
@@ -1019,8 +1222,12 @@ impl App {
                                 Request::Pause
                             });
                         }
-                        if u.add_enabled(self.online, egui::Button::new("安全重连"))
-                            .clicked()
+                        if u.add_enabled(
+                            self.online && !self.device_worker_stopped(),
+                            egui::Button::new("安全重连"),
+                        )
+                        .on_disabled_hover_text("后台未连接，或设备线程已停止，请检查后台。")
+                        .clicked()
                         {
                             self.send(Request::Reconnect);
                         }
@@ -1049,13 +1256,13 @@ impl App {
                                 });
                             }
                         }
-                        if u.button("打开编辑器").clicked() {
-                            if let Ok(exe) = std::env::current_exe() {
-                                let _ = std::process::Command::new(exe)
-                                    .arg("--config")
-                                    .arg(&self.path)
-                                    .spawn();
-                            }
+                        if u.button("打开编辑器").clicked()
+                            && let Ok(exe) = std::env::current_exe()
+                        {
+                            let _ = std::process::Command::new(exe)
+                                .arg("--config")
+                                .arg(&self.path)
+                                .spawn();
                         }
                     });
                 });
@@ -1116,14 +1323,6 @@ impl App {
                         u.label(eyebrow("STUDIO 2.0", paint));
                     }
                     u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                        if !self.online {
-                            if u.button("启动模拟后台").clicked() {
-                                self.launch_mock(false);
-                            }
-                            if u.button("故障演练").clicked() {
-                                self.launch_mock(true);
-                            }
-                        }
                         u.menu_button("应用外观", |u| {
                             u.label("界面缩放（不改变副屏输出）");
                             u.horizontal_wrapped(|u| {
@@ -1227,6 +1426,78 @@ impl App {
                 .frame(paint.panel(paint.sidebar, 12))
                 .show(ctx, |u| self.sidebar(u, paint));
         }
+        if !self.online {
+            egui::TopBottomPanel::top("preview-start")
+                .frame(paint.panel(paint.inspector, 11))
+                .show(ctx, |u| {
+                    u.label("预览只在软件窗口显示，不会写入 USB 设备。");
+                    u.horizontal_wrapped(|u| {
+                        if u.button("用本机数据预览")
+                            .on_hover_text("读取本机传感器数据，模拟屏幕输出。")
+                            .clicked()
+                        {
+                            self.launch_mock(false);
+                        }
+                        if u.button("用样例数据演练")
+                            .on_hover_text("显示样例读数，不显示本机实时数据。")
+                            .clicked()
+                        {
+                            self.launch_mock(true);
+                        }
+                    });
+                });
+        }
+        if !self.inflight && (self.draft_conflicted() || self.draft_error.is_some()) {
+            egui::TopBottomPanel::top("draft-reconciliation")
+                .frame(paint.panel(paint.inspector, 11))
+                .show(ctx, |u| {
+                    if self.draft_conflicted() {
+                        u.label("后台配置或实例已变化。保留本地草稿，未覆盖后台配置。");
+                    } else if let Some(error) = &self.draft_error {
+                        u.label(format!("未确认应用草稿：{error}"));
+                    }
+                    if let Some(state) = &self.state {
+                        u.collapsing("查看本地草稿与后台配置", |u| {
+                            // Use the same field names as the user's configuration file.
+                            u.columns(2, |cols| {
+                                for (col, (label, config)) in cols
+                                    .iter_mut()
+                                    .zip([("本地草稿", &self.draft), ("后台配置", &state.config)])
+                                {
+                                    col.strong(label);
+                                    egui::ScrollArea::both()
+                                        .id_salt(label)
+                                        .max_height(165.)
+                                        .show(col, |u| {
+                                            u.monospace(
+                                                config.to_toml().unwrap_or_else(|e| e.to_string()),
+                                            );
+                                        });
+                                }
+                            });
+                        });
+                    }
+                    u.horizontal_wrapped(|u| {
+                        if u.add_enabled(
+                            self.online && self.state.is_some(),
+                            egui::Button::new("放弃草稿并重新加载"),
+                        )
+                        .clicked()
+                        {
+                            self.reload_draft();
+                            before.clone_from(&self.draft);
+                        }
+                        if u.add_enabled(
+                            self.online && !self.draft_conflicted(),
+                            egui::Button::new("重试应用"),
+                        )
+                        .clicked()
+                        {
+                            self.mark_draft_edited(Instant::now());
+                        }
+                    });
+                });
+        }
         egui::TopBottomPanel::top("workspace-toolbar")
             .exact_height(62.)
             .frame(paint.panel(paint.inspector, 11))
@@ -1318,30 +1589,37 @@ impl App {
                         });
                 }
             });
-        if self.confirm_start {
-            #[cfg(windows)]
+        #[cfg(windows)]
+        if let Some(confirmation) = self.confirm_start.clone() {
+            let enable = confirmation.enable;
             egui::Window::new("确认登录自启")
                 .collapsible(false)
                 .show(ctx, |u| {
-                    let enabled = self.state.as_ref().and_then(|s| s.autostart) == Some(true);
-                    u.label(if enabled {
-                        "将删除本配置对应的 VK Display 登录任务。"
-                    } else {
-                        "将为当前用户注册登录任务，使用当前后台模式和配置，不申请管理员权限。"
-                    });
-                    if self.state.as_ref().is_some_and(|s| !s.mock) && !enabled {
+                    let still_current = self.autostart_target_is_current(&confirmation);
+                    if !still_current {
+                        u.label("登录自启状态已变化或未确认，请关闭后重新检查。");
+                    } else if !enable {
+                        u.label("将删除本配置对应的 VK Display 登录任务。");
+                    } else if !confirmation.target.mock {
                         u.colored_label(
                             Color32::YELLOW,
-                            "此后台为 USB 模式，下一次登录会连接实体屏。",
+                            "将在登录时启动当前配置并连接 USB 实体屏，不申请管理员权限。",
                         );
+                    } else {
+                        u.label("将在登录时使用本机数据启动软件预览，不连接 USB。");
                     }
                     u.horizontal(|u| {
-                        if u.button("确认").clicked() {
-                            self.send(Request::Autostart { enable: !enabled });
-                            self.confirm_start = false;
+                        if u.add_enabled(still_current, egui::Button::new("确认"))
+                            .clicked()
+                            && self.send(Request::Autostart {
+                                enable,
+                                expected: Some(confirmation.target.clone()),
+                            })
+                        {
+                            self.confirm_start = None;
                         }
                         if u.button("取消").clicked() {
-                            self.confirm_start = false;
+                            self.confirm_start = None;
                         }
                     });
                 });
@@ -1350,13 +1628,14 @@ impl App {
         const SMOKE_ACCENT: [u8; 4] = [90, 200, 250, 255];
         // The GUI regression drives the same edit queue as a color-picker action,
         // then waits for both the saved revision and the newly rendered frame.
-        if self.smoke.is_some() && self.texture.is_some() && self.smoke_revision.is_none() {
-            if let Some(st) = self.state.as_ref().filter(|_| self.online) {
-                if let Some(card) = self.draft.cards.first_mut() {
-                    self.smoke_revision = Some((st.revision, st.frame_no));
-                    card.accent = SMOKE_ACCENT;
-                }
-            }
+        if self.smoke.is_some()
+            && self.texture.is_some()
+            && self.smoke_revision.is_none()
+            && let Some(st) = self.state.as_ref().filter(|_| self.online)
+            && let Some(card) = self.draft.cards.first_mut()
+        {
+            self.smoke_revision = Some((st.revision, st.frame_no));
+            card.accent = SMOKE_ACCENT;
         }
         if before != self.draft {
             let now = Instant::now();
@@ -1368,7 +1647,7 @@ impl App {
                     now,
                 );
             }
-            self.pending_since = Some(now);
+            self.mark_draft_edited(now);
         }
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.history.end_gesture();
@@ -1448,7 +1727,10 @@ impl App {
         if self.preview_demand.swap(next, Ordering::Relaxed) != next || mode_changed {
             let _ = self.tx.try_send(Job::WakePreview);
         }
-        if let Some(start) = self.pending_since.filter(|_| self.online && !self.inflight) {
+        if let Some(start) = self
+            .pending_since
+            .filter(|_| self.online && !self.inflight && !self.draft_conflicted())
+        {
             ctx.request_repaint_after(
                 Duration::from_millis(55)
                     .saturating_sub(start.elapsed())
@@ -1461,6 +1743,30 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.draw_workspace(ctx);
     }
+}
+
+#[cfg(any(windows, test))]
+fn autostart_status(pending: bool, error: Option<&str>) -> (&'static str, bool) {
+    if pending {
+        let status = if error == Some("timeout") {
+            "Windows 响应超时，仍在等待。若长时间未恢复，请重启后台。"
+        } else {
+            "正在检查或更新登录自启…"
+        };
+        return (status, false);
+    }
+    let status = match error {
+        Some("disabled") => "登录任务已被禁用。请先在 Windows 任务计划程序中检查该任务。",
+        Some("access") => "无法读取登录任务。请检查账户权限和 Windows 任务计划服务后重试。",
+        Some("timeout") => "Windows 响应超时。请重新查询。",
+        Some("write_failed") => "登录任务未能修改。请先重新查询实际状态。",
+        Some("changed") => "登录任务已变化。请重新查询，再确认操作。",
+        Some("verify_failed") => "未能验证登录任务的最终状态。请重新查询。",
+        Some("foreign") => "现有任务不属于当前配置。请先在 Windows 任务计划程序中核对。",
+        Some("unavailable") => "暂时无法访问 Windows 任务计划程序。请检查该服务后重试。",
+        _ => "尚未确认登录自启状态。请查询后再修改。",
+    };
+    (status, true)
 }
 
 fn effect(x: Effect) -> &'static str {
@@ -1496,6 +1802,7 @@ fn worker(
     path: PathBuf,
     rx: mpsc::Receiver<Job>,
     tx: mpsc::SyncSender<Output>,
+    frames: mpsc::SyncSender<PreviewFrame>,
     ctx: egui::Context,
     output_mode: Arc<AtomicBool>,
     demand: Arc<AtomicU8>,
@@ -1508,8 +1815,10 @@ fn worker(
     let mut fast_until = status_at;
     let mut animated = false;
     let mut connected = false;
+    let mut stream = 0u64;
+    let mut instance: Option<String> = None;
     let notify = |o| {
-        if tx.try_send(o).is_ok() {
+        if tx.send(o).is_ok() {
             ctx.request_repaint();
         }
     };
@@ -1525,10 +1834,17 @@ fn worker(
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        let draft_update = matches!(job, Some(Job::DraftUpdate(_)));
         let ep = match Endpoint::client(&path) {
             Ok(e) => e,
             Err(_) => {
-                if connected || matches!(job, Some(Job::Request(_) | Job::RestartMock { .. })) {
+                if draft_update {
+                    notify(Output::DraftResult(Err("后台未连接，草稿未发送".into())));
+                }
+                if connected
+                    || draft_update
+                    || matches!(job, Some(Job::Request(_) | Job::RestartMock { .. }))
+                {
                     notify(Output::Offline);
                 }
                 connected = false;
@@ -1539,7 +1855,7 @@ fn worker(
             }
         };
         match job {
-            Some(Job::Request(r)) => {
+            Some(Job::Request(r) | Job::DraftUpdate(r)) => {
                 let save = matches!(r, Request::Save);
                 if matches!(
                     r,
@@ -1549,24 +1865,36 @@ fn worker(
                     fast_until = frame_at + Duration::from_millis(300);
                 }
                 match ep.send(r) {
+                    Ok(v) if draft_update => {
+                        let result = if v.ok {
+                            v.state
+                                .map(Box::new)
+                                .ok_or_else(|| "后台未返回草稿回执".to_owned())
+                        } else {
+                            Err(v.error.unwrap_or_else(|| "后台拒绝应用草稿".into()))
+                        };
+                        notify(Output::DraftResult(result));
+                    }
                     Ok(v) if v.ok => {
                         if let Some(sensors) = v.sensors {
                             notify(Output::Sensors(sensors));
                         }
                         if let Some(s) = v.state {
-                            if tx.send(Output::Ack(Box::new(s))).is_err() {
-                                return;
-                            }
-                            ctx.request_repaint();
+                            notify(Output::Ack(Box::new(s)));
                         } else if save {
-                            notify(Output::Retry);
+                            notify(Output::Bad("后台未返回保存回执".into()));
                         }
                     }
                     Ok(v) => notify(Output::Bad(
                         v.error.unwrap_or_else(|| "后台拒绝请求".into()),
                     )),
                     Err(e) => {
-                        notify(Output::Bad(format!("后台通信失败：{e}")));
+                        let error = format!("后台通信失败：{e}");
+                        if draft_update {
+                            notify(Output::DraftResult(Err(error)));
+                        } else {
+                            notify(Output::Bad(error));
+                        }
                         notify(Output::Offline);
                         connected = false;
                         map = None;
@@ -1597,7 +1925,16 @@ fn worker(
                     if let Some(s) = v.state {
                         animated =
                             !s.paused && !s.black && s.config.background.effect != Effect::Off;
-                        notify(Output::Status(Box::new(s)));
+                        if !connected || instance.as_deref() != Some(&s.instance) {
+                            stream = stream.wrapping_add(1);
+                            instance = Some(s.instance.clone());
+                            seq = 0;
+                            map = None;
+                        }
+                        notify(Output::Status {
+                            state: Box::new(s),
+                            stream,
+                        });
                         connected = true;
                     }
                 }
@@ -1629,25 +1966,23 @@ fn worker(
                             map = FrameReader::open(ep.root(), &id).ok().map(|r| (id, r));
                             seq = 0;
                         }
-                        if let Some((_, reader)) = &map {
-                            if let Ok(Some(n)) = reader.read(seq, &mut buf) {
-                                if tx
-                                    .try_send(Output::Frame(buf.clone().into_boxed_slice()))
-                                    .is_ok()
-                                {
-                                    seq = n;
-                                    ctx.request_repaint();
-                                }
-                            }
+                        if let Some((_, reader)) = &map
+                            && let Ok(Some(n)) = reader.read(seq, &mut buf)
+                            && frames
+                                .try_send(PreviewFrame {
+                                    stream,
+                                    pixels: buf.clone().into_boxed_slice(),
+                                })
+                                .is_ok()
+                        {
+                            seq = n;
+                            ctx.request_repaint();
                         }
                     }
                 }
-                Ok(v) => {
-                    if let Some(e) = v.error {
-                        notify(Output::Bad(e));
-                    }
-                }
-                Err(_) => {}
+                // Preview polling is opportunistic. A frame failure must never
+                // be mistaken for the outcome of a user command.
+                _ => {}
             }
             frame_at = Instant::now() + period;
         } else if !shown {
@@ -1752,6 +2087,294 @@ fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4
 mod tests {
     use super::*;
     #[test]
+    fn full_preview_queue_does_not_hide_control_failure() {
+        let (tx, _) = mpsc::sync_channel(4);
+        let (out, read) = mpsc::sync_channel(1);
+        let (frames, preview) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, preview, PathBuf::new(), None);
+        app.inflight = true;
+        frames
+            .send(PreviewFrame {
+                stream: 0,
+                pixels: vec![0; RGBA_BYTES].into_boxed_slice(),
+            })
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            frames.try_send(PreviewFrame {
+                stream: 0,
+                pixels: Box::new([])
+            }),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        out.send(Output::DraftResult(Err("配置未保存".into())))
+            .ok()
+            .unwrap();
+
+        app.poll(&egui::Context::default());
+
+        assert!(!app.inflight);
+        assert_eq!(app.draft_error.as_deref(), Some("配置未保存"));
+    }
+
+    #[test]
+    fn reconnect_keeps_the_first_frame_of_the_new_stream() {
+        let (tx, _) = mpsc::sync_channel(4);
+        let (out, read) = mpsc::sync_channel(4);
+        let (frames, preview) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, preview, PathBuf::new(), None);
+        let ctx = egui::Context::default();
+        app.apply_status(state("before", 1));
+        app.preview_stream = 1;
+        out.send(Output::Offline).ok().unwrap();
+        out.send(Output::Status {
+            state: Box::new(state("after", 1)),
+            stream: 2,
+        })
+        .ok()
+        .unwrap();
+        frames
+            .send(PreviewFrame {
+                stream: 2,
+                pixels: vec![0; RGBA_BYTES].into_boxed_slice(),
+            })
+            .ok()
+            .unwrap();
+
+        app.poll(&ctx);
+
+        assert!(app.online);
+        assert_eq!(app.preview_stream, 2);
+        assert!(app.texture.is_some());
+    }
+
+    pub(super) fn state(instance: &str, revision: u64) -> State {
+        State {
+            daemon_version: None,
+            daemon_build: None,
+            instance: instance.into(),
+            revision,
+            persisted: true,
+            config: Config::default(),
+            reading: Default::default(),
+            device: String::new(),
+            frame_no: 0,
+            paused: false,
+            black: false,
+            demo: false,
+            mock: true,
+            diagnostic: None,
+            doctor: Default::default(),
+            working_set: None,
+            cpu: None,
+            effective_fps: 0.,
+            new_frame_fps: None,
+            sample_age_ms: None,
+            sample_stale: false,
+            device_fault: None,
+            cooldown_ms: None,
+            autostart: None,
+            autostart_error: None,
+            autostart_guarded: true,
+            autostart_pending: false,
+        }
+    }
+
+    #[test]
+    fn refreshed_state_cannot_rebase_a_pending_draft() {
+        let (tx, jobs) = mpsc::sync_channel(4);
+        let (out, read) = mpsc::sync_channel(4);
+        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let ctx = egui::Context::default();
+        app.apply_status(state("first", 7));
+        app.draft.display.flip = true;
+        app.mark_draft_edited(Instant::now() - Duration::from_millis(100));
+        out.send(Output::Status {
+            state: Box::new(state("first", 8)),
+            stream: 1,
+        })
+        .ok()
+        .unwrap();
+
+        app.poll(&ctx);
+
+        assert!(app.draft.display.flip);
+        assert!(app.draft_conflicted());
+        assert!(jobs.try_recv().is_err());
+        app.reload_draft();
+        assert!(!app.draft.display.flip);
+        assert!(!app.draft_conflicted());
+    }
+
+    #[test]
+    fn only_matching_update_receipt_advances_a_draft_with_new_edits() {
+        let (tx, jobs) = mpsc::sync_channel(4);
+        let (out, read) = mpsc::sync_channel(4);
+        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let ctx = egui::Context::default();
+        let edit_time = Instant::now() - Duration::from_millis(100);
+        app.apply_status(state("first", 7));
+        app.draft.display.flip = true;
+        app.mark_draft_edited(edit_time);
+        app.poll(&ctx);
+        assert!(matches!(
+            jobs.try_recv().ok(),
+            Some(Job::DraftUpdate(Request::Update { base: 7, .. }))
+        ));
+        app.draft.display.fps = 2;
+        app.mark_draft_edited(edit_time);
+        out.send(Output::Ack(Box::new(state("first", 7))))
+            .ok()
+            .unwrap();
+        app.poll(&ctx);
+        assert!(app.inflight);
+        assert!(jobs.try_recv().is_err());
+
+        let mut ack = state("first", 8);
+        ack.config.display.flip = true;
+        out.send(Output::DraftResult(Ok(Box::new(ack))))
+            .ok()
+            .unwrap();
+        app.poll(&ctx);
+        let Some(Job::DraftUpdate(Request::Update { base, config, .. })) = jobs.try_recv().ok()
+        else {
+            panic!("second edit must be submitted after the first edit was acknowledged");
+        };
+        assert_eq!(base, 8);
+        assert!(config.display.flip);
+        assert_eq!(config.display.fps, 2);
+    }
+
+    #[test]
+    fn restart_with_same_revision_cannot_rebase_a_draft() {
+        let (tx, jobs) = mpsc::sync_channel(4);
+        let (_, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        app.apply_status(state("first", 7));
+        app.draft.display.flip = true;
+        app.mark_draft_edited(Instant::now() - Duration::from_millis(100));
+        app.apply_status(state("second", 7));
+
+        app.poll(&egui::Context::default());
+
+        assert!(app.draft.display.flip);
+        assert!(app.draft_conflicted());
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn autostart_requires_a_confirmed_non_demo_backend() {
+        let (tx, _) = mpsc::sync_channel(1);
+        let (_, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let mut state = state("first", 7);
+        app.apply_status(state.clone());
+        assert_eq!(app.autostart_setting(), None);
+
+        state.autostart = Some(false);
+        app.apply_status(state.clone());
+        assert_eq!(app.autostart_setting(), Some(false));
+
+        let confirmation = AutostartConfirmation {
+            target: AutostartTarget {
+                instance: "first".into(),
+                mock: true,
+            },
+            enable: true,
+        };
+        assert!(app.autostart_target_is_current(&confirmation));
+
+        state.instance = "second".into();
+        app.apply_status(state.clone());
+        assert!(!app.autostart_target_is_current(&confirmation));
+
+        state.instance = "first".into();
+        state.mock = false;
+        app.apply_status(state.clone());
+        assert!(!app.autostart_target_is_current(&confirmation));
+
+        state.mock = true;
+        state.autostart_guarded = false;
+        app.apply_status(state.clone());
+        assert_eq!(app.autostart_setting(), None);
+        assert!(!app.autostart_target_is_current(&confirmation));
+
+        state.autostart_guarded = true;
+        state.autostart_error = Some("failed".into());
+        app.apply_status(state.clone());
+        assert_eq!(app.autostart_setting(), None);
+
+        state.autostart_error = None;
+        state.autostart_pending = true;
+        app.apply_status(state.clone());
+        assert_eq!(app.autostart_setting(), None);
+        assert!(!app.autostart_target_is_current(&confirmation));
+
+        state.autostart_pending = false;
+        state.demo = true;
+        app.apply_status(state);
+        assert_eq!(app.autostart_setting(), None);
+    }
+
+    #[test]
+    fn autostart_status_distinguishes_pending_timeout_and_known_failures() {
+        assert_eq!(
+            autostart_status(true, None),
+            ("正在检查或更新登录自启…", false)
+        );
+        let (pending_timeout, query_allowed) = autostart_status(true, Some("timeout"));
+        assert!(pending_timeout.contains("仍在等待"));
+        assert!(!query_allowed);
+        for (code, hint) in [
+            ("disabled", "已被禁用"),
+            ("access", "账户权限"),
+            ("timeout", "响应超时"),
+            ("write_failed", "未能修改"),
+            ("changed", "已变化"),
+            ("verify_failed", "未能验证"),
+            ("foreign", "不属于当前配置"),
+            ("unavailable", "暂时无法访问"),
+            ("internal-private-text", "尚未确认"),
+        ] {
+            let (text, query_allowed) = autostart_status(false, Some(code));
+            assert!(
+                text.contains(hint),
+                "{code} should show its actionable hint"
+            );
+            assert!(!text.contains("internal-private-text"));
+            assert!(query_allowed);
+        }
+    }
+
+    #[test]
+    fn stale_recovery_and_daemon_restart_discard_sensor_pages() {
+        let (tx, _) = mpsc::sync_channel(1);
+        let (_, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
+        let mut initial = state("first", 7);
+        app.apply_status(initial.clone());
+        app.sensor_page = Some(vk_core::ipc::SensorPage::from_rows(&[], 0));
+        app.sensor_refresh = Some(Instant::now());
+
+        initial.sample_stale = true;
+        app.apply_status(initial.clone());
+        assert!(app.sensor_page.is_none());
+        assert!(app.sensor_refresh.is_none());
+
+        // A page from a request pending during the stale period must not survive recovery.
+        app.sensor_page = Some(vk_core::ipc::SensorPage::from_rows(&[], 0));
+        initial.sample_stale = false;
+        app.apply_status(initial.clone());
+        assert!(app.sensor_page.is_none());
+
+        app.sensor_page = Some(vk_core::ipc::SensorPage::from_rows(&[], 0));
+        initial.instance = "second".into();
+        app.apply_status(initial);
+        assert!(app.sensor_page.is_none());
+    }
+
+    #[test]
     fn gallery_thumbnails_stay_in_bounds_and_reflow_on_narrow_windows() {
         use egui::Shape;
         fn find(s: &Shape, r: &mut Vec<egui::Rect>) {
@@ -1766,7 +2389,7 @@ mod tests {
         for width in [700.0, 1220.0] {
             let (tx, _) = mpsc::sync_channel(4);
             let (_, rx) = mpsc::sync_channel(4);
-            let mut app = App::new(tx, rx, PathBuf::new(), None);
+            let mut app = App::new(tx, rx, mpsc::sync_channel(1).1, PathBuf::new(), None);
             app.online = true;
             app.view = View::Themes;
             let ctx = egui::Context::default();
@@ -1801,7 +2424,7 @@ mod tests {
     fn native_views_and_compact_inspector_fit_within_their_viewports() {
         let (tx, _) = mpsc::sync_channel(4);
         let (_, read) = mpsc::sync_channel(4);
-        let mut app = App::new(tx, read, PathBuf::new(), None);
+        let mut app = App::new(tx, read, mpsc::sync_channel(1).1, PathBuf::new(), None);
         app.online = true;
         let ctx = egui::Context::default();
         app.texture = Some(ctx.load_texture(

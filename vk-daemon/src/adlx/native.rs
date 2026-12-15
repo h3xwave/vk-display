@@ -246,10 +246,10 @@ impl Adlx {
             });
         }
         let c = self.cache.as_ref().expect("refreshed");
-        if let Some(sample) = &c.sample {
-            if !sample.apply(&c.name, reading) {
-                return "该 AMD 显卡暂未提供有效读数".into();
-            }
+        if let Some(sample) = &c.sample
+            && !sample.apply(&c.name, reading)
+        {
+            return "该 AMD 显卡暂未提供有效读数".into();
         }
         c.status.clone()
     }

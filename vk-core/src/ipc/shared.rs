@@ -33,10 +33,10 @@ impl FrameWriter {
             .max(2);
         self.0.word(0).store(seq - 1, Ordering::SeqCst);
         fence(Ordering::SeqCst);
-        for (i, b) in rgba.chunks_exact(8).enumerate() {
+        for (i, b) in rgba.as_chunks::<8>().0.iter().enumerate() {
             self.0
                 .word(i + 1)
-                .store(u64::from_ne_bytes(b.try_into().unwrap()), Ordering::Relaxed);
+                .store(u64::from_ne_bytes(*b), Ordering::Relaxed);
         }
         fence(Ordering::SeqCst);
         self.0.word(0).store(seq, Ordering::SeqCst);
@@ -63,12 +63,12 @@ impl FrameReader {
             if a == 0 || a == last {
                 return Ok(None);
             }
-            if a % 2 != 0 {
+            if !a.is_multiple_of(2) {
                 std::hint::spin_loop();
                 continue;
             }
             fence(Ordering::SeqCst);
-            for (i, px) in dst.chunks_exact_mut(8).enumerate() {
+            for (i, px) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 px.copy_from_slice(&self.0.word(i + 1).load(Ordering::Relaxed).to_ne_bytes());
             }
             fence(Ordering::SeqCst);

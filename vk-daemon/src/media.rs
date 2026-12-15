@@ -179,7 +179,7 @@ fn cover(
         .thumbnail_exact(48, 48)
         .to_rgba8()
         .into_raw();
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         let a = u16::from(p[3]);
         for b in &mut p[..3] {
             *b = (u16::from(*b) * a / 255) as u8;

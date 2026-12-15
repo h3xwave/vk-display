@@ -29,6 +29,11 @@ pub struct Basic {
     #[cfg(windows)]
     adlx_error: String,
 }
+#[cfg(any(windows, test))]
+fn lhm_gpu_pinned(sensor: &Sensors) -> bool {
+    sensor.source == SensorSource::Auto && sensor.lhm_port != 0 && !sensor.lhm_gpu_id.is_empty()
+}
+
 impl Basic {
     pub fn new(demo: bool) -> Self {
         let mut sys = System::new();
@@ -146,12 +151,18 @@ impl Basic {
         let mut cpu_source = "未读取";
         #[allow(unused_mut)]
         let mut gpu_source = "未读取";
+        #[cfg(windows)]
+        let pinned_lhm = lhm_gpu_pinned(sensor);
+        #[cfg(windows)]
+        let mut auto_gpu_fallback = !pinned_lhm;
         if *source != SensorSource::Basic {
             #[cfg(windows)]
             match hwinfo::read() {
                 Ok(values) => {
-                    let gpu = matches!(source, SensorSource::Auto | SensorSource::Hwinfo);
-                    apply_hw(&mut r, &values, gpu);
+                    let gpu =
+                        !pinned_lhm && matches!(source, SensorSource::Auto | SensorSource::Hwinfo);
+                    let (cpu_ambiguous, gpu_ambiguous) = apply_hw(&mut r, &values, gpu);
+                    auto_gpu_fallback &= !gpu_ambiguous;
                     if r.cpu_temp.is_some() || r.cpu_watts.is_some() {
                         cpu_source = "HWiNFO";
                     }
@@ -163,7 +174,7 @@ impl Basic {
                         .filter(|v| v.value.is_finite())
                         .map(|v| SensorRow {
                             source: "HWiNFO 原始".into(),
-                            group: clean_column(&v.group, 58),
+                            group: format!("{} [#{}]", clean_column(&v.group, 50), v.group_id),
                             name: clean_column(&v.label, 58),
                             unit: clean_column(&v.unit, 16),
                             value: v.value.to_string(),
@@ -179,6 +190,13 @@ impl Basic {
                             "（仅采集 CPU，不覆盖指定显卡）"
                         }
                     );
+                    if cpu_ambiguous {
+                        r.hwinfo.push_str("；检测到多个 CPU 封装，未合并读数");
+                    }
+                    if gpu_ambiguous {
+                        r.hwinfo
+                            .push_str("；检测到多张有可用读数的显卡，请选择显卡来源");
+                    }
                 }
                 Err(e) => r.hwinfo = e.to_string(),
             }
@@ -190,7 +208,9 @@ impl Basic {
         #[cfg(windows)]
         {
             let direct = *source == SensorSource::Nvml;
-            if direct || (*source == SensorSource::Auto && r.gpu_name.is_empty()) {
+            if direct
+                || (*source == SensorSource::Auto && auto_gpu_fallback && r.gpu_name.is_empty())
+            {
                 if self.nvml.is_none() && now >= self.retry_nvml {
                     self.retry_nvml = now + std::time::Duration::from_secs(60);
                     match crate::nvml::Nvml::init() {
@@ -199,20 +219,19 @@ impl Basic {
                     }
                 }
                 if let Some(nvml) = &self.nvml {
+                    if now >= self.refresh_nvml {
+                        self.refresh_nvml = now + std::time::Duration::from_secs(5);
+                        self.nvml_catalog = nvml.enumerate();
+                    }
+                    let (cards, complete) = &self.nvml_catalog;
+                    let wanted = if direct { &sensor.nvml_gpu_uuid } else { "" };
+                    r.nvml = nvml.read_selected(cards, *complete, wanted, &mut r);
                     if direct {
-                        if now >= self.refresh_nvml {
-                            self.refresh_nvml = now + std::time::Duration::from_secs(5);
-                            self.nvml_catalog = nvml.enumerate();
-                        }
-                        let (cards, complete) = &self.nvml_catalog;
-                        r.nvml =
-                            nvml.read_selected(cards, *complete, &sensor.nvml_gpu_uuid, &mut r);
                         r.nvml_adapters.clone_from(cards);
-                        if !r.gpu_name.is_empty() {
-                            gpu_source = "NVIDIA NVML";
-                        }
-                    } else if nvml.apply(&mut r) {
-                        r.hwinfo.push_str("；GPU 使用 NVIDIA NVML");
+                    } else if cards.len() > 1 || !complete {
+                        auto_gpu_fallback = false;
+                    }
+                    if !r.gpu_name.is_empty() {
                         gpu_source = "NVIDIA NVML";
                     }
                 } else if direct {
@@ -222,7 +241,7 @@ impl Basic {
                 self.nvml = None;
                 self.retry_nvml = now;
             }
-            if !direct {
+            if self.nvml.is_none() {
                 self.nvml_catalog = Default::default();
                 self.refresh_nvml = now;
             }
@@ -233,7 +252,12 @@ impl Basic {
         }
         #[cfg(windows)]
         if *source == SensorSource::Auto && sensor.lhm_port != 0 {
-            r.lhm = crate::lhm::fetch_into(sensor.lhm_port, &sensor.lhm_gpu_id, &mut r);
+            r.lhm = crate::lhm::fetch_into(
+                sensor.lhm_port,
+                &sensor.lhm_gpu_id,
+                auto_gpu_fallback || pinned_lhm,
+                &mut r,
+            );
             if cpu_source == "未读取" && (r.cpu_temp.is_some() || r.cpu_watts.is_some()) {
                 cpu_source = "LibreHardwareMonitor";
             }
@@ -384,6 +408,7 @@ pub fn process_health() -> (Option<u64>, Option<f64>) {
 #[cfg(any(windows, test))]
 #[derive(Debug)]
 struct HwReading {
+    group_id: u32,
     group: String,
     label: String,
     unit: String,
@@ -391,18 +416,24 @@ struct HwReading {
 }
 
 #[cfg(any(windows, test))]
-fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) {
-    // Bind matching metrics to a single GPU group, never mix two adapters.
-    let gpu = allow_gpu
-        .then(|| {
-            h.iter()
-                .find(|x| x.group.to_ascii_lowercase().starts_with("gpu "))
-        })
-        .flatten()
-        .map(|x| x.group.as_str());
-    if let Some(gpu) = gpu {
-        r.gpu_name = gpu.into();
+fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
+    #[derive(Default)]
+    struct Cpu {
+        cpu_temp: Option<i16>,
+        cpu_watts: Option<u16>,
     }
+    #[derive(Default)]
+    struct Gpu {
+        gpu_pct: Option<u8>,
+        gpu_temp: Option<i16>,
+        gpu_watts: Option<u16>,
+        vram_used: Option<u64>,
+        vram_total: Option<u64>,
+    }
+
+    // The snapshot's group index, not its display name, identifies one device.
+    let mut cpus = std::collections::BTreeMap::new();
+    let mut gpus = std::collections::BTreeMap::new();
     for x in h {
         let label = x.label.to_ascii_lowercase();
         let group = x.group.to_ascii_lowercase();
@@ -419,6 +450,7 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) {
             continue;
         }
         if group.starts_with("cpu ") {
+            let r: &mut Cpu = cpus.entry(x.group_id).or_default();
             if temp
                 && (-30. ..=150.).contains(&v)
                 && matches!(
@@ -438,7 +470,10 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) {
                 r.cpu_watts.get_or_insert(v.round() as u16);
             }
         }
-        if gpu == Some(x.group.as_str()) {
+        if allow_gpu && group.starts_with("gpu ") {
+            let (_, r): &mut (&str, Gpu) = gpus
+                .entry(x.group_id)
+                .or_insert_with(|| (x.group.as_str(), Gpu::default()));
             if temp && (-30. ..=150.).contains(&v) && label == "gpu temperature" {
                 r.gpu_temp.get_or_insert(v.round() as i16);
             }
@@ -470,6 +505,42 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) {
             }
         }
     }
+    let mut cpus = cpus
+        .into_values()
+        .filter(|c| c.cpu_temp.is_some() || c.cpu_watts.is_some());
+    let cpu = cpus.next();
+    let cpu_ambiguous = cpus.next().is_some();
+    if !cpu_ambiguous && let Some(cpu) = cpu {
+        r.cpu_temp = cpu.cpu_temp;
+        r.cpu_watts = cpu.cpu_watts;
+    }
+
+    let mut gpus = gpus.into_values().filter_map(|(name, mut g)| {
+        g.vram_used = g
+            .vram_used
+            .filter(|used| g.vram_total.is_none_or(|total| *used <= total));
+        if g.gpu_pct.is_none()
+            && g.gpu_temp.is_none()
+            && g.gpu_watts.is_none()
+            && g.vram_used.is_none()
+            && g.vram_total.is_none()
+        {
+            None
+        } else {
+            Some((name, g))
+        }
+    });
+    let gpu = gpus.next();
+    let gpu_ambiguous = gpus.next().is_some();
+    if !gpu_ambiguous && let Some((name, gpu)) = gpu {
+        r.gpu_name = name.into();
+        r.gpu_pct = gpu.gpu_pct;
+        r.gpu_temp = gpu.gpu_temp;
+        r.gpu_watts = gpu.gpu_watts;
+        r.vram_used = gpu.vram_used;
+        r.vram_total = gpu.vram_total;
+    }
+    (cpu_ambiguous, gpu_ambiguous)
 }
 #[cfg(any(windows, test))]
 mod hwinfo {
@@ -566,8 +637,9 @@ mod hwinfo {
             hash.write(&reading);
             hash.write(&names);
             if capture {
+                let group_id = u32::from_le_bytes(group_id);
                 let group = groups
-                    .get(u32::from_le_bytes(group_id) as usize)
+                    .get(group_id as usize)
                     .map(String::as_str)
                     .unwrap_or_default();
                 let label = string(&names[..128]);
@@ -575,6 +647,7 @@ mod hwinfo {
                 let value = f64::from_le_bytes(reading);
                 if !group.is_empty() && !label.is_empty() && value.is_finite() {
                     out.push(HwReading {
+                        group_id,
                         group: group.into(),
                         label: label.into(),
                         unit: unit.into(),
@@ -699,12 +772,14 @@ mod hwinfo {
         fn dedicated_gpu_source_only_takes_cpu_values_from_hwinfo() {
             let values = [
                 HwReading {
+                    group_id: 0,
                     group: "CPU fixture".into(),
                     label: "CPU Package".into(),
                     unit: "°C".into(),
                     value: 57.0,
                 },
                 HwReading {
+                    group_id: 1,
                     group: "GPU another card".into(),
                     label: "GPU Core Load".into(),
                     unit: "%".into(),
@@ -717,6 +792,58 @@ mod hwinfo {
             assert_eq!(reading.gpu_pct, None);
             assert!(reading.gpu_name.is_empty());
         }
+        #[test]
+        fn lhm_pin_only_takes_priority_when_its_provider_is_enabled_in_auto_mode() {
+            use crate::sensors::{SensorSource, Sensors, lhm_gpu_pinned};
+            let mut sensor = Sensors {
+                source: SensorSource::Auto,
+                lhm_gpu_id: "/gpu-amd/0".into(),
+                ..Sensors::default()
+            };
+            assert_eq!(sensor.lhm_port, 0);
+            assert!(!lhm_gpu_pinned(&sensor));
+            sensor.lhm_port = 8085;
+            assert!(lhm_gpu_pinned(&sensor));
+            sensor.source = SensorSource::Nvml;
+            assert!(!lhm_gpu_pinned(&sensor));
+            sensor.source = SensorSource::Auto;
+            sensor.lhm_gpu_id.clear();
+            assert!(!lhm_gpu_pinned(&sensor));
+        }
+
+        #[test]
+        fn only_one_physical_device_supplies_each_normalized_metric_group() {
+            let sample = |group_id, group: &str, label: &str, unit: &str, value| HwReading {
+                group_id,
+                group: group.into(),
+                label: label.into(),
+                unit: unit.into(),
+                value,
+            };
+            let values = [
+                sample(0, "GPU same-name", "Fan", "RPM", 700.0),
+                sample(1, "GPU same-name", "GPU Core Load", "%", 40.0),
+                sample(2, "CPU same-name", "CPU Package", "°C", 51.0),
+                sample(3, "CPU same-name", "CPU Package Power", "W", 67.0),
+                sample(0, "GPU same-name", "GPU Power", "W", 80.0),
+            ];
+            let mut r = vk_core::monitor::Reading::default();
+            assert_eq!(
+                crate::sensors::apply_hw(&mut r, &values[..4], true),
+                (true, false)
+            );
+            assert_eq!((r.cpu_temp, r.cpu_watts), (None, None));
+            assert_eq!((r.gpu_pct, r.gpu_watts), (Some(40), None));
+
+            let mut r = vk_core::monitor::Reading::default();
+            assert_eq!(
+                crate::sensors::apply_hw(&mut r, &values, true),
+                (true, true)
+            );
+            assert!(r.gpu_name.is_empty());
+            assert_eq!((r.gpu_pct, r.gpu_watts), (None, None));
+        }
+
         #[test]
         fn v2_snapshot_checked() {
             let mut d = vec![0; 44 + 392 + 460];

@@ -55,7 +55,14 @@ pub enum Request {
     },
     Autostart {
         enable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<AutostartTarget>,
     },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartTarget {
+    pub instance: String,
+    pub mock: bool,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,8 +238,28 @@ pub struct State {
     pub doctor: Doctor,
     pub working_set: Option<u64>,
     pub cpu: Option<f32>,
+    /// Successful output submissions per second (including static USB resends).
     pub effective_fps: f32,
+    /// Distinct rendered frames per second; absent with older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_frame_fps: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_age_ms: Option<u64>,
+    #[serde(default)]
+    pub sample_stale: bool,
+    /// A bounded category, not a vendor error or a device identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_fault: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_ms: Option<u64>,
     pub autostart: Option<bool>,
+    /// The daemon verifies the identity and state the user confirmed.
+    #[serde(default)]
+    pub autostart_guarded: bool,
+    #[serde(default)]
+    pub autostart_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart_error: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensorPage {

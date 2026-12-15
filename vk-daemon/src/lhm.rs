@@ -249,10 +249,9 @@ fn apply_cpu(tree: &Value, reading: &mut Reading) -> String {
         if let Some((id, kind)) = node["HardwareId"]
             .as_str()
             .and_then(|id| cpu_kind(id).map(|kind| (id, kind)))
+            && cpu.replace((node, id, kind)).is_some()
         {
-            if cpu.replace((node, id, kind)).is_some() {
-                return "LHM 检测到多个 CPU 封装，未自动选择".into();
-            }
+            return "LHM 检测到多个 CPU 封装，未自动选择".into();
         }
     }
     let Some((node, id, kind)) = cpu else {
@@ -300,10 +299,10 @@ fn apply_gpu(tree: &Value, wanted: &str, reading: &mut Reading) -> String {
     let mut choices = std::collections::BTreeMap::new();
     while let Some(node) = stack.pop() {
         stack.extend(children(node));
-        if let Some(id) = node["HardwareId"].as_str().filter(|s| lhm_id_valid(s)) {
-            if choices.insert(id, node).is_some() {
-                return "LHM 返回重复显卡 ID".into();
-            }
+        if let Some(id) = node["HardwareId"].as_str().filter(|s| lhm_id_valid(s))
+            && choices.insert(id, node).is_some()
+        {
+            return "LHM 返回重复显卡 ID".into();
         }
     }
     let id = if !wanted.is_empty() {
@@ -348,7 +347,12 @@ fn apply_gpu(tree: &Value, wanted: &str, reading: &mut Reading) -> String {
     }
 }
 
-fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
+fn apply_body_with_gpu(
+    body: &[u8],
+    wanted: &str,
+    allow_gpu: bool,
+    reading: &mut Reading,
+) -> String {
     if body.len() > BODY_LIMIT {
         return "LHM 响应过大".into();
     }
@@ -360,7 +364,9 @@ fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
     } else {
         "CPU 保留高优先级来源".into()
     };
-    let gpu = if needs_gpu(reading) {
+    let gpu = if !allow_gpu {
+        "GPU 归属不明确，未切换到 LHM".into()
+    } else if needs_gpu(reading) {
         apply_gpu(&tree, wanted, reading)
     } else {
         "GPU 保留高优先级来源".into()
@@ -368,12 +374,22 @@ fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
     format!("{cpu}；{gpu}")
 }
 
-pub fn fetch_into(port: u16, wanted: &str, reading: &mut Reading) -> String {
-    if !needs_gpu(reading) && !needs_cpu(reading) {
-        return "已有更高优先级的 CPU 和 GPU 数据".into();
+#[cfg(test)]
+fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
+    apply_body_with_gpu(body, wanted, true, reading)
+}
+
+pub fn fetch_into(port: u16, wanted: &str, allow_gpu: bool, reading: &mut Reading) -> String {
+    if !needs_cpu(reading) {
+        if !allow_gpu {
+            return "CPU 保留高优先级来源；GPU 归属不明确，未切换到 LHM".into();
+        }
+        if !needs_gpu(reading) {
+            return "已有更高优先级的 CPU 和 GPU 数据".into();
+        }
     }
     match fetch(port) {
-        Ok(body) => apply_body(&body, wanted, reading),
+        Ok(body) => apply_body_with_gpu(&body, wanted, allow_gpu, reading),
         Err(e) => format!("LHM 本机读取失败：{e}"),
     }
 }
@@ -414,6 +430,15 @@ mod tests {
             ]}
         ]}))
         .unwrap()
+    }
+
+    #[test]
+    fn ambiguous_gpu_cannot_be_replaced_by_lhm_while_cpu_can_be_sampled() {
+        let mut r = Reading::default();
+        let status = apply_body_with_gpu(&fixture(), "/gpu-amd/0", false, &mut r);
+        assert!(status.contains("GPU 归属不明确"));
+        assert!(r.gpu_name.is_empty());
+        assert_eq!(r.cpu_temp, Some(61));
     }
 
     #[test]
@@ -517,11 +542,11 @@ mod tests {
             stream.write_all(&body).unwrap();
         });
         let mut reading = Reading::default();
-        assert!(fetch_into(port, "/gpu-amd/0", &mut reading).contains("LHM GPU"));
+        assert!(fetch_into(port, "/gpu-amd/0", true, &mut reading).contains("LHM GPU"));
         assert_eq!(reading.gpu_temp, Some(63));
         assert_eq!((reading.cpu_temp, reading.cpu_watts), (Some(61), Some(82)));
         server.join().unwrap();
-        assert!(fetch_into(0, "/gpu-nvidia/0", &mut reading).contains("更高优先级"));
+        assert!(fetch_into(0, "/gpu-nvidia/0", true, &mut reading).contains("更高优先级"));
         assert_eq!(reading.gpu_name, "AMD fixture");
         assert_eq!(reading.gpu_temp, Some(63));
     }

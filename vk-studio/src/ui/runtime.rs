@@ -69,23 +69,6 @@ impl App {
                 "实体 USB"
             }
         });
-        let fault = if self.error.is_some()
-            || state.is_some_and(|s| {
-                s.diagnostic.is_some()
-                    || [
-                        &s.doctor.levels.usb,
-                        &s.doctor.levels.bulk,
-                        &s.doctor.levels.official,
-                        &s.doctor.levels.descriptor,
-                    ]
-                    .contains(&&CheckLevel::Blocked)
-            }) {
-            "需检查"
-        } else if state.is_some() {
-            "无已知异常"
-        } else {
-            "未连接"
-        };
         u.menu_button(label, |u| {
             u.label(format!("Studio {local} · 后台 {remote}"));
             if mismatch {
@@ -108,9 +91,10 @@ impl App {
                     &local,
                     &remote,
                     mode,
-                    fault,
+                    self.error.is_some(),
                     dpi,
                     self.ui_scale,
+                    state,
                 ));
             }
             if let Some((instance, demo)) = &repairable {
@@ -172,16 +156,70 @@ fn diagnostic_text(
     local: &str,
     remote: &str,
     mode: &str,
-    fault: &str,
+    has_error: bool,
     dpi: Option<f32>,
     scale: u16,
+    state: Option<&State>,
 ) -> String {
     let native = dpi
         .filter(|v| v.is_finite() && (0.5..=8.).contains(v))
         .map_or_else(|| "unknown".to_owned(), |v| format!("{:.0}%", v * 100.));
-    format!(
+    use std::fmt::Write as _;
+    let category = match state.and_then(|s| s.device_fault.as_deref()) {
+        Some("busy") => Some("占用"),
+        Some("unavailable") => Some("不可用"),
+        Some("cooldown") => Some("冷却"),
+        Some("blocked") => Some("检查阻塞"),
+        Some("worker_stopped") => Some("设备线程停止"),
+        _ => None,
+    };
+    let fault = if has_error
+        || category.is_some()
+        || state.is_some_and(|s| {
+            s.sample_stale
+                || s.diagnostic.is_some()
+                || [
+                    s.doctor.levels.usb,
+                    s.doctor.levels.bulk,
+                    s.doctor.levels.official,
+                    s.doctor.levels.descriptor,
+                ]
+                .contains(&CheckLevel::Blocked)
+        }) {
+        "需检查"
+    } else if state.is_some() {
+        "无已知异常"
+    } else {
+        "未连接"
+    };
+    let mut text = format!(
         "VK Display Studio {local}\n后台 {remote}\n系统 DPI {native} · 界面 {scale}%\n模式 {mode}\n状态 {fault}"
-    )
+    );
+    if let Some(s) = state {
+        if let Some(category) = category {
+            let _ = write!(text, "\n设备故障类别 {category}");
+        }
+        if s.device_fault.as_deref() == Some("cooldown")
+            && let Some(ms) = s.cooldown_ms
+        {
+            let _ = write!(text, "\n最近报告的冷却剩余 {:.1} 秒", ms as f64 / 1000.);
+        }
+        if let Some(ms) = s.sample_age_ms {
+            let _ = write!(
+                text,
+                "\n最近有效采样 {:.1} 秒前{}",
+                ms as f64 / 1000.,
+                if s.sample_stale {
+                    "（已过期）"
+                } else {
+                    ""
+                }
+            );
+        } else if s.sample_stale {
+            text.push_str("\n采样已过期");
+        }
+    }
+    text
 }
 
 pub(super) fn launch_mock_at(path: &std::path::Path, demo: bool) -> std::io::Result<()> {
@@ -208,11 +246,45 @@ pub(super) fn launch_mock_at(path: &std::path::Path, demo: bool) -> std::io::Res
 mod tests {
     use super::*;
     #[test]
+    fn diagnostic_summary_only_copies_whitelisted_operation_fields() {
+        let mut state = super::super::tests::state("private-instance", 1);
+        state.device = "private-device".into();
+        state.diagnostic = Some("raw-private-error".into());
+        state.device_fault = Some("cooldown".into());
+        state.cooldown_ms = Some(1500);
+        state.sample_age_ms = Some(6120);
+        state.sample_stale = true;
+        let summary =
+            |s: Option<&State>| diagnostic_text("0.1.1", "未知", "模拟", false, None, 100, s);
+        let known = summary(Some(&state));
+        assert!(
+            known.contains("状态 需检查")
+                && known.contains("类别 冷却")
+                && known.contains("1.5 秒")
+        );
+        assert!(known.contains("6.1 秒前（已过期）"));
+        assert!(!known.contains("private-"));
+
+        state.device_fault = Some("private-raw-category".into());
+        state.diagnostic = None;
+        let unknown = summary(Some(&state));
+        assert!(
+            unknown.contains("状态 需检查"),
+            "stale data alone must be surfaced"
+        );
+        assert!(!unknown.contains("private-"));
+        assert!(!unknown.contains("冷却剩余"));
+        state.sample_stale = false;
+        assert!(summary(Some(&state)).contains("状态 无已知异常"));
+        assert!(!summary(None).contains("采样"));
+    }
+
+    #[test]
     fn ignores_invalid_preferences_and_never_copies_invalid_identity() {
         assert_eq!(ui_scale(Some(125)), 125);
         assert_eq!(ui_scale(Some(999)), 100);
         let remote = display_version(Some("C:\\Users\\MyName"), Some("example.log"));
-        let summary = diagnostic_text("0.1.1", &remote, "模拟", "需检查", Some(1.5), 110);
+        let summary = diagnostic_text("0.1.1", &remote, "模拟", true, Some(1.5), 110, None);
         assert!(summary.contains("未知") && summary.contains("150%"));
         assert!(!summary.contains("MyName"));
         assert!(mismatch(Some("0.1.0"), None));

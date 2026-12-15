@@ -61,6 +61,9 @@ struct SamplingPlan {
     sensors: Sensors,
     music: bool,
     epoch: u64,
+    waiting_since: Instant,
+    last_sample: Option<Instant>,
+    stale: bool,
 }
 impl SamplingPlan {
     fn new(cfg: &Config) -> Self {
@@ -68,6 +71,9 @@ impl SamplingPlan {
             sensors: cfg.sensor.clone(),
             music: Self::music_card(cfg),
             epoch: 0,
+            waiting_since: Instant::now(),
+            last_sample: None,
+            stale: false,
         }
     }
     fn music_card(cfg: &Config) -> bool {
@@ -81,6 +87,9 @@ impl SamplingPlan {
         self.epoch = self.epoch.wrapping_add(1);
         if self.sensors != cfg.sensor {
             self.sensors = cfg.sensor.clone();
+            self.waiting_since = Instant::now();
+            self.last_sample = None;
+            self.stale = false;
             // Immediately remove readings from the previous source/adapter.
             *current = Reading {
                 music: current.music.take().filter(|_| music),
@@ -96,9 +105,52 @@ impl SamplingPlan {
         }
         true
     }
-    fn apply(&self, epoch: u64, next: Reading, current: &mut Reading, cfg: &Config) -> bool {
-        if epoch != self.epoch {
+    fn timeout(&self) -> Duration {
+        Duration::from_millis((u64::from(self.sensors.interval_ms) * 3).max(5000))
+    }
+
+    fn expire(&mut self, now: Instant, current: &mut Reading) -> bool {
+        if self.stale
+            || now.saturating_duration_since(self.last_sample.unwrap_or(self.waiting_since))
+                < self.timeout()
+        {
             return false;
+        }
+        self.stale = true;
+        self.epoch = self.epoch.wrapping_add(1);
+        // Keep the independent media and clock sources alive. Raw pages and
+        // trend histories belong to the expired sample and must disappear.
+        *current = Reading {
+            clock: current.clock,
+            music: current.music.take(),
+            media: std::mem::take(&mut current.media),
+            hwinfo: "采样超时，等待恢复".into(),
+            ..Reading::default()
+        };
+        true
+    }
+
+    fn apply(
+        &mut self,
+        epoch: u64,
+        mut next: Reading,
+        current: &mut Reading,
+        cfg: &Config,
+        started: Instant,
+        now: Instant,
+    ) -> bool {
+        if epoch != self.epoch || now.saturating_duration_since(started) >= self.timeout() {
+            return false;
+        }
+        self.last_sample = Some(started);
+        self.stale = false;
+        next.clock = current.clock;
+        if cfg
+            .cards
+            .iter()
+            .any(|c| c.style == vk_core::config::CardStyle::Trend)
+        {
+            vk_core::monitor::append_trends(&mut next, current);
         }
         let redraw = visible_reading_changed(cfg, current, &next);
         *current = next;
@@ -106,7 +158,7 @@ impl SamplingPlan {
     }
 }
 
-pub fn run(opts: Options) -> io::Result<()> {
+pub fn run(mut opts: Options) -> io::Result<()> {
     if opts.usb && opts.demo {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -119,7 +171,7 @@ pub fn run(opts: Options) -> io::Result<()> {
             "--boot-profile requires --config and --no-tray; incompatible with --demo",
         ));
     }
-    let p = match opts.config {
+    let p = match opts.config.take() {
         Some(p) => p,
         None => default_path()?,
     };
@@ -153,7 +205,7 @@ pub fn run(opts: Options) -> io::Result<()> {
     let flag = quit.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
     #[cfg(windows)]
-    let desktop = crate::desktop::start(opts.tray, p.clone(), opts.usb);
+    let desktop = crate::desktop::start(opts.tray, p.clone(), &cfg.presets);
     #[cfg(windows)]
     let mut media = crate::media::Media::default();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -163,8 +215,9 @@ pub fn run(opts: Options) -> io::Result<()> {
         .spawn(move || {
             let mut s = Basic::new(opts.demo);
             while let Ok((epoch, mode, music)) = rx.recv() {
+                let started = Instant::now();
                 if read_tx
-                    .send((epoch, s.sample_for(&mode, music, Instant::now())))
+                    .send((epoch, started, s.sample_for(&mode, music, started)))
                     .is_err()
                 {
                     break;
@@ -196,18 +249,19 @@ pub fn run(opts: Options) -> io::Result<()> {
     let mut render_due = Instant::now();
     let mut controls_changed = true;
     let mut animation_no = 0u64;
-    let mut health_due = Instant::now();
+    let mut rate_start = Instant::now();
+    let mut health_due = rate_start + Duration::from_secs(1);
     let mut health_last = 0u64;
+    let mut new_frames = 0u64;
+    let mut new_frame_fps = None;
     let mut effective_fps = 0.;
     let (mut ws, mut cpu) = (None, None);
     let mut health_sampler = HealthSampler::default();
     let mut last_device = String::new();
     #[cfg(windows)]
-    let mut task_state: Option<bool> = None;
+    let mut startup = crate::startup::Startup::default();
     #[cfg(not(windows))]
-    let task_state: Option<bool> = None;
-    #[cfg(windows)]
-    desktop.presets(cfg.presets.iter().map(|p| p.name.clone()).collect());
+    let startup = crate::startup::Startup::default();
     #[cfg(windows)]
     let mut session_ack = None;
     while !quit.load(Ordering::Relaxed) {
@@ -224,27 +278,36 @@ pub fn run(opts: Options) -> io::Result<()> {
                 }
 
                 Event::Wake => {
-                    sink.control(|q| q.reconnect = true);
+                    if let Err(e) = sink.control(|q| q.wake = true) {
+                        diagnostics = Some(e.to_string());
+                    }
                     updated = true;
                     controls_changed = true;
                 }
                 Event::Pause => {
-                    paused = !paused;
+                    paused = !paused && !black;
                     frozen = (paused && frame_no != 0).then(|| frame.clone());
                     frozen_map = None;
                     if !paused {
                         black = false;
                     }
-                    sink.control(|q| q.pause = paused);
+                    if let Err(e) = sink.control(|q| {
+                        q.pause = paused;
+                        q.black = black;
+                    }) {
+                        diagnostics = Some(e.to_string());
+                    }
                     controls_changed = true;
                 }
                 Event::Reconnect => {
-                    sink.control(|q| q.reconnect = true);
+                    if let Err(e) = sink.control(|q| q.reconnect = true) {
+                        diagnostics = Some(e.to_string());
+                    }
                     updated = true;
                     controls_changed = true;
                 }
-                Event::Preset(n) => {
-                    if let Some(x) = cfg.presets.get(n) {
+                Event::Preset { shown, index } => {
+                    if let Some(x) = desktop.presets.resolve(&shown, index) {
                         let mut next = cfg.clone();
                         x.apply(&mut next);
                         match next.to_toml() {
@@ -259,6 +322,8 @@ pub fn run(opts: Options) -> io::Result<()> {
                             }
                             Err(e) => diagnostics = Some(e.to_string()),
                         }
+                    } else {
+                        desktop.stale_menu();
                     }
                 }
             }
@@ -276,7 +341,10 @@ pub fn run(opts: Options) -> io::Result<()> {
                 }
             }
         }
-        if let Ok((epoch, mut v)) = read_rx.try_recv() {
+        // Expiry also handles a disconnected sampling thread. Do not spawn
+        // replacement SDK calls while the original worker may still be busy.
+        controls_changed |= sampling.expire(now, &mut reading);
+        if let Ok((epoch, started, mut v)) = read_rx.try_recv() {
             sensor_busy = false;
             #[cfg(windows)]
             if !opts.demo {
@@ -286,18 +354,7 @@ pub fn run(opts: Options) -> io::Result<()> {
             if sampling.music && !opts.demo {
                 v.media = "GSMTC 仅在 Windows 可用".into();
             }
-            if epoch == sampling.epoch {
-                v.clock = reading.clock;
-                if cfg
-                    .cards
-                    .iter()
-                    .any(|c| c.style == vk_core::config::CardStyle::Trend)
-                {
-                    vk_core::monitor::append_trends(&mut v, &mut reading);
-                    updated = true;
-                }
-            }
-            updated |= sampling.apply(epoch, v, &mut reading, &cfg);
+            updated |= sampling.apply(epoch, v, &mut reading, &cfg, started, now);
         }
         if cfg.cards.iter().any(|c| c.metric == Metric::Clock) && now >= clock_due {
             let current = local_clock();
@@ -327,9 +384,14 @@ pub fn run(opts: Options) -> io::Result<()> {
                 log_event(profile_root, &device.desc);
                 last_device = device.desc;
             }
-            let count = device.count;
-            effective_fps = count.saturating_sub(health_last) as f32;
-            health_last = count;
+            let sent = device.count.saturating_sub(health_last);
+            let (render_rate, send_rate) =
+                frame_rates(new_frames, sent, now.duration_since(rate_start));
+            new_frame_fps = Some(render_rate);
+            effective_fps = send_rate;
+            new_frames = 0;
+            health_last = device.count;
+            rate_start = now;
             health_due = now + Duration::from_secs(1);
         }
         if save_due.is_some_and(|when| now >= when) {
@@ -365,7 +427,7 @@ pub fn run(opts: Options) -> io::Result<()> {
             }
             let out = if black {
                 frame.fill(0);
-                for p in frame.chunks_exact_mut(4) {
+                for p in frame.as_chunks_mut::<4>().0 {
                     p[3] = 255;
                 }
                 &frame[..]
@@ -373,7 +435,11 @@ pub fn run(opts: Options) -> io::Result<()> {
                 frame.copy_from_slice(renderer.render(&cfg, &reading, profile_root, animation_no));
                 &frame[..]
             };
-            if frame_no == 0 || !cfg.display.dirty_check || out != previous {
+            let changed = frame_no == 0 || out != previous;
+            if changed {
+                new_frames += 1;
+            }
+            if changed || !cfg.display.dirty_check {
                 frame_no += 1;
                 previous.copy_from_slice(out);
                 if !paused || black {
@@ -390,12 +456,13 @@ pub fn run(opts: Options) -> io::Result<()> {
             map = None;
             published = 0;
         }
-        if let Some((_, m)) = &mut map {
-            if frame_no != 0 && published != frame_no {
-                match m.publish(&frame) {
-                    Ok(_) => published = frame_no,
-                    Err(e) => diagnostics = Some(format!("预览失败：{e}")),
-                }
+        if let Some((_, m)) = &mut map
+            && frame_no != 0
+            && published != frame_no
+        {
+            match m.publish(&frame) {
+                Ok(_) => published = frame_no,
+                Err(e) => diagnostics = Some(format!("预览失败：{e}")),
             }
         }
         if frozen_seen.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(3)) {
@@ -488,17 +555,25 @@ pub fn run(opts: Options) -> io::Result<()> {
                     }
                 }
                 Request::Probe => {
+                    // Explicit retry only; a static display may otherwise skip the next draw.
+                    controls_changed |= refresh_wallpaper(&cfg, &mut renderer);
                     if !opts.usb {
                         #[cfg(windows)]
                         {
                             sink.health.lock().unwrap().doctor = crate::windows_usb::doctor();
                         }
                     } else {
-                        sink.control(|q| q.probe = true);
+                        if let Err(e) = sink.control(|q| q.probe = true) {
+                            response = Response::err(e);
+                        }
                     }
                     #[cfg(windows)]
+                    if !opts.demo
+                        && !startup.busy()
+                        && let Err(e) =
+                            startup.begin(crate::desktop::LoginTask::new(&p, opts.usb), None)
                     {
-                        task_state = crate::desktop::autostart_status(&p).ok();
+                        response = Response::err(e);
                     }
                 }
                 Request::Update {
@@ -512,6 +587,8 @@ pub fn run(opts: Options) -> io::Result<()> {
                         response = Response::err(e);
                     } else {
                         cfg = *config;
+                        #[cfg(windows)]
+                        desktop.presets.publish(&cfg.presets);
                         if sampling.sync(&cfg, &mut reading) {
                             #[cfg(windows)]
                             {
@@ -526,8 +603,6 @@ pub fn run(opts: Options) -> io::Result<()> {
                         sensor_due = Instant::now();
                         save_due = Some(now + Duration::from_millis(300));
                     }
-                    #[cfg(windows)]
-                    desktop.presets(cfg.presets.iter().map(|p| p.name.clone()).collect());
                 }
                 Request::Save => match cfg.save(&p) {
                     Ok(()) => {
@@ -543,7 +618,9 @@ pub fn run(opts: Options) -> io::Result<()> {
                         frozen_map = None;
                     }
                     paused = true;
-                    sink.control(|q| q.pause = true);
+                    if let Err(e) = sink.control(|q| q.pause = true) {
+                        response = Response::err(e);
+                    }
                 }
                 Request::Resume => {
                     paused = false;
@@ -551,19 +628,27 @@ pub fn run(opts: Options) -> io::Result<()> {
                     frozen_map = None;
                     frozen_seen = None;
                     black = false;
-                    sink.control(|q| q.pause = false);
+                    if let Err(e) = sink.control(|q| {
+                        q.pause = false;
+                        q.black = false;
+                    }) {
+                        response = Response::err(e);
+                    }
                     controls_changed = true;
                 }
                 Request::Black => {
                     black = true;
-                    sink.control(|q| q.black = true);
+                    if let Err(e) = sink.control(|q| q.black = true) {
+                        response = Response::err(e);
+                    }
                     controls_changed = true;
                 }
-                Request::Reconnect => {
-                    sink.control(|q| q.reconnect = true);
-                    black = false;
-                    controls_changed = true;
-                }
+                Request::Reconnect => match sink.control(|q| q.reconnect = true) {
+                    Ok(()) => {
+                        controls_changed = true;
+                    }
+                    Err(e) => response = Response::err(e),
+                },
                 Request::Quit => quit.store(true, Ordering::Relaxed),
                 Request::QuitMock { instance: expected } => {
                     if !mock_restart_allowed(opts.usb, &instance, &expected) {
@@ -581,15 +666,28 @@ pub fn run(opts: Options) -> io::Result<()> {
                     }
                 }
 
-                Request::Autostart { enable: _enable } => {
-                    #[cfg(windows)]
-                    match crate::desktop::set_autostart(&p, opts.usb, _enable) {
-                        Ok(()) => task_state = Some(_enable),
-                        Err(e) => response = Response::err(e),
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        response = Response::err("计划任务自启仅在 Windows 可用");
+                Request::Autostart { enable, expected } => {
+                    if !autostart_confirmed(
+                        expected.as_ref(),
+                        &instance,
+                        &opts,
+                        startup.state,
+                        enable,
+                    ) {
+                        response = Response::err("自启目标或状态已改变，请重新检测并确认");
+                    } else {
+                        #[cfg(windows)]
+                        {
+                            if let Err(e) = startup
+                                .begin(crate::desktop::LoginTask::new(&p, opts.usb), Some(enable))
+                            {
+                                response = Response::err(e);
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            response = Response::err("计划任务自启仅在 Windows 可用");
+                        }
                     }
                 }
             }
@@ -602,7 +700,7 @@ pub fn run(opts: Options) -> io::Result<()> {
                     revision: version.number,
                     persisted: !version.dirty,
                     config: cfg.clone(),
-                    reading: reading.clone(),
+                    reading: reading.for_status(),
                     device: health.desc,
                     frame_no,
                     paused,
@@ -616,21 +714,42 @@ pub fn run(opts: Options) -> io::Result<()> {
                     working_set: ws,
                     cpu,
                     effective_fps,
-                    autostart: task_state,
+                    new_frame_fps,
+                    sample_age_ms: sampling.last_sample.map(|t| t.elapsed().as_millis() as u64),
+                    sample_stale: sampling.stale,
+                    device_fault: health.fault.map(str::to_owned),
+                    cooldown_ms: health
+                        .cooldown_until
+                        .and_then(|end| end.checked_duration_since(Instant::now()))
+                        .map(|d| d.as_millis() as u64),
+                    autostart: startup.state,
+                    autostart_guarded: cfg!(windows),
+                    #[cfg(windows)]
+                    autostart_pending: startup.busy(),
+                    #[cfg(not(windows))]
+                    autostart_pending: false,
+                    autostart_error: startup.error.map(str::to_owned),
                 });
             }
-            if let Err(e) = ep.reply(&mut stream, &response) {
-                if trace {
-                    eprintln!("mock response failed: {e}");
-                }
+            if let Err(e) = ep.reply(&mut stream, &response)
+                && trace
+            {
+                eprintln!("mock response failed: {e}");
             }
         }
+        if quit.load(Ordering::Relaxed) {
+            break;
+        }
+        #[cfg(windows)]
+        startup.poll(Instant::now());
         thread::sleep(Duration::from_millis(if map.is_some() || animated {
             10
         } else {
             25
         }));
     }
+    #[cfg(windows)]
+    startup.cancel();
     let result = sink.shutdown(cfg.display.clear_on_exit);
     #[cfg(windows)]
     if let Some(ack) = session_ack {
@@ -639,6 +758,53 @@ pub fn run(opts: Options) -> io::Result<()> {
     let save = if version.dirty { cfg.save(&p) } else { Ok(()) };
     log_event(profile_root, &format!("daemon stopped: {result:?}"));
     save
+}
+
+// Called only at the end of a window lasting at least a second.
+fn frame_rates(changed: u64, sent: u64, elapsed: Duration) -> (f32, f32) {
+    let seconds = elapsed.as_secs_f32();
+    (changed as f32 / seconds, sent as f32 / seconds)
+}
+
+fn refresh_wallpaper(cfg: &Config, renderer: &mut Renderer) -> bool {
+    if cfg.background.path.is_empty() {
+        return false;
+    }
+    renderer.reload_wallpaper();
+    true
+}
+
+fn autostart_confirmed(
+    expected: Option<&vk_core::ipc::AutostartTarget>,
+    instance: &str,
+    opts: &Options,
+    state: Option<bool>,
+    enable: bool,
+) -> bool {
+    !opts.demo
+        && state == Some(!enable)
+        && expected.is_some_and(|t| t.instance == instance && t.mock != opts.usb)
+}
+
+#[test]
+fn rejects_unconfirmed_changed_and_demo_autostart_targets() {
+    use vk_core::ipc::AutostartTarget;
+    let mut opts = Options::default();
+    let target = AutostartTarget {
+        instance: "A".into(),
+        mock: true,
+    };
+    let t = Some(&target);
+    assert!(autostart_confirmed(t, "A", &opts, Some(false), true));
+    assert!(!autostart_confirmed(t, "A", &opts, None, true));
+    assert!(!autostart_confirmed(t, "B", &opts, Some(false), true));
+    assert!(!autostart_confirmed(t, "A", &opts, Some(true), true));
+    assert!(!autostart_confirmed(None, "A", &opts, Some(false), true));
+    opts.usb = true;
+    assert!(!autostart_confirmed(t, "A", &opts, Some(false), true));
+    opts.usb = false;
+    opts.demo = true;
+    assert!(!autostart_confirmed(t, "A", &opts, Some(false), true));
 }
 
 fn mock_restart_allowed(usb: bool, current: &str, expected: &str) -> bool {
@@ -662,17 +828,20 @@ fn demo_doctor(mode: vk_core::ipc::DemoDoctor, count: u64) -> crate::sink::Healt
     match mode {
         DemoDoctor::Normal => {}
         DemoDoctor::Conflict => {
+            h.fault = Some("blocked");
             h.desc = "演练：MythCool 冲突".into();
             h.doctor.official = "演练：检测到官方程序（没有实际检测）".into();
             h.doctor.levels.official = CheckLevel::Blocked;
         }
         DemoDoctor::Descriptor => {
+            h.fault = Some("blocked");
             h.desc = "演练：USB 描述符异常".into();
             h.doctor.descriptor = "演练：通用描述符异常，设备身份未确认。".into();
             h.doctor.descriptor_anomaly = true;
             h.doctor.levels.descriptor = CheckLevel::Attention;
         }
         DemoDoctor::Cooldown => {
+            h.fault = Some("cooldown");
             h.desc = "演练：处于重连冷却（不执行重连）".into();
             h.doctor.usb = h.desc.clone();
             h.doctor.levels.usb = CheckLevel::Attention;
@@ -738,15 +907,14 @@ fn log_event(root: &std::path::Path, msg: &str) {
         .create(true)
         .append(true)
         .open(d.join(format!("vk-{day}.log")))
+        && f.metadata().is_ok_and(|m| m.len() < 512 * 1024)
     {
-        if f.metadata().is_ok_and(|m| m.len() < 512 * 1024) {
-            let msg = msg
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(350)
-                .collect::<String>();
-            let _ = writeln!(f, "{sec} {msg}");
-        }
+        let msg = msg
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(350)
+            .collect::<String>();
+        let _ = writeln!(f, "{sec} {msg}");
     }
 }
 
@@ -764,6 +932,7 @@ mod tests {
         };
         let mut plan = SamplingPlan::new(&cfg);
         let old = plan.epoch;
+        let now = Instant::now();
         cfg.sensor.source = SensorSource::Nvml;
         assert!(plan.sync(&cfg, &mut live));
         assert!(live.gpu_name.is_empty());
@@ -774,15 +943,15 @@ mod tests {
             gpu_pct: Some(55),
             ..Reading::default()
         };
-        assert!(!plan.apply(old, data.clone(), &mut live, &cfg));
+        assert!(!plan.apply(old, data.clone(), &mut live, &cfg, now, now));
         assert!(live.gpu_name.is_empty());
-        assert!(plan.apply(plan.epoch, data, &mut live, &cfg));
+        assert!(plan.apply(plan.epoch, data, &mut live, &cfg, now, now));
         assert_eq!(live.gpu_pct, Some(55));
         let status_only = Reading {
             hwinfo: "new diagnostic".into(),
             ..live.clone()
         };
-        assert!(!plan.apply(plan.epoch, status_only, &mut live, &cfg));
+        assert!(!plan.apply(plan.epoch, status_only, &mut live, &cfg, now, now));
         assert_eq!(live.hwinfo, "new diagnostic");
 
         cfg.cards = vec![Card::metric(Metric::Music)];
@@ -799,10 +968,93 @@ mod tests {
                 ..Reading::default()
             },
             &mut live,
-            &cfg
+            &cfg,
+            now,
+            now
         ));
         assert!(live.music.is_none());
     }
+    #[test]
+    fn static_wallpaper_probe_recovers_a_replaced_file_and_its_frame() {
+        let root = std::env::temp_dir().join(random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("backdrop.png");
+        let mut cfg = Config::default();
+        let mut renderer = Renderer::new();
+        let reading = Reading::default();
+        assert!(!refresh_wallpaper(&cfg, &mut renderer));
+        cfg.background.path = "backdrop.png".into();
+        cfg.background.effect = Effect::Off;
+        cfg.display.dirty_check = true;
+        let save = |rgb| {
+            image::RgbImage::from_pixel(2, 2, image::Rgb(rgb))
+                .save(&path)
+                .unwrap()
+        };
+        save([255, 0, 0]);
+        let red = renderer.render(&cfg, &reading, &root, 0).to_vec();
+        std::fs::write(&path, b"not a wallpaper").unwrap();
+        assert!(refresh_wallpaper(&cfg, &mut renderer));
+        assert_ne!(red, renderer.render(&cfg, &reading, &root, 0));
+        assert!(renderer.wallpaper_warning.is_some());
+        save([0, 255, 0]);
+        assert!(refresh_wallpaper(&cfg, &mut renderer));
+        let green = renderer.render(&cfg, &reading, &root, 0).to_vec();
+        assert!(renderer.wallpaper_warning.is_none());
+        assert_ne!(red, green);
+        save([255, 0, 0]);
+        assert!(refresh_wallpaper(&cfg, &mut renderer));
+        assert_eq!(red, renderer.render(&cfg, &reading, &root, 0));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn static_refreshes_are_transfers_not_new_frames() {
+        assert_eq!(frame_rates(0, 3, Duration::from_secs(3)), (0., 1.));
+        assert_eq!(frame_rates(3, 6, Duration::from_millis(1500)), (2., 4.));
+        assert_eq!(frame_rates(5, 0, Duration::from_secs(1)), (5., 0.));
+    }
+
+    #[test]
+    fn stale_values_are_cleared_once_then_fresh_data_recovers() {
+        let mut cfg = Config::default();
+        cfg.sensor.interval_ms = 1000;
+        let mut plan = SamplingPlan::new(&cfg);
+        let t = plan.waiting_since;
+        let mut current = Reading {
+            clock: Some((8, 30, 0)),
+            ..Default::default()
+        };
+        let mut data = Reading {
+            cpu_pct: Some(90),
+            ..Default::default()
+        };
+        data.raw("source", "group", "name", 90, "%");
+        let old = plan.epoch;
+        plan.apply(old, data.clone(), &mut current, &cfg, t, t);
+        current.trends[0].push_back(Some(90.));
+        assert!(!plan.expire(t + Duration::from_millis(4999), &mut current));
+        let end = t + Duration::from_secs(5);
+        assert!(plan.expire(end, &mut current));
+        assert!(plan.stale && current.cpu_pct.is_none());
+        assert!(current.sensor_rows.is_empty() && current.trends[0].is_empty());
+        assert_eq!(current.clock, Some((8, 30, 0)));
+        assert!(!plan.expire(end, &mut current));
+        assert!(!plan.apply(old, data.clone(), &mut current, &cfg, end, end));
+        assert!(!plan.apply(plan.epoch, data.clone(), &mut current, &cfg, t, end));
+        assert!(plan.stale);
+        plan.apply(plan.epoch, data, &mut current, &cfg, end, end);
+        assert!(!plan.stale);
+        assert_eq!(current.cpu_pct, Some(90));
+        assert_eq!(current.sensor_rows.len(), 1);
+        cfg.sensor.interval_ms = 5000;
+        plan.sync(&cfg, &mut current);
+        assert_eq!(plan.last_sample, None);
+        assert_eq!(plan.timeout(), Duration::from_secs(15));
+        assert!(plan.expire(plan.waiting_since + plan.timeout(), &mut current));
+    }
+
     #[test]
     fn rejects_outdated_edit() {
         let mut v = Version {

@@ -10,7 +10,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use tiny_skia::{IntSize, Paint, Pixmap, Rect, Transform};
+use tiny_skia::{Paint, Pixmap, Rect, Transform};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -69,6 +69,42 @@ pub struct Reading {
     pub sensor_rows: Vec<SensorRow>,
 }
 impl Reading {
+    /// Copy only the fields sent in the IPC status. The renderer keeps the
+    /// cover pixels, trends and raw sensor rows in the original sample.
+    pub fn for_status(&self) -> Self {
+        Self {
+            cpu_name: self.cpu_name.clone(),
+            cpu_pct: self.cpu_pct,
+            cpu_temp: self.cpu_temp,
+            cpu_watts: self.cpu_watts,
+            gpu_name: self.gpu_name.clone(),
+            gpu_pct: self.gpu_pct,
+            gpu_temp: self.gpu_temp,
+            gpu_watts: self.gpu_watts,
+            vram_used: self.vram_used,
+            vram_total: self.vram_total,
+            ram_used: self.ram_used,
+            ram_total: self.ram_total,
+            up: self.up,
+            down: self.down,
+            music: self.music.as_ref().map(|music| Music {
+                title: music.title.clone(),
+                artist: music.artist.clone(),
+                playing: music.playing,
+                cover: Vec::new(),
+            }),
+            hwinfo: self.hwinfo.clone(),
+            lhm: self.lhm.clone(),
+            adlx: self.adlx.clone(),
+            nvml: self.nvml.clone(),
+            nvml_adapters: self.nvml_adapters.clone(),
+            media: self.media.clone(),
+            clock: None,
+            trends: Default::default(),
+            sensor_rows: Vec::new(),
+        }
+    }
+
     pub fn raw(
         &mut self,
         source: &str,
@@ -254,7 +290,9 @@ impl Tile {
 pub struct Renderer {
     frame: Pixmap,
     wallpaper: Option<Pixmap>,
-    cached: Option<Background>,
+    wallpaper_source: Option<Vec<u8>>,
+    cached: Option<(PathBuf, Background)>,
+    wallpaper_dim: Option<u8>,
     font: FontSystem,
     swash: SwashCache,
     small: Buffer,
@@ -268,7 +306,9 @@ impl Renderer {
         Self {
             frame: Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap(),
             wallpaper: None,
+            wallpaper_source: None,
             cached: None,
+            wallpaper_dim: None,
             swash: SwashCache::new(),
             small: Buffer::new(&mut font, Metrics::new(14., 19.)),
             medium: Buffer::new(&mut font, Metrics::new(19., 24.)),
@@ -277,25 +317,59 @@ impl Renderer {
             wallpaper_warning: None,
         }
     }
-    pub fn render(&mut self, c: &Config, r: &Reading, root: &Path, frame_no: u64) -> &[u8] {
-        if self.cached.as_ref().is_none_or(|b| {
-            b.path != c.background.path
-                || b.crop != c.background.crop
-                || b.blur != c.background.blur
-                || b.dim != c.background.dim
+    /// Refresh the current wallpaper on the next render, even when its path is unchanged.
+    pub fn reload_wallpaper(&mut self) {
+        self.cached = None;
+    }
+
+    fn update_wallpaper(&mut self, background: &Background, root: &Path) {
+        if self.cached.as_ref().is_none_or(|(cached_root, b)| {
+            cached_root != root
+                || b.path != background.path
+                || b.crop != background.crop
+                || b.blur != background.blur
         }) {
-            self.cached = Some(c.background.clone());
-            match read_wallpaper(&c.background, root) {
-                Ok(p) => {
-                    self.wallpaper = p;
+            self.cached = Some((root.to_path_buf(), background.clone()));
+            self.wallpaper_dim = None;
+            self.wallpaper_source = match read_wallpaper(background, root) {
+                Ok(pixels) => {
                     self.wallpaper_warning = None;
+                    pixels
                 }
                 Err(e) => {
-                    self.wallpaper = None;
                     self.wallpaper_warning = Some(e.to_string());
+                    None
                 }
+            };
+            if self.wallpaper_source.is_none() {
+                self.wallpaper = None;
             }
         }
+        if let Some(source) = &self.wallpaper_source
+            && self.wallpaper_dim != Some(background.dim)
+        {
+            let pixmap = self
+                .wallpaper
+                .get_or_insert_with(|| Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap());
+            let light = 100 - u32::from(background.dim);
+            for (input, output) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut())
+            {
+                let scale = u32::from(input[3]) * light;
+                for i in 0..3 {
+                    output[i] = (u32::from(input[i]) * scale / 25500) as u8;
+                }
+                output[3] = 255;
+            }
+            self.wallpaper_dim = Some(background.dim);
+        }
+    }
+
+    pub fn render(&mut self, c: &Config, r: &Reading, root: &Path, frame_no: u64) -> &[u8] {
+        self.update_wallpaper(&c.background, root);
         if let Some(b) = &self.wallpaper {
             self.frame.data_mut().copy_from_slice(b.data());
         } else if let Some([r, g, b]) = c.background.solid {
@@ -310,10 +384,12 @@ impl Renderer {
             for (y, row) in self
                 .frame
                 .data_mut()
-                .chunks_exact_mut(WIDTH * 4)
+                .as_chunks_mut::<{ WIDTH * 4 }>()
+                .0
+                .iter_mut()
                 .enumerate()
             {
-                for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     p.copy_from_slice(&[
                         11 + (x * 13 / WIDTH) as u8,
                         17 + (y * 13 / HEIGHT) as u8,
@@ -419,7 +495,7 @@ impl Renderer {
             if let Some(m) = art {
                 let x = b.x + b.w - 62;
                 let y = b.y + (b.h - 48) / 2;
-                for (dy, src) in m.cover.chunks_exact(48 * 4).enumerate() {
+                for (dy, src) in m.cover.as_chunks::<{ 48 * 4 }>().0.iter().enumerate() {
                     let start = ((y as usize + dy) * WIDTH + x as usize) * 4;
                     self.frame.data_mut()[start..start + 48 * 4].copy_from_slice(src);
                 }
@@ -632,10 +708,10 @@ fn load_wallpaper(name: &str, root: &Path) -> io::Result<image::DynamicImage> {
     #[cfg(windows)]
     {
         use std::path::Prefix;
-        if let Some(std::path::Component::Prefix(p)) = path.components().next() {
-            if !matches!(p.kind(), Prefix::Disk(_)) {
-                return Err(io::Error::other("背景只支持本机磁盘路径"));
-            }
+        if let Some(std::path::Component::Prefix(p)) = path.components().next()
+            && !matches!(p.kind(), Prefix::Disk(_))
+        {
+            return Err(io::Error::other("背景只支持本机磁盘路径"));
         }
     }
     if std::fs::metadata(&path)?.len() > 32 * 1024 * 1024 {
@@ -649,7 +725,7 @@ fn load_wallpaper(name: &str, root: &Path) -> io::Result<image::DynamicImage> {
     reader.limits(limits);
     reader.decode().map_err(io::Error::other)
 }
-fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Pixmap>> {
+fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
     if b.path.is_empty() {
         return Ok(None);
     }
@@ -671,18 +747,7 @@ fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Pixmap>> {
     } else {
         im.blur(f32::from(b.blur)).to_rgba8()
     };
-    let mut data = im.into_raw();
-    for p in data.chunks_exact_mut(4) {
-        let a = u32::from(p[3]);
-        for x in &mut p[..3] {
-            *x = (u32::from(*x) * a * (100 - u32::from(b.dim)) / 25500) as u8;
-        }
-        p[3] = 255;
-    }
-    Ok(Pixmap::from_vec(
-        data,
-        IntSize::from_wh(WIDTH as u32, HEIGHT as u32).unwrap(),
-    ))
+    Ok(Some(im.into_raw()))
 }
 fn rect(p: &mut Pixmap, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
     let Some(rect) = Rect::from_xywh(x as f32, y as f32, w as f32, h as f32) else {
@@ -782,8 +847,14 @@ fn effects(p: &mut Pixmap, b: &Background, n: u64) {
             let intensity = u16::from(b.effect_opacity) * u16::from(100 - b.dim) / 100;
             let bands: [u16; WIDTH] =
                 std::array::from_fn(|x| (154. + 90. * (x as f64 * 0.005 - phase).sin()) as u16);
-            for (y, row) in p.data_mut().chunks_exact_mut(WIDTH * 4).enumerate() {
-                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            for (y, row) in p
+                .data_mut()
+                .as_chunks_mut::<{ WIDTH * 4 }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let y = y as u16;
                     let band = bands[x];
                     let glow = (130u16.saturating_sub(y.abs_diff(band)) * intensity) / 100;
@@ -913,6 +984,39 @@ mod tests {
         assert!(visible_reading_changed(&c, &a, &b));
     }
     #[test]
+    fn status_wire_format_omits_pixels_and_private_sample_fields() {
+        let mut source = Reading {
+            cpu_name: "CPU fixture".into(),
+            cpu_temp: Some(57),
+            nvml_adapters: vec![NvmlAdapter {
+                uuid: "fixture id".into(),
+                name: "fixture adapter".into(),
+            }],
+            lhm: "fixture provider".into(),
+            clock: Some((18, 45, 12)),
+            music: Some(Music {
+                title: "fixture track".into(),
+                artist: "fixture artist".into(),
+                playing: true,
+                cover: vec![1, 2, 3, 255],
+            }),
+            ..Reading::default()
+        };
+        source.trends[0].push_back(Some(0.5));
+        source.raw("fixture", "GPU", "usage", 82, "%");
+        let copied = source.for_status();
+        assert_eq!(
+            serde_json::to_value(&source).unwrap(),
+            serde_json::to_value(&copied).unwrap()
+        );
+        assert!(copied.sensor_rows.is_empty());
+        assert!(copied.trends[0].is_empty());
+        assert!(copied.clock.is_none());
+        assert!(copied.music.unwrap().cover.is_empty());
+        assert_eq!(source.music.unwrap().cover, [1, 2, 3, 255]);
+    }
+
+    #[test]
     fn layout_and_render() {
         let mut c = Config::default();
         let mut r = Renderer::new();
@@ -922,18 +1026,74 @@ mod tests {
         };
         let a = r.render(&c, &read, Path::new("."), 0).to_vec();
         assert_eq!(a.len(), crate::RGBA_BYTES);
-        assert!(a.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(a.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         let b = r.render(&c, &read, Path::new("."), 5);
         assert_eq!(a, b);
         c.display.flip = true;
         let b = r.render(&c, &read, Path::new("."), 5);
-        assert!(a.chunks_exact(4).rev().eq(b.chunks_exact(4)));
+        assert!(
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .rev()
+                .eq(b.as_chunks::<4>().0.iter())
+        );
         assert!(
             tiles(&c)
                 .iter()
                 .all(|b| b.x + b.w <= WIDTH as u32 && b.y + b.h <= HEIGHT as u32)
         );
     }
+    #[test]
+    fn wallpaper_dim_reuses_decoded_source_and_explicit_reload_recovers() {
+        let dir = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("wallpaper.png");
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([223, 107, 53, 129]));
+        image.save(&path).unwrap();
+        let mut background = Background {
+            path: "wallpaper.png".into(),
+            ..Config::default().background
+        };
+        let mut renderer = Renderer::new();
+        renderer.update_wallpaper(&background, &dir);
+
+        // Any fresh read would fail, so multiple successful dim values demonstrate cache reuse.
+        std::fs::remove_file(&path).unwrap();
+        let source = renderer.wallpaper_source.as_ref().unwrap().clone();
+        for dim in [0, 17, 53, 100] {
+            background.dim = dim;
+            renderer.update_wallpaper(&background, &dir);
+            assert!(renderer.wallpaper_warning.is_none());
+            let pixels = renderer.wallpaper.as_ref().unwrap().data();
+            for (rgba, out) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(pixels.as_chunks::<4>().0.iter())
+            {
+                assert_eq!(out[3], 255);
+                for i in 0..3 {
+                    let old =
+                        u32::from(rgba[i]) * u32::from(rgba[3]) * (100 - u32::from(dim)) / 25500;
+                    assert_eq!(u32::from(out[i]), old);
+                }
+            }
+        }
+
+        renderer.reload_wallpaper();
+        renderer.update_wallpaper(&background, &dir);
+        assert!(renderer.wallpaper_warning.is_some());
+        assert!(renderer.wallpaper.is_none());
+        image.save(&path).unwrap();
+        renderer.reload_wallpaper();
+        background.dim = 0;
+        renderer.update_wallpaper(&background, &dir);
+        assert!(renderer.wallpaper_warning.is_none());
+        assert!(renderer.wallpaper.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn background_failure_and_effect_are_explicit() {
         let mut c = Config::default();

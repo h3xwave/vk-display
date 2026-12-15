@@ -181,8 +181,11 @@ impl App {
             });
             if self.view == View::Canvas {
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    if u.add_enabled(self.online, egui::Button::new("保存"))
-                        .clicked()
+                    if u.add_enabled(
+                        self.online && !self.draft_conflicted() && self.draft_error.is_none(),
+                        egui::Button::new("保存"),
+                    )
+                    .clicked()
                     {
                         self.save_next = true;
                     }
@@ -681,6 +684,9 @@ impl App {
                     u.label(eyebrow("DEVICE / 01", paint));
                     u.label(RichText::new("VK03M").size(20.).strong());
                     u.label(eyebrow("MS9132 · 960 × 360 · USB HID / Bulk", paint));
+                    if let Some(state) = self.state.as_ref().filter(|_| self.online) {
+                        u.label(eyebrow(&frame_rates(state), paint));
+                    }
                 });
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                     let (label, color) = self.connection(paint);
@@ -693,9 +699,8 @@ impl App {
     }
     pub(super) fn global_status(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal(|u| {
-            let persisted = self.state.as_ref().is_some_and(|s| s.persisted)
-                && self.pending_since.is_none()
-                && !self.inflight;
+            let persisted =
+                self.state.as_ref().is_some_and(|s| s.persisted) && self.draft_base.is_none();
             dot(
                 u,
                 if self.online && persisted {
@@ -739,7 +744,6 @@ impl App {
             let (label, color) = self.connection(paint);
             dot(u, color);
             let paused = self.state.as_ref().is_some_and(|s| s.paused || s.black);
-            let fps = self.state.as_ref().map_or(0., |s| s.effective_fps);
             let mock = self.state.as_ref().is_some_and(|s| s.mock);
             u.label(
                 RichText::new(if self.online && mock && !paused && color != paint.error {
@@ -750,8 +754,10 @@ impl App {
                 .size(11.)
                 .strong(),
             );
-            if u.available_width() > 340. {
-                u.label(eyebrow(&format!("共享内存 · {fps:.1} FPS"), paint));
+            if u.available_width() > 440.
+                && let Some(state) = self.state.as_ref().filter(|_| self.online)
+            {
+                u.label(eyebrow(&frame_rates(state), paint));
             }
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                 u.add_enabled_ui(self.online, |u| {
@@ -778,9 +784,44 @@ fn daemon_cpu_label(cpu: Option<f32>) -> String {
     cpu.filter(|n| n.is_finite() && *n >= 0.)
         .map_or_else(|| "后台 CPU --".into(), |n| format!("后台 CPU {n:.2}%"))
 }
+fn frame_rates(state: &State) -> String {
+    if state.new_frame_fps.is_none() && state.effective_fps == 0. {
+        return "等待帧率统计".into();
+    }
+    let fps = |value: Option<f32>| {
+        value
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .map_or_else(|| "--".into(), |v| format!("{v:.1}"))
+    };
+    let transport = if state.mock {
+        "模拟输出"
+    } else {
+        "USB 发送"
+    };
+    format!(
+        "新帧 {} FPS / {transport} {} FPS",
+        fps(state.new_frame_fps),
+        fps(Some(state.effective_fps)),
+    )
+}
+
 #[cfg(test)]
 mod status_tests {
     use super::*;
+    #[test]
+    fn frame_rates_distinguish_startup_from_measured_zero() {
+        let mut state = super::super::tests::state("startup", 1);
+        assert_eq!(frame_rates(&state), "等待帧率统计");
+
+        state.effective_fps = 2.;
+        assert_eq!(frame_rates(&state), "新帧 -- FPS / 模拟输出 2.0 FPS");
+
+        state.mock = false;
+        state.new_frame_fps = Some(0.);
+        state.effective_fps = 0.;
+        assert_eq!(frame_rates(&state), "新帧 0.0 FPS / USB 发送 0.0 FPS");
+    }
+
     #[test]
     fn daemon_cpu_only_shows_valid_samples() {
         assert_eq!(daemon_cpu_label(Some(0.314)), "后台 CPU 0.31%");

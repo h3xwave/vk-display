@@ -2,6 +2,7 @@ use std::{
     io,
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
+    time::Instant,
 };
 use vk_core::{RGBA_BYTES, ipc::Doctor};
 #[derive(Clone, Debug)]
@@ -9,6 +10,8 @@ pub struct Health {
     pub desc: String,
     pub doctor: Doctor,
     pub count: u64,
+    pub fault: Option<&'static str>,
+    pub cooldown_until: Option<Instant>,
 }
 impl Default for Health {
     fn default() -> Self {
@@ -22,6 +25,56 @@ impl Default for Health {
                 ..Doctor::default()
             },
             count: 0,
+            fault: None,
+            cooldown_until: None,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Health {
+    pub fn set_cooldown(&mut self, deadline: Instant, desc: String) {
+        self.desc = desc;
+        self.fault = Some("cooldown");
+        self.cooldown_until = Some(deadline);
+    }
+
+    // Only called when the worker owns the lock, no panel is open, and the
+    // external guard permits a connection. The gate remains the source of truth.
+    pub fn waiting(&mut self, paused: bool, now: Instant, gate: &vk_core::recovery::ReconnectGate) {
+        let remaining = gate.remaining(now);
+        if paused {
+            self.fault = None;
+            self.cooldown_until = None;
+            if self.desc != "已暂停，恢复后将安全重连" {
+                self.desc = "已暂停，恢复后将安全重连".into();
+            }
+        } else if remaining.is_zero() {
+            self.cooldown_until = None;
+            self.fault = None;
+            self.desc = "正在连接设备".into();
+        } else if self.fault != Some("cooldown") {
+            self.set_cooldown(now + remaining, "正在等待安全重连".into());
+        }
+    }
+
+    pub fn claim<T>(&mut self, result: io::Result<T>) -> Option<T> {
+        match result {
+            Ok(handle) => {
+                self.fault = None;
+                self.desc = "已取得设备使用权，正在检查设备".into();
+                Some(handle)
+            }
+            Err(e) => {
+                let busy = e.kind() == io::ErrorKind::AlreadyExists;
+                self.fault = Some(if busy { "busy" } else { "unavailable" });
+                self.desc = if busy {
+                    "设备被另一实例占用，退出该实例后请点“安全重连”".into()
+                } else {
+                    format!("无法取得设备使用权，请检查后安全重连：{e}")
+                };
+                None
+            }
         }
     }
 }
@@ -45,6 +98,8 @@ pub enum ShutdownStatus {
 pub struct Reqs {
     pub pause: bool,
     pub reconnect: bool,
+    #[cfg(windows)]
+    pub wake: bool,
     pub probe: bool,
     #[cfg(windows)]
     pub quit: bool,
@@ -53,6 +108,44 @@ pub struct Reqs {
     pub clear_on_exit: bool,
     #[cfg(windows)]
     pub shutdown_reply: Option<mpsc::SyncSender<ShutdownStatus>>,
+}
+#[cfg(any(windows, test))]
+impl Reqs {
+    pub fn take_pending(&mut self) -> Self {
+        // Reconnect, probe and shutdown are edges; pause and black are levels.
+        let retained = Self {
+            pause: self.pause,
+            black: self.black,
+            ..Self::default()
+        };
+        std::mem::replace(self, retained)
+    }
+
+    /// A clean resend reuses the complete last wire frame. Blackout has its
+    /// own pre-encoded frame and must never overwrite the regular image.
+    pub fn wire_frame<'a>(
+        &self,
+        refresh: bool,
+        rgba: &[u8],
+        wire: &'a mut [u8],
+        black: &'a [u8],
+    ) -> Result<&'a [u8], &'static str> {
+        if self.black {
+            return Ok(black);
+        }
+        if refresh {
+            vk_core::encode(rgba, wire, vk_core::Rotation::Cw90)?;
+        }
+        Ok(wire)
+    }
+
+    pub fn should_send(&self, has_frame: bool, dirty: bool, resend_due: bool) -> bool {
+        if self.black {
+            dirty || (!self.pause && resend_due)
+        } else {
+            has_frame && !self.pause && (dirty || resend_due)
+        }
+    }
 }
 pub struct Mail {
     pub requests: Reqs,
@@ -86,9 +179,13 @@ impl Sink {
             let (tx, rx) = mpsc::sync_channel(1);
             let h = health.clone();
             let m = mail.clone();
+            let (started, ready) = mpsc::sync_channel(1);
             let worker = std::thread::Builder::new()
                 .name("vk-device".into())
-                .spawn(move || crate::windows_usb::production(m, h, rx))?;
+                .spawn(move || crate::windows_usb::production(m, h, rx, started))?;
+            ready
+                .recv()
+                .map_err(|_| io::Error::other("设备线程启动失败"))?;
             return Ok(Self {
                 health,
                 mail,
@@ -105,10 +202,18 @@ impl Sink {
             hard,
         })
     }
-    pub fn notify(&self) {
-        if let Some(s) = &self.signal {
-            let _ = s.try_send(());
+    fn notify(&self) -> io::Result<()> {
+        // A full queue already has a wakeup for this shared mailbox.
+        if let Some(s) = &self.signal
+            && let Err(mpsc::TrySendError::Disconnected(())) = s.try_send(())
+        {
+            let mut h = self.health.lock().unwrap();
+            h.fault = Some("worker_stopped");
+            h.cooldown_until = None;
+            h.desc = "设备线程已停止，请重启后台".into();
+            return Err(io::Error::other(h.desc.clone()));
         }
+        Ok(())
     }
     pub fn latest(&self, rgba: &[u8]) {
         if !self.hard {
@@ -126,21 +231,26 @@ impl Sink {
         v.copy_from_slice(rgba);
         q.next = Some(v);
         drop(q);
-        self.notify();
+        let _ = self.notify(); // The failure is visible in device health.
     }
-    pub fn control(&self, f: impl FnOnce(&mut Reqs)) {
+    pub fn control(&self, f: impl FnOnce(&mut Reqs)) -> io::Result<()> {
         f(&mut self.mail.lock().unwrap().requests);
-        self.notify();
+        self.notify()
     }
     pub fn shutdown(&mut self, clear: bool) -> ShutdownStatus {
         #[cfg(windows)]
         if let Some(worker) = self.worker.take() {
             let (answer, reply) = mpsc::sync_channel(1);
-            self.control(|q| {
-                q.quit = true;
-                q.clear_on_exit = clear;
-                q.shutdown_reply = Some(answer);
-            });
+            if self
+                .control(|q| {
+                    q.quit = true;
+                    q.clear_on_exit = clear;
+                    q.shutdown_reply = Some(answer);
+                })
+                .is_err()
+            {
+                return ShutdownStatus::Unconfirmed;
+            }
             let status = reply
                 .recv_timeout(std::time::Duration::from_millis(800))
                 .unwrap_or(ShutdownStatus::Unconfirmed);
@@ -161,6 +271,110 @@ impl Sink {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    #[test]
+    fn output_worker_coalesces_only_live_notifications() {
+        let mut s = Sink::new(false).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        s.signal = Some(tx);
+        s.control(|q| q.pause = true).unwrap();
+        s.control(|q| q.reconnect = true).unwrap();
+        assert!(s.mail.lock().unwrap().requests.reconnect);
+        drop(rx);
+        assert!(s.control(|q| q.reconnect = true).is_err());
+        assert_eq!(s.health.lock().unwrap().fault, Some("worker_stopped"));
+    }
+
+    #[test]
+    fn pauses_and_guard_recovery_never_leave_a_phantom_countdown() {
+        let mut h = Health::default();
+        let mut gate = vk_core::recovery::ReconnectGate::default();
+        let now = Instant::now();
+        let end = gate.lost(now);
+        h.set_cooldown(end, "冷却".into());
+        h.waiting(true, now, &gate);
+        assert!(h.desc.contains("恢复"));
+        assert_eq!((h.fault, h.cooldown_until), (None, None));
+        h.waiting(false, now, &gate);
+        assert_eq!((h.fault, h.cooldown_until), (Some("cooldown"), Some(end)));
+        h.fault = Some("blocked");
+        h.waiting(true, end, &gate);
+        assert_eq!((h.fault, h.cooldown_until), (None, None));
+        h.waiting(false, end, &gate);
+        assert_eq!(h.desc, "正在连接设备");
+    }
+
+    #[test]
+    fn ownership_reports_busy_until_a_successful_retry() {
+        let mut health = Health::default();
+        assert_eq!(
+            health.claim::<u8>(Err(io::ErrorKind::AlreadyExists.into())),
+            None
+        );
+        assert_eq!(health.fault, Some("busy"));
+        assert!(health.desc.contains("安全重连"));
+        assert_eq!(health.claim(Ok(42)), Some(42));
+        assert_eq!(health.fault, None);
+        let deadline = Instant::now() + vk_core::recovery::COOLDOWN;
+        health.set_cooldown(deadline, "安全重连".into());
+        assert_eq!(health.cooldown_until, Some(deadline));
+    }
+
+    #[test]
+    fn reconnect_consumes_the_request_but_never_clears_black_or_pause() {
+        for pause in [false, true] {
+            for black in [false, true] {
+                let mut mail = Reqs {
+                    pause,
+                    black,
+                    reconnect: true,
+                    ..Default::default()
+                };
+                assert!(mail.take_pending().reconnect);
+                let first = mail.take_pending();
+                assert_eq!(
+                    (first.pause, first.black, first.reconnect),
+                    (pause, black, false)
+                );
+                assert_eq!(first.should_send(true, true, false), black || !pause);
+                assert_eq!(first.should_send(false, true, false), black);
+                assert!(!first.should_send(true, false, false));
+                assert_eq!(first.should_send(true, false, true), !pause);
+            }
+        }
+    }
+
+    #[test]
+    fn static_resends_skip_encoding_until_a_new_frame_or_reconnect() {
+        use vk_core::{FRAME_BYTES, Rotation, encode};
+        let mut q = Reqs::default();
+        let mut rgba = vec![255; RGBA_BYTES];
+        let mut wire = vec![0; FRAME_BYTES];
+        let mut expected = wire.clone();
+        let mut black = wire.clone();
+        encode(&vec![0; RGBA_BYTES], &mut black, Rotation::Cw90).unwrap();
+        encode(&rgba, &mut expected, Rotation::Cw90).unwrap();
+        assert_eq!(
+            q.wire_frame(true, &rgba, &mut wire, &black).unwrap(),
+            expected
+        );
+        // An empty source would fail encoding, so this proves no conversion runs.
+        assert_eq!(
+            q.wire_frame(false, &[], &mut wire, &black).unwrap(),
+            expected
+        );
+        q.black = true;
+        assert_eq!(q.wire_frame(true, &[], &mut wire, &black).unwrap(), black);
+        assert_eq!(wire, expected);
+        q.black = false;
+        rgba[0] = 0;
+        assert_ne!(
+            q.wire_frame(true, &rgba, &mut wire, &black).unwrap(),
+            expected
+        );
+        encode(&rgba, &mut expected, Rotation::Cw90).unwrap();
+        assert_eq!(wire, expected);
+    }
+
     #[test]
     fn simulated_shutdown_never_claims_a_hardware_write() {
         let mut s = Sink::new(false).unwrap();

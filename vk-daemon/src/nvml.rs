@@ -39,6 +39,16 @@ impl Sample {
         if !r.gpu_name.is_empty() || self.name.is_empty() {
             return false;
         }
+        let usage = self.gpu_pct.filter(|v| *v <= 100).map(|v| v as u8);
+        let temp = self.temperature.filter(|v| *v <= 150).map(|v| v as i16);
+        let watts = self
+            .power_mw
+            .filter(|v| *v <= 2_000_000)
+            .map(|v| ((v + 500) / 1000) as u16);
+        let memory = self.memory.filter(|(u, t)| *t > 0 && u <= t);
+        if usage.is_none() && temp.is_none() && watts.is_none() && memory.is_none() {
+            return false;
+        }
         for (name, value, unit) in [
             ("使用率", self.gpu_pct.map(u64::from), "%"),
             ("温度", self.temperature.map(u64::from), "°C"),
@@ -51,13 +61,10 @@ impl Sample {
             }
         }
         r.gpu_name = self.name;
-        r.gpu_pct = self.gpu_pct.filter(|v| *v <= 100).map(|v| v as u8);
-        r.gpu_temp = self.temperature.filter(|v| *v <= 150).map(|v| v as i16);
-        r.gpu_watts = self
-            .power_mw
-            .filter(|v| *v <= 2_000_000)
-            .map(|v| ((v + 500) / 1000) as u16);
-        if let Some((u, t)) = self.memory.filter(|(u, t)| *t > 0 && u <= t) {
+        r.gpu_pct = usage;
+        r.gpu_temp = temp;
+        r.gpu_watts = watts;
+        if let Some((u, t)) = memory {
             r.vram_used = Some(u);
             r.vram_total = Some(t);
         }
@@ -259,9 +266,6 @@ mod win {
             let complete = cards.len() == total as usize;
             (cards, complete)
         }
-        pub(super) fn first(&self) -> Option<Sample> {
-            self.device_at(0).map(|dev| self.read(dev))
-        }
         pub(super) fn by_id(&self, uuid: &str) -> Option<Sample> {
             let lookup = self.by_uuid?;
             let id = std::ffi::CString::new(uuid).ok()?;
@@ -305,9 +309,6 @@ mod win {
 pub use win::Nvml;
 #[cfg(windows)]
 impl Nvml {
-    pub(crate) fn apply(&self, r: &mut Reading) -> bool {
-        self.first().is_some_and(|s| s.apply(r))
-    }
     pub(crate) fn read_selected(
         &self,
         cards: &[NvmlAdapter],
@@ -366,6 +367,19 @@ mod tests {
             (Some(48), Some(126), Some(8), Some(16))
         );
     }
+    #[test]
+    fn no_valid_sensor_means_no_selected_gpu() {
+        let mut r = Reading::default();
+        assert!(
+            !Sample {
+                name: "present without metrics".into(),
+                ..Default::default()
+            }
+            .apply(&mut r)
+        );
+        assert!(r.gpu_name.is_empty());
+    }
+
     #[test]
     fn never_merges_two_adapters() {
         let mut r = Reading {
