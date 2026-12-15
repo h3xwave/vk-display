@@ -11,6 +11,7 @@ mod resize;
 mod runtime;
 mod safe_canvas;
 mod theme_preview;
+mod transient_banner;
 mod wallpaper;
 #[cfg(windows)]
 pub mod win;
@@ -244,6 +245,7 @@ struct App {
     search: String,
     selected_theme: Option<String>,
     alerts: alerts::Alerts,
+    local_banner: transient_banner::Banner,
     sensor_page: Option<vk_core::ipc::SensorPage>,
     sensor_offset: usize,
     sensor_refresh: Option<Instant>,
@@ -322,6 +324,7 @@ impl App {
             search: String::new(),
             selected_theme: None,
             alerts: alerts::Alerts::new(&preferences.alerts),
+            local_banner: transient_banner::Banner::default(),
             sensor_page: None,
             sensor_offset: 0,
             sensor_refresh: None,
@@ -625,6 +628,7 @@ impl App {
         let (region, resp) = ui.allocate_exact_size(geometry.area, egui::Sense::hover());
         let r = geometry.screen(region);
         let painter = ui.painter_at(region);
+        let banner = self.local_banner_frame(ui, r, Instant::now());
         if mode == canvas_stage::Mode::Editor {
             canvas_stage::workbench(&painter, region, paint, ui.visuals().dark_mode);
             canvas_stage::prototype_bezel(&painter, r, size);
@@ -649,6 +653,7 @@ impl App {
                 Color32::WHITE,
             );
             if mode == canvas_stage::Mode::Editor && self.online {
+                let block_drag = self.local_banner.blocks_card_drag(ui.ctx());
                 let dragging =
                     ui.ctx().dragged_id().is_some() || egui::DragAndDrop::has_any_payload(ui.ctx());
                 if (!dragging && ui.rect_contains_pointer(r))
@@ -670,15 +675,29 @@ impl App {
                 }
                 let flipped = self.draft.display.flip;
                 let snapped = self.draft.display.grid_snap;
-                let (press_pos, pointer, pressed, released) = ui.input(|input| {
+                let tracks_release = self.local_banner.tracks_release(ui.ctx());
+                let (press_pos, pointer, release_pos, pressed, released) = ui.input(|input| {
                     let primary = egui::PointerButton::Primary;
+                    let released = input.pointer.button_released(primary);
+                    // A later move in the same input batch must not change
+                    // whether the actual release was on the local banner.
+                    let release_pos = if released && tracks_release {
+                        primary_release_pos(input)
+                    } else {
+                        None
+                    };
                     (
                         input.pointer.press_origin(),
                         input.pointer.interact_pos(),
+                        release_pos,
                         input.pointer.button_pressed(primary),
-                        input.pointer.button_released(primary),
+                        released,
                     )
                 });
+                let batched_release = release_pos.filter(|pos| Some(*pos) != pointer);
+                let pointer = release_pos.or(pointer);
+                let over_banner =
+                    pointer.is_some_and(|p| banner.as_ref().is_some_and(|frame| frame.covers(p)));
                 let visible = painter.clip_rect().intersect(r);
                 let view = PlacementView {
                     host: resp.id,
@@ -690,7 +709,7 @@ impl App {
                     flipped,
                 };
                 let displayed = self.placement_view.replace(view);
-                if pressed {
+                if pressed && !block_drag {
                     // egui hit-tests the widgets from the last displayed pass.
                     // Don't reinterpret that press in a reflowed preview.
                     self.placement_press = displayed;
@@ -700,6 +719,21 @@ impl App {
                 let mut keep_focus = false;
                 let mut nudged = None;
                 let bounds = tiles(&self.draft);
+                // A subsequent move can make egui's hovered widget differ
+                // from the release target. For that batch only, hit-test the
+                // actual release in the visible canvas and its frontmost card.
+                let batched_target = batched_release
+                    .filter(|&p| {
+                        !block_drag
+                            && !over_banner
+                            && visible.contains(p)
+                            && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
+                    })
+                    .and_then(|p| {
+                        bounds
+                            .iter()
+                            .rposition(|&tile| card_tile_rect(r, tile, size, flipped).contains(p))
+                    });
                 for (i, b) in bounds.iter().copied().enumerate() {
                     let q = card_tile_rect(r, b, size, flipped);
                     let card = &self.draft.cards[i];
@@ -750,7 +784,7 @@ impl App {
                             u.close();
                         }
                     });
-                    if tile.drag_started_by(egui::PointerButton::Primary) {
+                    if !block_drag && tile.drag_started_by(egui::PointerButton::Primary) {
                         if let Some(initial) = placement {
                             if let (Some(view), Some(start)) =
                                 (self.placement_press.take(), press_pos)
@@ -783,9 +817,12 @@ impl App {
                         self.active = i;
                         self.inspector = Inspector::Card;
                     }
-                    let hovered_card = tile
-                        .dnd_hover_payload::<CardDrag>()
-                        .filter(|item| item.from != i && item.cards == self.draft.cards);
+                    let hovered_card = if over_banner {
+                        None
+                    } else {
+                        tile.dnd_hover_payload::<CardDrag>()
+                            .filter(|item| item.from != i && item.cards == self.draft.cards)
+                    };
                     if hovered_card.is_some() || i == self.active || tile.hovered() {
                         let stroke = match hovered_card {
                             Some(item) if reordered(&self.draft.cards, item.from, i).is_some() => {
@@ -844,9 +881,18 @@ impl App {
                         }
                     }
                     let item = if released
+                        && !block_drag
+                        && !over_banner
+                        && release_pos.is_none_or(|pos| q.contains(pos))
                         && egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
                     {
-                        tile.dnd_release_payload::<CardDrag>()
+                        if batched_release.is_none() {
+                            tile.dnd_release_payload::<CardDrag>()
+                        } else if batched_target == Some(i) {
+                            egui::DragAndDrop::take_payload::<CardDrag>(ui.ctx())
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -869,7 +915,11 @@ impl App {
                     let unchanged = drag.view.same_surface(view)
                         && drag.cards == self.draft.cards
                         && drag.snapped == snapped;
-                    if unchanged && let Some(pointer) = pointer.filter(|p| visible.contains(*p)) {
+                    if unchanged
+                        && !block_drag
+                        && !over_banner
+                        && let Some(pointer) = pointer.filter(|p| visible.contains(*p))
+                    {
                         let target =
                             drag.target(pointer - drag.view.screen.min, drag.view.scale, &bounds);
                         target.paint(&painter, r, size, paint.blue, &drag);
@@ -882,6 +932,12 @@ impl App {
                     if released || !unchanged {
                         egui::DragAndDrop::take_payload::<PlacementDrag>(ui.ctx());
                     }
+                }
+                if over_banner
+                    && !released
+                    && egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 }
                 if released {
                     self.placement_press = None;
@@ -896,6 +952,9 @@ impl App {
                 egui::FontId::proportional(19.),
                 Color32::from_rgb(153, 172, 204),
             );
+        }
+        if let Some(frame) = banner {
+            self.draw_local_banner(ui, frame, paint);
         }
         if self.clean && self.state.as_ref().is_some_and(|s| s.black) {
             let overlay = egui::Rect::from_center_size(r.center(), egui::vec2(112., 31.));
@@ -1469,6 +1528,7 @@ impl App {
     }
     fn draw_workspace(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
+        self.begin_local_banner_input(ctx);
         if self.view != View::Themes {
             self.thumbs.clear();
             self.theme_preview.close();
@@ -2062,6 +2122,9 @@ impl App {
     }
 
     fn schedule_workspace(&mut self, ctx: &egui::Context) {
+        if self.local_banner_blocked(ctx).is_some() {
+            self.local_banner.hide();
+        }
         let mode_changed = self.output_mode.swap(self.clean, Ordering::Relaxed) != self.clean;
         let next = if ctx.input(|i| i.viewport().minimized == Some(true)) {
             PREVIEW_OFF
@@ -2415,6 +2478,18 @@ fn preview_cadence_backs_off_and_retains_interactive_rate() {
     assert_eq!(frame_period(true, false, true), None);
     assert_eq!(frame_period(true, true, false), Some(IDLE_FRAME));
     assert_eq!(frame_period(true, true, true), Some(ACTIVE_FRAME));
+}
+
+fn primary_release_pos(input: &egui::InputState) -> Option<egui::Pos2> {
+    input.events.iter().find_map(|event| match *event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            ..
+        } => Some(pos),
+        _ => None,
+    })
 }
 
 fn move_card(cards: &mut Vec<Card>, item: &CardDrag, to: usize) -> bool {

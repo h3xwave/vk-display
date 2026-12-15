@@ -87,6 +87,14 @@ impl App {
                 });
             });
             ui.add_space(3.);
+            let block_drag = self.local_banner.blocks_card_drag(ui.ctx());
+            let batched_release = if self.local_banner.tracks_release(ui.ctx()) {
+                ui.input(|input| {
+                    primary_release_pos(input).filter(|&p| Some(p) != input.pointer.interact_pos())
+                })
+            } else {
+                None
+            };
             let mut moved = None;
             for (i, card) in self.draft.cards.iter().enumerate() {
                 let title = layer_title(card);
@@ -164,7 +172,7 @@ impl App {
                     paint.muted,
                 );
                 let row = row.on_hover_text(label);
-                if row.drag_started_by(egui::PointerButton::Primary) {
+                if !block_drag && row.drag_started_by(egui::PointerButton::Primary) {
                     egui::DragAndDrop::set_payload(
                         ui.ctx(),
                         CardDrag {
@@ -195,8 +203,24 @@ impl App {
                         egui::StrokeKind::Inside,
                     );
                 }
-                if let Some(payload) = row.dnd_release_payload::<CardDrag>() {
-                    moved = Some((payload, i));
+                if !block_drag {
+                    // The rail runs before the canvas; don't consume its
+                    // drop just because the pointer later moved over a row.
+                    let payload = if let Some(p) = batched_release {
+                        if row.interact_rect.contains(p)
+                            && ui.ctx().layer_id_at(p) == Some(row.layer_id)
+                            && egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
+                        {
+                            egui::DragAndDrop::take_payload::<CardDrag>(ui.ctx())
+                        } else {
+                            None
+                        }
+                    } else {
+                        row.dnd_release_payload::<CardDrag>()
+                    };
+                    if let Some(payload) = payload {
+                        moved = Some((payload, i));
+                    }
                 }
             }
             if let Some((payload, to)) = moved
@@ -306,18 +330,6 @@ impl App {
     }
     pub(super) fn canvas_top(&mut self, ui: &mut egui::Ui, paint: Paint) {
         let reference = Preset::reference_themes();
-        let name = self
-            .draft
-            .presets
-            .iter()
-            .chain(reference.iter())
-            .find(|p| {
-                p.cards == self.draft.cards
-                    && p.visual.as_ref().is_none_or(|v| {
-                        v.background == self.draft.background && v.flip == self.draft.display.flip
-                    })
-            })
-            .map_or("当前工作布局", |p| p.name.as_str());
         ui.horizontal(|u| {
             // Lay out commands first, so an unusually long theme name cannot
             // hide zoom or the way out of the clean view.
@@ -333,6 +345,20 @@ impl App {
                             u.selectable_value(&mut self.zoom, zoom, zoom.label());
                         }
                     });
+                self.local_banner_button(u, paint);
+                let name = self
+                    .draft
+                    .presets
+                    .iter()
+                    .chain(reference.iter())
+                    .find(|p| {
+                        p.cards == self.draft.cards
+                            && p.visual.as_ref().is_none_or(|v| {
+                                v.background == self.draft.background
+                                    && v.flip == self.draft.display.flip
+                            })
+                    })
+                    .map_or("当前工作布局", |p| p.name.as_str());
                 let width = u.available_width();
                 u.allocate_ui_with_layout(
                     egui::vec2(width, 28.),
