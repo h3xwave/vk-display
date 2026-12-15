@@ -1,8 +1,9 @@
 mod tabular;
 
 use super::{FanReading, Reading, Renderer, Tile, optional, ratio, stats, value};
-use crate::config::{Card, DialArc, FanField, Instrument, InstrumentShape, Metric};
+use crate::config::{Card, DialArc, FanField, FanRole, Instrument, InstrumentShape, Metric};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     f32::consts::{FRAC_PI_2, TAU},
 };
@@ -172,7 +173,13 @@ pub(super) fn requests_motion(card: &Card, meter: &Instrument, reading: &Reading
 
 pub(super) fn animates(card: &Card, meter: &Instrument, reading: &Reading, tile: Tile) -> bool {
     requests_motion(card, meter, reading)
-        && dial_layout(tile, detail_rows(card), meter.ticks).icon_visible(meter)
+        && dial_layout(
+            tile,
+            detail_rows(card),
+            meter.ticks,
+            card.fan_role().is_some(),
+        )
+        .icon_visible(meter)
 }
 
 pub(super) fn visible_changed(
@@ -372,8 +379,9 @@ fn detail_rows(card: &Card) -> u8 {
     }
 }
 
-fn dial_layout(b: Tile, detail_rows: u8, show_ticks: bool) -> DialLayout {
-    let title = (b.h >= 84).then_some(b.y + 4);
+fn dial_layout(b: Tile, detail_rows: u8, show_ticks: bool, role_title: bool) -> DialLayout {
+    // Even a minimum-sized paired fan keeps its role distinct from its peer.
+    let title = (b.h >= 84 || role_title).then_some(b.y + 4);
     let detail_extra = (detail_rows >= 2 && b.h >= 158).then_some(b.y + b.h - 18);
     let detail = (detail_rows >= 1 && b.h >= 127)
         .then_some(b.y + b.h - if detail_extra.is_some() { 38 } else { 18 });
@@ -543,6 +551,25 @@ fn title(metric: Metric, field: FanField) -> &'static str {
     }
 }
 
+fn fitted_title(
+    renderer: &mut Renderer,
+    ordinary: &'static str,
+    role: Option<FanRole>,
+    width: u32,
+) -> Cow<'static, str> {
+    let Some(role) = role else {
+        return Cow::Borrowed(ordinary);
+    };
+    let complete = format!("{} · {ordinary}", role.label());
+    if renderer.measure_readout(0, &complete) <= width as f32 {
+        Cow::Owned(complete)
+    } else if renderer.measure_readout(0, role.label()) <= width as f32 {
+        Cow::Borrowed(role.label())
+    } else {
+        Cow::Borrowed(role.short_label())
+    }
+}
+
 pub(super) fn draw(
     renderer: &mut Renderer,
     card: &Card,
@@ -553,6 +580,7 @@ pub(super) fn draw(
     frame_no: u64,
 ) {
     let info = data(card.metric, meter, r);
+    let role = card.fan_role();
     let accent = card.progress.unwrap_or(card.accent);
     let title = if b.w < 125 && card.metric == Metric::Fan {
         match meter.fan_field {
@@ -578,17 +606,18 @@ pub(super) fn draw(
     match meter.shape {
         InstrumentShape::Dial | InstrumentShape::Ring => {
             let clock = card.metric == Metric::Clock;
-            let mut layout = dial_layout(b, detail_rows(card), meter.ticks);
+            let mut layout = dial_layout(b, detail_rows(card), meter.ticks, role.is_some());
             if clock && card.show_details && layout.detail.is_none() {
                 // The calendar is useful even when the dial is too short for
                 // optional telemetry. Reserve its row by shrinking the dial.
-                layout = dial_layout(Tile { h: b.h - 19, ..b }, 0, meter.ticks);
+                layout = dial_layout(Tile { h: b.h - 19, ..b }, 0, meter.ticks, false);
                 layout.detail = Some(b.y + b.h - 19);
             }
             let center = layout.center;
             let radius = layout.radius;
             if let Some(y) = layout.title {
-                renderer.draw_text((b.x + 8, y), 0, title, b.w - 16, subtitle, true);
+                let title = fitted_title(renderer, title, role, b.w - 16);
+                renderer.draw_text((b.x + 8, y), 0, &title, b.w - 16, subtitle, true);
             }
             circle(&mut renderer.frame, center, radius + 4., subdued);
             stroke_arc(
@@ -779,7 +808,8 @@ pub(super) fn draw(
                 12
             };
             let cap = cap.saturating_sub(inset.saturating_sub(12));
-            renderer.txt(b.x + inset, b.y + 10, 0, title, cap, subtitle);
+            let title = fitted_title(renderer, title, role, cap);
+            renderer.txt(b.x + inset, b.y + 10, 0, &title, cap, subtitle);
             if card.metric == Metric::Clock {
                 // Center under the asymmetric shoulder and inside the capsule
                 // rather than clipping a clock to the shorter title column.
@@ -985,6 +1015,109 @@ mod tests {
     use super::*;
 
     #[test]
+    fn assigned_fan_roles_survive_compaction_and_output_rotation() {
+        use crate::{
+            WIDTH,
+            config::{CardPlacement, Config, Effect},
+        };
+        use std::path::Path;
+        let reading = Reading {
+            fans: ["a", "b"]
+                .map(|id| FanReading {
+                    id: id.into(),
+                    label: "Chassis Fan".into(),
+                    rpm: Some(900),
+                    duty_pct: Some(31),
+                    temperature_c: None,
+                })
+                .into(),
+            ..Reading::default()
+        };
+        let mut renderer = Renderer::new();
+        assert_eq!(
+            fitted_title(&mut renderer, "风扇转速", Some(FanRole::Cpu), 224),
+            "CPU 角色 · 风扇转速"
+        );
+        let role_width = renderer.measure_readout(0, FanRole::Gpu.label()).ceil() as u32;
+        let short_width = renderer
+            .measure_readout(0, FanRole::Gpu.short_label())
+            .ceil() as u32;
+        assert_eq!(
+            fitted_title(&mut renderer, "风扇转速", Some(FanRole::Gpu), role_width),
+            "GPU 角色"
+        );
+        assert_eq!(
+            fitted_title(&mut renderer, "风扇转速", Some(FanRole::Gpu), short_width),
+            "GPU"
+        );
+
+        let mut config = Config::default();
+        config.background.effect = Effect::Off;
+        config.background.solid = Some([23, 31, 46]);
+        for (width, height) in [(450, 296), (240, 205), (96, 64)] {
+            config.cards = [("a", FanRole::Cpu, 24), ("b", FanRole::Gpu, 486)]
+                .into_iter()
+                .map(|(id, role, x)| {
+                    let mut card = Card::metric(Metric::Fan);
+                    let instrument = card.instrument.as_mut().unwrap();
+                    instrument.fan_id = Some(id.into());
+                    instrument.fan_role = Some(role);
+                    card.placement = Some(CardPlacement {
+                        x,
+                        y: 34,
+                        width,
+                        height,
+                    });
+                    card
+                })
+                .collect();
+            config.display.flip = false;
+            assert!(config.validate().is_ok());
+            let normal = renderer
+                .render(&config, &reading, Path::new("."), 0)
+                .to_vec();
+
+            // The individual channels, samples and card styles are identical.
+            // The rendered title strip distinguishes the first card by role alone.
+            let title_strip = |rgba: &[u8], x: u16| {
+                (38..52)
+                    .flat_map(|y| {
+                        let start = (y * WIDTH + usize::from(x)) * 4;
+                        rgba[start..start + usize::from(width) * 4].iter().copied()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_ne!(
+                title_strip(&normal, 24),
+                title_strip(&normal, 486),
+                "{width}x{height}"
+            );
+            config.cards[0].instrument.as_mut().unwrap().fan_role = Some(FanRole::Gpu);
+            let same_role = renderer
+                .render(&config, &reading, Path::new("."), 0)
+                .to_vec();
+            assert_eq!(
+                title_strip(&same_role, 24),
+                title_strip(&same_role, 486),
+                "{width}x{height}"
+            );
+            assert_eq!(title_strip(&normal, 486), title_strip(&same_role, 486));
+
+            config.cards[0].instrument.as_mut().unwrap().fan_role = Some(FanRole::Cpu);
+            config.display.flip = true;
+            let turned = renderer.render(&config, &reading, Path::new("."), 0);
+            assert!(
+                turned
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .eq(normal.as_chunks::<4>().0.iter().rev()),
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[test]
     fn explicitly_selected_fan_fields_and_new_upload_history_trigger_dirty_render() {
         use super::super::visible_reading_changed;
         let mut c = crate::config::Config::default();
@@ -1178,10 +1311,10 @@ mod tests {
             w: 155,
             h: 170,
         };
-        let compact = dial_layout(tile, 2, true);
+        let compact = dial_layout(tile, 2, true, false);
         assert!(compact.scale.is_none());
         assert!(compact.detail.is_some() && compact.detail_extra.is_some());
-        let large = dial_layout(Tile { h: 210, ..tile }, 2, true);
+        let large = dial_layout(Tile { h: 210, ..tile }, 2, true, false);
         assert!(large.detail.unwrap() - large.scale.unwrap() >= 20);
     }
 
@@ -1197,7 +1330,7 @@ mod tests {
             radial_unit(
                 Metric::Memory,
                 None,
-                dial_layout(b, 2, false).detail.is_some(),
+                dial_layout(b, 2, false, false).detail.is_some(),
                 96
             ),
             Some("GiB")
@@ -1207,7 +1340,7 @@ mod tests {
             radial_unit(
                 Metric::Memory,
                 None,
-                dial_layout(tall, 0, false).detail.is_some(),
+                dial_layout(tall, 0, false, false).detail.is_some(),
                 164
             ),
             Some("GiB")
@@ -1216,7 +1349,7 @@ mod tests {
             radial_unit(
                 Metric::Memory,
                 None,
-                dial_layout(tall, 2, false).detail.is_some(),
+                dial_layout(tall, 2, false, false).detail.is_some(),
                 164
             ),
             None

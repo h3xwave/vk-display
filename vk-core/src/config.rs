@@ -155,6 +155,28 @@ impl FanField {
     }
 }
 
+/// A user-assigned display role, not a claim about the channel's physical device.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FanRole {
+    Cpu,
+    Gpu,
+}
+impl FanRole {
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU 角色",
+            Self::Gpu => "GPU 角色",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Instrument {
@@ -162,6 +184,8 @@ pub struct Instrument {
     pub arc: DialArc,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fan_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan_role: Option<FanRole>,
     pub fan_field: FanField,
     pub center_icon: bool,
     pub ticks: bool,
@@ -176,6 +200,7 @@ impl Default for Instrument {
             shape: InstrumentShape::Rectangle,
             arc: DialArc::Deg270,
             fan_id: None,
+            fan_role: None,
             fan_field: FanField::Rpm,
             center_icon: true,
             ticks: true,
@@ -265,6 +290,13 @@ impl Default for Card {
     }
 }
 impl Card {
+    pub fn fan_role(&self) -> Option<FanRole> {
+        self.instrument
+            .as_ref()
+            .filter(|_| self.metric == Metric::Fan)
+            .and_then(|item| item.fan_role)
+    }
+
     pub fn metric(metric: Metric) -> Self {
         let accent = match metric {
             Metric::Fan => [0, 212, 178, 255],
@@ -710,14 +742,15 @@ impl Config {
                 && c.iter().all(|x| {
                     (1..=3).contains(&x.span)
                         && x.placement.is_none_or(CardPlacement::valid)
-                        && x.instrument
-                            .as_ref()
-                            .and_then(|item| item.fan_id.as_deref())
-                            .is_none_or(|id| {
-                                !id.is_empty()
-                                    && id.len() <= 96
-                                    && !id.chars().any(char::is_control)
-                            })
+                        && x.instrument.as_ref().is_none_or(|item| {
+                            (item.fan_role.is_none()
+                                || (x.metric == Metric::Fan && item.fan_id.is_some()))
+                                && item.fan_id.as_deref().is_none_or(|id| {
+                                    !id.is_empty()
+                                        && id.len() <= 96
+                                        && !id.chars().any(char::is_control)
+                                })
+                        })
                 })
                 && layout(c).1 <= 4
         };
@@ -1013,6 +1046,53 @@ mod tests {
 #[cfg(test)]
 mod instrument_config_tests {
     use super::*;
+
+    #[test]
+    fn fan_roles_require_an_explicit_fan_binding_and_omit_the_key_in_legacy_data() {
+        // The v0.1.1 instrument payload before a role was introduced.
+        const OLD: &str = r#"{"shape":"dial","arc":"deg270","fan_id":"probe-a","fan_field":"rpm","center_icon":true,"ticks":true}"#;
+        let instrument: Instrument = serde_json::from_str(OLD).unwrap();
+        assert_eq!(instrument.fan_role, None);
+        assert_eq!(serde_json::to_string(&instrument).unwrap(), OLD);
+
+        let mut config = Config {
+            cards: vec![Card {
+                instrument: Some(instrument),
+                ..Card::metric(Metric::Fan)
+            }],
+            ..Config::default()
+        };
+        let old_toml = config.to_toml().unwrap();
+        assert!(!old_toml.contains("fan_role"));
+        assert_eq!(
+            toml::from_str::<Config>(&old_toml)
+                .unwrap()
+                .to_toml()
+                .unwrap(),
+            old_toml
+        );
+
+        config.cards[0].instrument.as_mut().unwrap().fan_role = Some(FanRole::Cpu);
+        let paired_toml = config.to_toml().unwrap();
+        assert!(paired_toml.contains("fan_role = \"cpu\""));
+        assert_eq!(toml::from_str::<Config>(&paired_toml).unwrap(), config);
+        assert_eq!(config.cards[0].fan_role(), Some(FanRole::Cpu));
+
+        let mut invalid = config.clone();
+        invalid.cards[0].metric = Metric::Gpu;
+        assert!(invalid.validate().is_err());
+        invalid = config.clone();
+        invalid.cards[0].instrument.as_mut().unwrap().fan_id = None;
+        assert!(invalid.validate().is_err());
+        let mut preset = Preset::capture("bad role".into(), &invalid);
+        assert!(preset.cards[0].fan_role().is_some());
+        assert!(config.validate().is_ok());
+        config.presets.push(preset.clone());
+        assert!(config.validate().is_err());
+        preset.cards[0].instrument.as_mut().unwrap().fan_id = Some("probe-a".into());
+        *config.presets.last_mut().unwrap() = preset;
+        assert!(config.validate().is_ok());
+    }
 
     #[test]
     fn legacy_config_omits_new_fields_and_instruments_roundtrip() {

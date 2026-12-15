@@ -1,6 +1,7 @@
 mod alerts;
 mod canvas_stage;
 mod diagnostic_export;
+mod dual_fan;
 mod inspector;
 mod panels;
 #[cfg(test)]
@@ -244,6 +245,7 @@ struct App {
     accent: usize,
     search: String,
     selected_theme: Option<String>,
+    dual_fan_selection: dual_fan::Selection,
     alerts: alerts::Alerts,
     local_banner: transient_banner::Banner,
     sensor_page: Option<vk_core::ipc::SensorPage>,
@@ -323,6 +325,7 @@ impl App {
                 .min(workspace::ACCENTS.len() - 1),
             search: String::new(),
             selected_theme: None,
+            dual_fan_selection: dual_fan::Selection::default(),
             alerts: alerts::Alerts::new(&preferences.alerts),
             local_banner: transient_banner::Banner::default(),
             sensor_page: None,

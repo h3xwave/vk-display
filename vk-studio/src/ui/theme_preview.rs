@@ -9,7 +9,11 @@ pub(super) fn prepare_sample(config: &mut Config) {
     config.presets.clear();
     config.sensor = Default::default();
     for card in &mut config.cards {
-        if let Some(instrument) = &mut card.instrument {
+        if let Some(instrument) = &mut card.instrument
+            && instrument.fan_role.is_none()
+        {
+            // A manually named role keeps its channel binding; never replace
+            // both role channels with the same generic sample fan.
             instrument.fan_id = None;
         }
     }

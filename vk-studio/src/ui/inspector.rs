@@ -1,8 +1,11 @@
-use super::*;
+use super::{
+    dual_fan::{fan_channel_option, fan_id_label, fan_name},
+    *,
+};
 use vk_core::{
     config::{CardPlacement, DialArc, FanField, InstrumentShape},
     ipc::{MediaAction, MediaControlError},
-    monitor::{FanReading, Reading},
+    monitor::Reading,
 };
 
 impl App {
@@ -63,9 +66,10 @@ impl App {
         let [r, g, b, _] = card.border.unwrap_or(card.accent);
         let tint = Color32::from_rgb(r, g, b);
         let (kind, _) = metric_info(metric);
+        let label = card.fan_role().map_or(metric.label(), |role| role.label());
         let card_title = card.instrument.as_ref().map_or_else(
-            || metric.label().to_owned(),
-            |i| format!("{} · {}", metric.label(), shape_label(i.shape)),
+            || label.to_owned(),
+            |i| format!("{label} · {}", shape_label(i.shape)),
         );
         section(ui, paint, |u| {
             u.horizontal(|u| {
@@ -351,6 +355,7 @@ impl App {
 
     fn instrument_panel(&mut self, ui: &mut egui::Ui, paint: Paint) {
         let sample_stale = self.state.as_ref().is_some_and(|s| s.sample_stale);
+        let instance = self.state.as_ref().map_or("", |s| s.instance.as_str());
         let reading = self
             .state
             .as_ref()
@@ -409,40 +414,53 @@ impl App {
                         }
                     });
             });
-            if card.metric != before && card.metric == Metric::Fan && card.instrument.is_none() {
-                set_shape(card, InstrumentShape::Dial);
+            if card.metric != before {
+                if card.metric == Metric::Fan && card.instrument.is_none() {
+                    set_shape(card, InstrumentShape::Dial);
+                } else if card.metric != Metric::Fan
+                    && let Some(i) = &mut card.instrument
+                {
+                    i.fan_role = None;
+                }
             }
             if card.metric == Metric::Fan
                 && let Some(i) = &mut card.instrument
             {
-                let selected = i.fan_id.as_deref().map_or_else(
-                    || "自动选择".into(),
-                    |id| {
-                        reading.and_then(|r| r.selected_fan(Some(id))).map_or_else(
-                            || "已选风扇不可用".into(),
-                            |fan| fan_display_name(fans, fan),
-                        )
-                    },
-                );
+                let selected = i.fan_id.as_deref().map_or("自动选择", |id| {
+                    reading
+                        .and_then(|r| r.selected_fan(Some(id)))
+                        .map_or("已选风扇不可用", fan_name)
+                });
                 egui::ComboBox::from_id_salt("instrument_fan")
                     .width(u.available_width())
                     .truncate()
                     .selected_text(selected)
                     .show_ui(u, |u| {
-                        u.selectable_value(&mut i.fan_id, None, "自动选择");
+                        if u.selectable_label(i.fan_id.is_none(), "自动选择").clicked() {
+                            i.fan_id = None;
+                            i.fan_role = None;
+                        }
                         if let Some(reading) = reading {
-                            for fan in fans
-                                .iter()
-                                .filter(|f| reading.selected_fan(Some(&f.id)).is_some())
-                            {
-                                u.selectable_value(
-                                    &mut i.fan_id,
-                                    Some(fan.id.clone()),
-                                    fan_display_name(fans, fan),
-                                );
+                            for fan in fans.iter().filter(|f| {
+                                reading
+                                    .selected_fan(Some(&f.id))
+                                    .is_some_and(|chosen| std::ptr::eq(chosen, *f))
+                            }) {
+                                if fan_channel_option(
+                                    u,
+                                    instance,
+                                    fan,
+                                    i.fan_id.as_deref() == Some(&fan.id),
+                                    true,
+                                ) {
+                                    i.fan_id = Some(fan.id.clone());
+                                }
                             }
                         }
                     });
+                if let Some(id) = i.fan_id.as_deref() {
+                    fan_id_label(u, id);
+                }
                 egui::ComboBox::from_id_salt("instrument_fan_field")
                     .width(u.available_width())
                     .selected_text(fan_field_label(i.fan_field))
@@ -569,19 +587,6 @@ fn restore_classic(card: &mut Card) {
     if !matches!(card.metric, Metric::Fan | Metric::SystemPower) {
         card.instrument = None;
     }
-}
-
-fn fan_display_name(fans: &[FanReading], fan: &FanReading) -> String {
-    if fans
-        .iter()
-        .filter(|item| item.label == fan.label)
-        .nth(1)
-        .is_some()
-        && let Some(index) = fans.iter().position(|item| std::ptr::eq(item, fan))
-    {
-        return format!("{:02} · {}", index + 1, fan.label);
-    }
-    fan.label.clone()
 }
 
 fn shape_label(shape: InstrumentShape) -> &'static str {
@@ -987,6 +992,7 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vk_core::monitor::FanReading;
     #[test]
     fn clock_date_switch_is_visible_and_reuses_the_draft_setting_for_each_style() {
         fn label_position(shape: &egui::Shape, expected: &str) -> Option<egui::Pos2> {
@@ -1332,11 +1338,6 @@ mod tests {
         assert!(note(&reading, Some("test-b"), FanField::Duty).contains("75% PWM"));
         reading.fans[1].duty_pct = Some(101);
         assert!(note(&reading, Some("test-b"), FanField::Duty).contains("未提供"));
-        reading.fans[1].label = "A".into();
-        assert_ne!(
-            fan_display_name(&reading.fans, &reading.fans[0]),
-            fan_display_name(&reading.fans, &reading.fans[1])
-        );
         reading.fans[1].id = "test-a".into();
         assert!(note(&reading, Some("test-a"), FanField::Rpm).contains("已保留选择"));
         assert!(

@@ -529,6 +529,7 @@ impl App {
         });
     }
     pub(super) fn themes(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        self.dual_fan_theme(ui, paint);
         if !self.online {
             ui.label(eyebrow(
                 "离线浏览 · 可预览示例画面，连接后台后再应用。",
@@ -973,7 +974,9 @@ pub(super) fn canvas_dock_columns(available: f32) -> usize {
 }
 
 fn layer_title(card: &Card) -> String {
-    let metric = card.metric.label();
+    let metric = card
+        .fan_role()
+        .map_or(card.metric.label(), |role| role.label());
     if let Some(instrument) = &card.instrument {
         format!("{metric} · {}", instrument.shape.label())
     } else if card.style != CardStyle::Classic {
