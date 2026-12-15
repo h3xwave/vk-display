@@ -1,8 +1,13 @@
+mod alerts;
 mod canvas_stage;
 mod inspector;
 mod panels;
+#[cfg(test)]
+mod placement_input_tests;
 mod preview_mailbox;
+mod resize;
 mod runtime;
+mod theme_preview;
 mod wallpaper;
 #[cfg(windows)]
 pub mod win;
@@ -40,6 +45,7 @@ enum Job {
 }
 enum Output {
     Status {
+        requested: Instant,
         state: Box<State>,
         stream: u64,
     },
@@ -90,40 +96,43 @@ struct CardDrag {
     from: usize,
     cards: Vec<Card>,
 }
+#[derive(Clone, Copy)]
+struct PlacementView {
+    host: egui::Id,
+    texture: egui::TextureId,
+    screen: egui::Rect,
+    visible: egui::Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    flipped: bool,
+}
+
+impl PlacementView {
+    fn same_surface(self, current: Self) -> bool {
+        // Ignore numerical/rounding noise, but not a visible translation,
+        // scale change or newly clipped room. Compare against the press, not
+        // the previous pass, so a series of small changes cannot drift.
+        let near = |a: egui::Rect, b: egui::Rect| {
+            (a.min - b.min).abs().max_elem() <= 0.125 && (a.max - b.max).abs().max_elem() <= 0.125
+        };
+        self.host == current.host
+            && self.texture == current.texture
+            && self.pixels_per_point == current.pixels_per_point
+            && self.flipped == current.flipped
+            && near(self.screen, current.screen)
+            && near(self.visible, current.visible)
+    }
+}
+
 struct PlacementDrag {
+    view: PlacementView,
     index: usize,
     cards: Vec<Card>,
     initial: CardPlacement,
-    start: egui::Pos2,
+    grip: egui::Align2,
+    start: egui::Vec2,
     flipped: bool,
     snapped: bool,
-}
-
-impl PlacementDrag {
-    fn target(&self, pointer: egui::Pos2, scale: f32) -> CardPlacement {
-        let direction = if self.flipped { -1. } else { 1. };
-        let delta = (pointer - self.start) * (direction / scale);
-        let step = if self.snapped { 8. } else { 1. };
-        let axis = |initial: u16, change: f32, minimum: u16, maximum: u16| {
-            (((f32::from(initial) + change) / step).round() * step)
-                .clamp(f32::from(minimum), f32::from(maximum)) as u16
-        };
-        CardPlacement {
-            x: axis(
-                self.initial.x,
-                delta.x,
-                CardPlacement::LEFT,
-                CardPlacement::RIGHT - self.initial.width,
-            ),
-            y: axis(
-                self.initial.y,
-                delta.y,
-                CardPlacement::TOP,
-                CardPlacement::BOTTOM - self.initial.height,
-            ),
-            ..self.initial
-        }
-    }
 }
 
 fn card_tile_rect(area: egui::Rect, tile: Tile, scale: f32, flipped: bool) -> egui::Rect {
@@ -211,6 +220,8 @@ struct App {
     read: mpsc::Receiver<Output>,
     preview: Arc<PreviewMailbox>,
     preview_stream: u64,
+    placement_view: Option<PlacementView>,
+    placement_press: Option<PlacementView>,
     path: PathBuf,
     state: Option<State>,
     draft: Config,
@@ -228,6 +239,7 @@ struct App {
     accent: usize,
     search: String,
     selected_theme: Option<String>,
+    alerts: alerts::Alerts,
     sensor_page: Option<vk_core::ipc::SensorPage>,
     sensor_offset: usize,
     sensor_refresh: Option<Instant>,
@@ -236,6 +248,7 @@ struct App {
     theme_notice: Option<String>,
     preferences: vk_core::theme_file::Preferences,
     thumbs: Vec<(Preset, TextureHandle)>,
+    theme_preview: theme_preview::Preview,
     history: History,
     history_step: bool,
     active: usize,
@@ -275,6 +288,8 @@ impl App {
             read,
             preview,
             preview_stream: 0,
+            placement_view: None,
+            placement_press: None,
             path: cfg,
             state: None,
             draft: Config::default(),
@@ -299,6 +314,7 @@ impl App {
                 .min(workspace::ACCENTS.len() - 1),
             search: String::new(),
             selected_theme: None,
+            alerts: alerts::Alerts::new(&preferences.alerts),
             sensor_page: None,
             sensor_offset: 0,
             sensor_refresh: None,
@@ -307,6 +323,7 @@ impl App {
             theme_notice: None,
             preferences,
             thumbs: Vec::new(),
+            theme_preview: theme_preview::Preview::default(),
             history: History::default(),
             history_step: false,
             active: 0,
@@ -376,12 +393,16 @@ impl App {
                         self.sensor_page = Some(v);
                     }
                 }
-                Output::Status { state, stream } => {
+                Output::Status {
+                    requested,
+                    state,
+                    stream,
+                } => {
                     if stream != self.preview_stream {
                         self.texture = None;
                         self.preview_stream = stream;
                     }
-                    self.apply_status(*state);
+                    self.apply_status_at(*state, Some((requested, Instant::now())));
                 }
 
                 Output::Ack(s) => {
@@ -405,6 +426,7 @@ impl App {
                 Output::Bad(e) => self.error = Some(e),
                 Output::Offline => {
                     self.online = false;
+                    self.alerts.reset();
                     self.sensor_page = None;
                     self.sensor_refresh = None;
                     self.texture = None;
@@ -413,6 +435,7 @@ impl App {
                 }
             }
         }
+        self.alerts.expire(ctx);
         // An already-published frame for a not-yet-drained status stays pending.
         if self.online
             && let Some(image) = self.preview.take_image(PreviewTarget {
@@ -465,6 +488,11 @@ impl App {
         })
     }
     fn apply_status(&mut self, s: State) {
+        self.apply_status_at(s, None);
+    }
+    fn apply_status_at(&mut self, s: State, poll: Option<(Instant, Instant)>) {
+        self.alerts
+            .observe(self.state.as_ref(), &s, &self.preferences.alerts, poll);
         let session = s.media_controls.as_ref().map(|c| c.session.as_str());
         if self
             .media_flight
@@ -551,6 +579,14 @@ impl App {
             self.error = Some(format!("无法启动模拟后台：{e}"));
         }
     }
+    fn reset_placement_gesture(&mut self, ctx: &egui::Context) {
+        self.placement_view = None;
+        self.placement_press = None;
+        if egui::DragAndDrop::has_payload_of_type::<PlacementDrag>(ctx) {
+            egui::DragAndDrop::take_payload::<PlacementDrag>(ctx);
+        }
+    }
+
     fn preview(&mut self, ui: &mut egui::Ui, paint: Paint, available_height: f32) {
         let mode = if self.monitor {
             canvas_stage::Mode::Monitor
@@ -584,6 +620,9 @@ impl App {
         if !geometry.reduced {
             canvas_stage::monitor_labels(&painter, r, paint, size, pp);
         }
+        if mode != canvas_stage::Mode::Editor || !self.online || self.texture.is_none() {
+            self.reset_placement_gesture(ui.ctx());
+        }
         if let Some(t) = &self.texture {
             painter.image(
                 t.id(),
@@ -591,8 +630,10 @@ impl App {
                 egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
                 Color32::WHITE,
             );
-            if !self.clean && self.online {
-                if ui.rect_contains_pointer(r)
+            if mode == canvas_stage::Mode::Editor && self.online {
+                let dragging =
+                    ui.ctx().dragged_id().is_some() || egui::DragAndDrop::has_any_payload(ui.ctx());
+                if (!dragging && ui.rect_contains_pointer(r))
                     || egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
                 {
                     for x in column_guides() {
@@ -611,29 +652,53 @@ impl App {
                 }
                 let flipped = self.draft.display.flip;
                 let snapped = self.draft.display.grid_snap;
-                let (pressed, pointer, released) = ui.input(|input| {
+                let (press_pos, pointer, pressed, released) = ui.input(|input| {
+                    let primary = egui::PointerButton::Primary;
                     (
                         input.pointer.press_origin(),
                         input.pointer.interact_pos(),
-                        input.pointer.button_released(egui::PointerButton::Primary),
+                        input.pointer.button_pressed(primary),
+                        input.pointer.button_released(primary),
                     )
                 });
+                let visible = painter.clip_rect().intersect(r);
+                let view = PlacementView {
+                    host: resp.id,
+                    texture: t.id(),
+                    screen: r,
+                    visible,
+                    scale: size,
+                    pixels_per_point: pp,
+                    flipped,
+                };
+                let displayed = self.placement_view.replace(view);
+                if pressed {
+                    // egui hit-tests the widgets from the last displayed pass.
+                    // Don't reinterpret that press in a reflowed preview.
+                    self.placement_press = displayed;
+                }
+                self.placement_press = self.placement_press.filter(|old| old.same_surface(view));
                 let mut dropped = None;
-                for (i, b) in tiles(&self.draft).into_iter().enumerate() {
+                let bounds = tiles(&self.draft);
+                for (i, b) in bounds.iter().copied().enumerate() {
                     let q = card_tile_rect(r, b, size, flipped);
                     let card = &self.draft.cards[i];
-                    let placement = card.placement;
-                    let free = placement.is_some();
-                    let tile = ui
-                        .interact(
-                            q,
-                            resp.id.with(("preview-card", i)),
-                            egui::Sense::click_and_drag(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::Grab);
+                    let placement = card.placement.filter(|p| p.valid());
+                    let tile = ui.interact(
+                        q,
+                        resp.id.with(("preview-card", i)),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let tile = if placement.is_some()
+                        && let Some(pos) = tile.hover_pos()
+                    {
+                        tile.on_hover_cursor(resize::cursor(resize::grip(q, pos)))
+                    } else {
+                        tile.on_hover_cursor(egui::CursorIcon::Grab)
+                    };
                     let tile = if self.smoke.is_none() {
-                        tile.on_hover_text(if free {
-                            "拖动自由放置；右键切换自动布局"
+                        tile.on_hover_text(if placement.is_some() {
+                            "拖动四角缩放，拖动中间移动；Esc 取消，右键恢复自动布局"
                         } else {
                             "拖到另一张卡片调整顺序；右键可自由放置"
                         })
@@ -666,18 +731,21 @@ impl App {
                         }
                     });
                     if tile.drag_started_by(egui::PointerButton::Primary) {
-                        if free {
-                            let initial = placement.unwrap_or_else(|| placement_for_tile(b));
-                            if initial.valid()
-                                && let Some(start) = pressed.or(pointer)
+                        if let Some(initial) = placement {
+                            if let (Some(view), Some(start)) =
+                                (self.placement_press.take(), press_pos)
+                                && view.visible.contains(start)
                             {
+                                let original = card_tile_rect(view.screen, b, view.scale, flipped);
                                 egui::DragAndDrop::set_payload(
                                     ui.ctx(),
                                     PlacementDrag {
+                                        view,
                                         index: i,
                                         cards: self.draft.cards.clone(),
                                         initial,
-                                        start,
+                                        grip: resize::grip(original, start),
+                                        start: (start - view.screen.min) / view.scale,
                                         flipped,
                                         snapped,
                                     },
@@ -707,6 +775,13 @@ impl App {
                             None => egui::Stroke::new(1.5_f32, Color32::from_rgb(133, 179, 241)),
                         };
                         painter.rect_stroke(q, 3., stroke, egui::StrokeKind::Inside);
+                        if placement.is_some() && !dragging {
+                            resize::handles(&painter, q, paint.blue, |pos| {
+                                bounds[i + 1..].iter().any(|&later| {
+                                    card_tile_rect(r, later, size, flipped).contains(pos)
+                                })
+                            });
+                        }
                     }
                     if tile.clicked() {
                         self.active = i;
@@ -729,38 +804,25 @@ impl App {
                     self.active = to;
                 }
                 if let Some(drag) = egui::DragAndDrop::payload::<PlacementDrag>(ui.ctx()) {
-                    if drag.cards == self.draft.cards
-                        && drag.flipped == flipped
-                        && drag.snapped == snapped
-                        && let Some(pointer) =
-                            pointer.filter(|p| ui.clip_rect().intersect(r).contains(*p))
-                    {
-                        let to = drag.target(pointer, size);
-                        let ghost = card_tile_rect(
-                            r,
-                            Tile {
-                                x: to.x.into(),
-                                y: to.y.into(),
-                                w: to.width.into(),
-                                h: to.height.into(),
-                            },
-                            size,
-                            flipped,
-                        );
-                        painter.rect_filled(ghost, 6, paint.blue.gamma_multiply(0.14));
-                        painter.rect_stroke(
-                            ghost,
-                            6,
-                            egui::Stroke::new(2.0_f32, paint.blue),
-                            egui::StrokeKind::Inside,
-                        );
-                        if released && to != drag.initial {
-                            self.draft.cards[drag.index].placement = Some(to);
+                    let unchanged = drag.view.same_surface(view)
+                        && drag.cards == self.draft.cards
+                        && drag.snapped == snapped;
+                    if unchanged && let Some(pointer) = pointer.filter(|p| visible.contains(*p)) {
+                        let target =
+                            drag.target(pointer - drag.view.screen.min, drag.view.scale, &bounds);
+                        target.paint(&painter, r, size, paint.blue, &drag);
+                        if released && target.placement != drag.initial {
+                            self.draft.cards[drag.index].placement = Some(target.placement);
                         }
+                    } else if !released {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                     }
-                    if released {
+                    if released || !unchanged {
                         egui::DragAndDrop::take_payload::<PlacementDrag>(ui.ctx());
                     }
+                }
+                if released {
+                    self.placement_press = None;
                 }
             }
         } else {
@@ -1347,6 +1409,7 @@ impl App {
         self.poll(ctx);
         if self.view != View::Themes {
             self.thumbs.clear();
+            self.theme_preview.close();
         }
         let mut before = self.draft.clone();
         let dark = match self.appearance {
@@ -1449,7 +1512,7 @@ impl App {
             paint.apply(ctx, dark);
         }
         self.history_step = false;
-        if self.online && !ctx.wants_keyboard_input() {
+        if self.online && !ctx.wants_keyboard_input() && !self.theme_preview.is_open() {
             let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
             let redo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
             let redo_alt = egui::KeyboardShortcut::new(
@@ -1571,6 +1634,7 @@ impl App {
                 Err(e) => self.error = Some(format!("外观保存失败：{e}")),
             }
         }
+        self.alert_bar(ctx, paint);
         let width = ctx.screen_rect().width();
         let compact = width <= 950.;
         let sidebar = (width * 0.208).clamp(190., 300.);
@@ -1773,6 +1837,7 @@ impl App {
                                     View::Themes => self.themes(ui, paint),
                                     View::Device => {
                                         self.device_overview(ui, paint);
+                                        self.alert_controls(ui, paint);
                                         if self.online {
                                             self.device(ui, paint);
                                         }
@@ -1818,6 +1883,9 @@ impl App {
                 });
         }
         self.restart_dialog(ctx);
+        if self.view != View::Canvas {
+            self.reset_placement_gesture(ctx);
+        }
         if !self.online
             || self.view != View::Canvas
             || self.clean
@@ -2144,6 +2212,7 @@ fn worker(
             None => {}
         }
         if Instant::now() >= status_at {
+            let requested = Instant::now();
             match ep.send(Request::State) {
                 Ok(v) if v.ok => {
                     if let Some(s) = v.state {
@@ -2160,6 +2229,7 @@ fn worker(
                             map = None;
                         }
                         notify(Output::Status {
+                            requested,
                             state: Box::new(s),
                             stream,
                         });
@@ -2364,6 +2434,7 @@ mod tests {
         assert!(app.texture.is_none());
         out.send(Output::Offline).ok().unwrap();
         out.send(Output::Status {
+            requested: Instant::now(),
             state: Box::new(state("after", 1)),
             stream: 2,
         })
@@ -2419,6 +2490,7 @@ mod tests {
         app.draft.display.flip = true;
         app.mark_draft_edited(Instant::now() - Duration::from_millis(100));
         out.send(Output::Status {
+            requested: Instant::now(),
             state: Box::new(state("first", 8)),
             stream: 1,
         })
@@ -2887,22 +2959,26 @@ mod tests {
         );
 
         let reverse = PlacementDrag {
+            view: app.placement_view.unwrap(),
             index: 1,
             cards: app.draft.cards.clone(),
             initial: placement,
-            start: egui::Pos2::ZERO,
+            grip: egui::Align2::CENTER_CENTER,
+            start: egui::Vec2::ZERO,
             flipped: true,
             snapped: false,
         };
         assert_eq!(
-            reverse.target(egui::pos2(20., 15.), 0.5),
+            reverse.target(egui::vec2(20., 15.), 0.5, &[]).placement,
             CardPlacement {
                 x: placement.x - 40,
                 y: placement.y - 30,
                 ..placement
             }
         );
-        let border = reverse.target(egui::pos2(-5000., -5000.), 1.);
+        let border = reverse
+            .target(egui::vec2(-5000., -5000.), 1., &[])
+            .placement;
         assert_eq!(border.x + border.width, CardPlacement::RIGHT);
         assert_eq!(border.y + border.height, CardPlacement::BOTTOM);
         assert!(border.valid());

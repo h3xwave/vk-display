@@ -413,16 +413,9 @@ impl App {
         }
     }
 
-    pub(super) fn themes(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        if !self.online {
-            ui.label("连接后台后即可查看或保存此配置的视觉预设。");
-            return;
-        }
+    fn theme_actions(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal_wrapped(|u| {
-            u.label(eyebrow(
-                "从预设开始，或保存你的专属布局。缩略图为示例数据。",
-                paint,
-            ));
+            u.label(eyebrow("点击缩略图预览示例画面，确认后再应用。", paint));
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                 u.menu_button("将当前画布存为新预设", |u| {
                     u.add(
@@ -481,7 +474,7 @@ impl App {
                                 self.draft = next;
                                 self.theme_filter = 0;
                                 self.search.clear();
-                                Ok("已导入主题；在主题库选择应用。")
+                                Ok("已导入主题；请先预览，再应用到草稿。")
                             });
                     self.theme_notice = Some(
                         result
@@ -508,6 +501,16 @@ impl App {
                 }
             });
         });
+    }
+    pub(super) fn themes(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        if !self.online {
+            ui.label(eyebrow(
+                "离线浏览 · 可预览示例画面，连接后台后再应用。",
+                paint,
+            ));
+        } else {
+            self.theme_actions(ui, paint);
+        }
         if let Some(text) = &self.theme_notice {
             ui.label(eyebrow(text, paint));
         }
@@ -585,6 +588,7 @@ impl App {
             })
             .collect();
         if results.is_empty() {
+            self.theme_preview_dialog(ui.ctx(), paint, &[]);
             ui.label(eyebrow("没有匹配的主题。", paint));
             return;
         }
@@ -600,7 +604,8 @@ impl App {
                         egui::vec2(outer, 0.),
                         egui::Layout::top_down(egui::Align::Min),
                         |u| {
-                            let current = p.cards == self.draft.cards
+                            let current = self.state.is_some()
+                                && p.cards == self.draft.cards
                                 && p.visual.as_ref().is_none_or(|v| {
                                     v.background == self.draft.background
                                         && v.flip == self.draft.display.flip
@@ -615,10 +620,17 @@ impl App {
                                 .show(u, |u| {
                                     u.set_width(w);
                                     u.spacing_mut().item_spacing.y = 8.;
-                                    let (r, _) = u.allocate_exact_size(
-                                        egui::vec2(w, w * 360. / 960.),
-                                        egui::Sense::hover(),
+                                    let (r, image) = u.allocate_exact_size(
+                                        egui::vec2(w, w * HEIGHT as f32 / WIDTH as f32),
+                                        egui::Sense::click(),
                                     );
+                                    image.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            format!("预览 {}", p.name),
+                                        )
+                                    });
                                     u.painter()
                                         .rect_filled(r, 6., Color32::from_rgb(18, 24, 37));
                                     if let Some((_, texture)) = self.thumbs.get(*slot) {
@@ -632,6 +644,7 @@ impl App {
                                             Color32::WHITE,
                                         );
                                     }
+                                    workspace::focus_ring(u, &image, paint, 6);
                                     u.add(
                                         egui::Label::new(RichText::new(&p.name).size(14.).strong())
                                             .truncate(),
@@ -648,20 +661,18 @@ impl App {
                                         paint,
                                     ));
                                     u.horizontal_wrapped(|u| {
-                                        if u.add_enabled(
-                                            !current,
-                                            egui::Button::new(if current {
-                                                "当前正在使用"
-                                            } else {
-                                                "应用主题"
-                                            }),
-                                        )
-                                        .clicked()
+                                        let preview = u.button("预览主题");
+                                        workspace::focus_ring(u, &preview, paint, 7);
+                                        if preview.clicked()
+                                            || image.on_hover_text("预览主题").clicked()
                                         {
-                                            p.apply(&mut self.draft);
-                                            self.active = 0;
-                                            self.selected_theme = Some(p.name.clone());
-                                            self.view = View::Canvas;
+                                            self.open_theme_preview(p);
+                                        }
+                                        if current {
+                                            u.label(eyebrow("当前草稿", paint));
+                                        }
+                                        if !self.online {
+                                            return;
                                         }
                                         let starred = self.preferences.favorites.contains(&p.name);
                                         if u.button(if starred {
@@ -702,40 +713,18 @@ impl App {
                 self.selected_theme = None;
             }
         }
+        let choices: Vec<_> = results.iter().map(|(_, (_, p))| p).collect();
+        self.theme_preview_dialog(ui.ctx(), paint, &choices);
     }
     fn refresh_theme_previews(&mut self, ctx: &egui::Context, presets: &[(Option<usize>, Preset)]) {
         let mut renderer = vk_core::monitor::Renderer::new();
-        let reading = vk_core::monitor::Reading {
-            cpu_name: "示例处理器".into(),
-            cpu_pct: Some(42),
-            cpu_temp: Some(53),
-            cpu_watts: Some(47),
-            gpu_name: "示例显卡".into(),
-            gpu_pct: Some(64),
-            gpu_temp: Some(61),
-            gpu_watts: Some(137),
-            ram_used: Some(18 << 30),
-            ram_total: Some(32 << 30),
-            vram_used: Some(4 << 30),
-            vram_total: Some(12 << 30),
-            up: Some(219_000),
-            down: Some(8_598_000),
-            clock: Some((12, 34, 56)),
-            music: Some(vk_core::monitor::Music {
-                title: "霓虹轨道".into(),
-                artist: "示例曲目".into(),
-                playing: true,
-                cover: Vec::new(),
-            }),
-            ..Default::default()
-        };
+        let reading = theme_preview::sample_reading();
         self.thumbs = presets
             .iter()
             .map(|(_, p)| {
                 let mut cfg = Config::default();
                 p.apply(&mut cfg);
-                // A thumbnail is a synthetic sample, never opens a user's local wallpaper.
-                cfg.background.path.clear();
+                theme_preview::prepare_sample(&mut cfg);
                 let pixels = renderer.render(&cfg, &reading, std::path::Path::new("."), 60);
                 let image =
                     image::RgbaImage::from_raw(WIDTH as u32, HEIGHT as u32, pixels.to_vec())
@@ -827,7 +816,7 @@ impl App {
             u.add_enabled_ui(self.online, |u| {
                 let snap = u.toggle_value(&mut self.draft.display.grid_snap, "网格吸附");
                 workspace::focus_ring(u, &snap, paint, 7);
-                snap.on_hover_text("开启后，自由放置的组件在松开鼠标时贴齐网格；不改已放置组件");
+                snap.on_hover_text("自由卡片移动或缩放时，优先对齐其他卡片边缘并显示参考线，否则吸附到 8 像素网格。关闭可逐像素调整。");
                 if u.button(RichText::new("清黑屏").color(paint.error))
                     .clicked()
                 {

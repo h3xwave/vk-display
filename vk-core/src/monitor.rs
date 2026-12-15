@@ -73,6 +73,18 @@ impl FanReading {
     }
 }
 
+/// Provenance of timestamped HWiNFO channels in this reading only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HwinfoAlertSample {
+    /// Provider timestamp, not the daemon poll time. Used to detect repeated snapshots.
+    pub epoch_secs: u64,
+    /// Age at the HWiNFO read, before IPC transport.
+    pub age_secs: u8,
+    /// Exact (sensor ID, reading ID) of the normalized temperature, when from HWiNFO.
+    pub cpu_temp_id: Option<(u64, u32)>,
+    pub gpu_temp_id: Option<(u64, u32)>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub cpu_name: String,
@@ -91,6 +103,8 @@ pub struct Reading {
     pub down: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fans: Vec<FanReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwinfo_alert: Option<HwinfoAlertSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_watts: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +161,7 @@ impl Reading {
             up: self.up,
             down: self.down,
             fans: self.fan_channels().map(FanReading::for_status).collect(),
+            hwinfo_alert: self.hwinfo_alert,
             system_watts: self.system_watts,
             cpu_cores: self.cpu_cores,
             cpu_mhz: self.cpu_mhz,
@@ -1276,6 +1291,25 @@ mod tests {
         assert!(copied.clock.is_none());
         assert!(copied.music.unwrap().cover.is_empty());
         assert_eq!(source.music.unwrap().cover, [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn hwinfo_alert_provenance_round_trips_without_changing_legacy_readings() {
+        let mut r = Reading::default();
+        let old_wire = serde_json::to_value(r.for_status()).unwrap();
+        assert!(old_wire.get("hwinfo_alert").is_none());
+        let old: Reading = serde_json::from_value(old_wire).unwrap();
+        assert!(old.hwinfo_alert.is_none());
+
+        r.hwinfo_alert = Some(HwinfoAlertSample {
+            epoch_secs: 1_700_000_000,
+            age_secs: 1,
+            cpu_temp_id: Some((16, 2)),
+            gpu_temp_id: None,
+        });
+        let wire = serde_json::to_value(r.for_status()).unwrap();
+        let restored: Reading = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored.hwinfo_alert, r.hwinfo_alert);
     }
 
     #[test]

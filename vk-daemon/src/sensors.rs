@@ -199,9 +199,8 @@ impl Basic {
                     let values = &snapshot.readings;
                     let gpu =
                         !pinned_lhm && matches!(source, SensorSource::Auto | SensorSource::Hwinfo);
-                    let (cpu_ambiguous, gpu_ambiguous) = apply_hw(&mut r, values, gpu);
+                    let (cpu_ambiguous, gpu_ambiguous) = snapshot.apply(&mut r, gpu);
                     auto_power_fallback = !snapshot.multiple_psus;
-                    apply_hw_aux(&mut r, values, snapshot.multiple_psus);
                     auto_gpu_fallback &= !gpu_ambiguous;
                     if r.cpu_temp.is_some() || r.cpu_watts.is_some() {
                         cpu_source = "HWiNFO";
@@ -469,16 +468,28 @@ struct HwReading {
 }
 
 #[cfg(any(windows, test))]
+impl HwReading {
+    fn identity(&self) -> (u64, u32) {
+        (u64::from_le_bytes(self.sensor_id), self.reading_id)
+    }
+}
+
+#[cfg(any(windows, test))]
 fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
+    #[derive(Clone, Copy)]
+    struct Temperature {
+        value: i16,
+        id: (u64, u32),
+    }
     #[derive(Default)]
     struct Cpu {
-        cpu_temp: Option<i16>,
+        cpu_temp: Option<Temperature>,
         cpu_watts: Option<u16>,
     }
     #[derive(Default)]
     struct Gpu {
         gpu_pct: Option<u8>,
-        gpu_temp: Option<i16>,
+        gpu_temp: Option<Temperature>,
         gpu_watts: Option<u16>,
         gpu_mhz: Option<u32>,
         vram_used: Option<u64>,
@@ -500,6 +511,10 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
             _ => None,
         };
         let v = x.value;
+        let temperature = || Temperature {
+            value: v.round() as i16,
+            id: x.identity(),
+        };
         if !v.is_finite() {
             continue;
         }
@@ -512,7 +527,7 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
                     "cpu package" | "cpu (tctl/tdie)" | "cpu die (average)"
                 )
             {
-                r.cpu_temp.get_or_insert(v.round() as i16);
+                r.cpu_temp.get_or_insert_with(temperature);
             }
             if watts
                 && (0. ..=2000.).contains(&v)
@@ -535,7 +550,7 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
                 r.gpu_mhz.get_or_insert(v.round() as u32);
             }
             if temp && (-30. ..=150.).contains(&v) && label == "gpu temperature" {
-                r.gpu_temp.get_or_insert(v.round() as i16);
+                r.gpu_temp.get_or_insert_with(temperature);
             }
             if watts
                 && (0. ..=2000.).contains(&v)
@@ -565,13 +580,23 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
             }
         }
     }
+    let unique_identity = |temp: Temperature| {
+        h.iter()
+            .filter(|x| x.identity() == temp.id)
+            .nth(1)
+            .is_none()
+            .then_some(temp.id)
+    };
     let mut cpus = cpus
         .into_values()
         .filter(|c| c.cpu_temp.is_some() || c.cpu_watts.is_some());
     let cpu = cpus.next();
     let cpu_ambiguous = cpus.next().is_some();
     if !cpu_ambiguous && let Some(cpu) = cpu {
-        r.cpu_temp = cpu.cpu_temp;
+        r.cpu_temp = cpu.cpu_temp.map(|t| t.value);
+        if let Some(stamp) = &mut r.hwinfo_alert {
+            stamp.cpu_temp_id = cpu.cpu_temp.and_then(unique_identity);
+        }
         r.cpu_watts = cpu.cpu_watts;
     }
 
@@ -595,7 +620,10 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
     if !gpu_ambiguous && let Some((name, gpu)) = gpu {
         r.gpu_name = name.into();
         r.gpu_pct = gpu.gpu_pct;
-        r.gpu_temp = gpu.gpu_temp;
+        r.gpu_temp = gpu.gpu_temp.map(|t| t.value);
+        if let Some(stamp) = &mut r.hwinfo_alert {
+            stamp.gpu_temp_id = gpu.gpu_temp.and_then(unique_identity);
+        }
         r.gpu_watts = gpu.gpu_watts;
         r.gpu_mhz = gpu.gpu_mhz;
         r.vram_used = gpu.vram_used;
@@ -718,12 +746,22 @@ fn apply_hw_aux(r: &mut Reading, values: &[HwReading], multiple_psus: bool) {
 }
 #[cfg(any(windows, test))]
 mod hwinfo {
-    use super::{HwReading, is_psu_group};
+    use super::{HwReading, apply_hw, apply_hw_aux, is_psu_group};
     use std::io;
+    use vk_core::monitor::{HwinfoAlertSample, Reading};
 
     pub(super) struct Snapshot {
         pub(super) readings: Vec<HwReading>,
         pub(super) multiple_psus: bool,
+        stamp: Option<HwinfoAlertSample>,
+    }
+    impl Snapshot {
+        pub(super) fn apply(&self, reading: &mut Reading, allow_gpu: bool) -> (bool, bool) {
+            reading.hwinfo_alert = self.stamp;
+            let ambiguity = apply_hw(reading, &self.readings, allow_gpu);
+            apply_hw_aux(reading, &self.readings, self.multiple_psus);
+            ambiguity
+        }
     }
     const MAX: usize = 16 * 1024 * 1024;
     fn bad() -> io::Error {
@@ -852,6 +890,7 @@ mod hwinfo {
             Snapshot {
                 readings: out,
                 multiple_psus,
+                stamp: None,
             },
             hash.finish(),
         ))
@@ -875,7 +914,7 @@ mod hwinfo {
         if current != header {
             return Err(changed());
         }
-        let (result, first) = pass(&header, &mut read, true)?;
+        let (mut result, first) = pass(&header, &mut read, true)?;
         read(0, &mut current)?;
         if current != header {
             return Err(changed());
@@ -885,6 +924,18 @@ mod hwinfo {
         if current != header || first != second {
             return Err(changed());
         }
+        // Preserve the accepted provider timestamp, not the daemon poll time.
+        // A timestamp ahead of the system clock can still be shown as telemetry
+        // by the existing reader, but is not evidence of a freshly taken sample.
+        result.stamp = now
+            .checked_sub(t)
+            .filter(|_| t != 0)
+            .map(|age| HwinfoAlertSample {
+                epoch_secs: t,
+                age_secs: age as u8,
+                cpu_temp_id: None,
+                gpu_temp_id: None,
+            });
         Ok(result)
     }
     #[cfg(test)]
@@ -1340,6 +1391,44 @@ mod hwinfo {
             assert_eq!(r.gpu_pct, Some(43));
             assert!(decode(&d, 1020).is_err());
             assert!(decode(&d[..50], 1000).is_err());
+            d[o + 316..o + 332].copy_from_slice(b"GPU Temperature\0");
+            d[o + 444] = b'C';
+            let mut r = Reading::default();
+            let fresh = decode(&d, 1000).unwrap();
+            assert_eq!(fresh.apply(&mut r, true), (false, false));
+            assert_eq!(r.gpu_temp, Some(43));
+            assert_eq!(
+                r.hwinfo_alert,
+                Some(HwinfoAlertSample {
+                    epoch_secs: 1000,
+                    age_secs: 0,
+                    cpu_temp_id: None,
+                    gpu_temp_id: Some((99, 73)),
+                })
+            );
+            let mut r = Reading::default();
+            let cached = decode(&d, 1015).unwrap();
+            cached.apply(&mut r, true);
+            assert_eq!(r.hwinfo_alert.unwrap().epoch_secs, 1000);
+            assert_eq!(r.hwinfo_alert.unwrap().age_secs, 15);
+
+            let mut r = Reading::default();
+            fresh.apply(&mut r, false);
+            assert!(r.gpu_temp.is_none());
+            assert!(r.hwinfo_alert.unwrap().gpu_temp_id.is_none());
+
+            let mut r = Reading::default();
+            decode(&d, 999).unwrap().apply(&mut r, true);
+            assert_eq!(r.gpu_temp, Some(43));
+            assert!(r.hwinfo_alert.is_none()); // future epoch is visible but cannot alert
+
+            d.extend_from_within(o..o + 460);
+            d[40..44].copy_from_slice(&2u32.to_le_bytes());
+            let mut r = Reading::default();
+            decode(&d, 1000).unwrap().apply(&mut r, true);
+            assert_eq!(r.gpu_temp, Some(43)); // keep normal telemetry contract
+            assert!(r.hwinfo_alert.unwrap().gpu_temp_id.is_none()); // duplicated probe
+
             d[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(decode(&d, 1000).is_err());
         }

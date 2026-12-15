@@ -1,0 +1,643 @@
+//! A Studio-only, sample-data preview. Only an explicit Apply enters the usual
+//! workspace history + revision-checked draft pipeline.
+use super::*;
+use vk_core::monitor::{FanReading, Music, Reading, Renderer};
+
+// Never read a user's wallpaper or bind a sample to a physical fan.
+pub(super) fn prepare_sample(config: &mut Config) {
+    config.background.path.clear();
+    config.presets.clear();
+    config.sensor = Default::default();
+    for card in &mut config.cards {
+        if let Some(instrument) = &mut card.instrument {
+            instrument.fan_id = None;
+        }
+    }
+}
+
+pub(super) fn sample_reading() -> Reading {
+    Reading {
+        cpu_name: "示例处理器".into(),
+        cpu_pct: Some(42),
+        cpu_temp: Some(53),
+        cpu_watts: Some(47),
+        gpu_name: "示例显卡".into(),
+        gpu_pct: Some(64),
+        gpu_temp: Some(61),
+        gpu_watts: Some(137),
+        ram_used: Some(18 << 30),
+        ram_total: Some(32 << 30),
+        vram_used: Some(4 << 30),
+        vram_total: Some(12 << 30),
+        up: Some(219_000),
+        down: Some(8_598_000),
+        clock: Some((12, 34, 56)),
+        trends: [
+            [22., 28., 34., 26., 45., 61., 49., 42.],
+            [45., 36., 48., 66., 52., 51., 71., 64.],
+            [50., 48., 53., 55., 53., 54., 58., 56.],
+            [3., 1.4, 6.8, 4.4, 4.8, 7.7, 4.3, 8.598].map(|v| v * 1_000_000.),
+        ]
+        .map(|points| points.into_iter().map(Some).collect()),
+        network_up_trend: [212., 1750., 650., 120., 2100., 920., 1350., 219.]
+            .into_iter()
+            .map(|v| Some(v * 1_000.))
+            .collect(),
+        fans: vec![FanReading {
+            id: "sample".into(),
+            label: "示例风扇".into(),
+            rpm: Some(1560),
+            duty_pct: Some(52),
+            temperature_c: Some(43),
+        }],
+        system_watts: Some(225),
+        cpu_cores: Some(12),
+        cpu_mhz: Some(4520),
+        gpu_mhz: Some(2160),
+        memory_kind: Some("DDR5".into()),
+        memory_clock_mhz: Some(3000),
+        music: Some(Music {
+            title: "霓虹轨道".into(),
+            artist: "示例曲目".into(),
+            playing: true,
+            cover: Vec::new(),
+        }),
+        ..Default::default()
+    }
+}
+
+enum Frame {
+    Queued(Box<Config>),
+    Rendering,
+    Ready(TextureHandle),
+    Failed,
+}
+
+struct Trial {
+    preset: Preset,
+    before: Config,
+    base: DraftBase,
+    blocked: Option<&'static str>,
+    frame: Frame,
+}
+
+// Loading fonts and drawing an entire panel can take longer than a UI frame.
+// Only one job can be in flight, with the latest choice queued on the UI side.
+struct Worker {
+    jobs: mpsc::SyncSender<Box<Config>>,
+    images: mpsc::Receiver<ColorImage>,
+    busy: bool,
+}
+
+impl Worker {
+    fn start(ctx: egui::Context) -> std::io::Result<Self> {
+        let (jobs, requests) = mpsc::sync_channel::<Box<Config>>(1);
+        let (results, images) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("vk-theme-preview".into())
+            .spawn(move || {
+                let mut renderer = Renderer::new();
+                let reading = sample_reading();
+                while let Ok(sample) = requests.recv() {
+                    let pixels = renderer.render(&sample, &reading, std::path::Path::new("."), 60);
+                    let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], pixels);
+                    if results.send(image).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            })?;
+        Ok(Self {
+            jobs,
+            images,
+            busy: false,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Preview {
+    trial: Option<Trial>,
+    worker: Option<Worker>,
+}
+
+impl Preview {
+    pub(super) fn is_open(&self) -> bool {
+        self.trial.is_some()
+    }
+
+    pub(super) fn close(&mut self) {
+        self.trial = None;
+        // Keep at most one busy renderer across quick close/reopen clicks.
+        if let Some(worker) = &self.worker
+            && (!worker.busy || !matches!(worker.images.try_recv(), Err(mpsc::TryRecvError::Empty)))
+        {
+            self.worker = None;
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(trial) = &mut self.trial else {
+            self.close();
+            return;
+        };
+        if let Some(worker) = &mut self.worker
+            && worker.busy
+        {
+            let image = match worker.images.try_recv() {
+                Ok(image) => image,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    trial.frame = Frame::Failed;
+                    return;
+                }
+            };
+            worker.busy = false;
+            // Switching installs a fresh Queued frame. A late reply can never
+            // paint another theme, even if two presets have the same name.
+            if matches!(trial.frame, Frame::Rendering) {
+                trial.frame =
+                    Frame::Ready(ctx.load_texture("theme-trial", image, TextureOptions::LINEAR));
+            }
+        }
+        if let Frame::Queued(sample) = &trial.frame {
+            if self.worker.is_none() {
+                self.worker = Worker::start(ctx.clone()).ok();
+            }
+            if let Some(worker) = &mut self.worker
+                && worker.jobs.try_send(sample.clone()).is_ok()
+            {
+                worker.busy = true;
+                trial.frame = Frame::Rendering;
+            } else {
+                self.worker = None;
+                trial.frame = Frame::Failed;
+            }
+        }
+    }
+}
+
+impl App {
+    pub(super) fn open_theme_preview(&mut self, preset: &Preset) {
+        let mut sample = self.draft.clone();
+        preset.apply(&mut sample);
+        let blocked = if sample == self.draft {
+            Some("当前草稿已使用此主题。")
+        } else if sample.to_toml().is_err() {
+            Some("应用后配置无效或过大，请先检查草稿或删减预设。")
+        } else {
+            None
+        };
+        // Only sample visuals enter the worker. A layout-only preset inherits
+        // the current background and orientation, not the factory defaults.
+        prepare_sample(&mut sample);
+        self.theme_preview.trial = Some(Trial {
+            preset: preset.clone(),
+            before: self.draft.clone(),
+            base: DraftBase::from_state(self.state.as_ref()),
+            blocked,
+            frame: Frame::Queued(Box::new(sample)),
+        });
+    }
+
+    pub(super) fn theme_preview_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        paint: Paint,
+        choices: &[&Preset],
+    ) {
+        self.theme_preview.poll(ctx);
+        let Some(trial) = &self.theme_preview.trial else {
+            return;
+        };
+        let index = choices.iter().position(|p| **p == trial.preset);
+        let outdated = index.is_none()
+            || self.draft != trial.before
+            || trial.base != DraftBase::from_state(self.state.as_ref());
+        let blocked = if outdated {
+            Some("草稿或后台配置已变化，请关闭后重新预览。")
+        } else if !self.online || self.state.is_none() {
+            Some("离线预览 · 连接后台后才能应用。")
+        } else if self.draft_conflicted() || self.draft_error.is_some() {
+            Some("请先关闭预览，处理草稿冲突或应用错误。")
+        } else if self.inflight || self.pending_since.is_some() || self.save_next {
+            Some("等待上一笔草稿更新完成。")
+        } else {
+            trial.blocked
+        };
+        let ready = matches!(trial.frame, Frame::Ready(_));
+        let mut switch = None;
+        let mut apply = false;
+        let response = egui::Modal::new(egui::Id::new("theme-trial"))
+            .frame(paint.group(12))
+            .show(ctx, |u| {
+                let screen = ctx.screen_rect();
+                let width = (screen.width() - 56.).clamp(1., WIDTH as f32);
+                u.set_width(width);
+                u.horizontal(|u| {
+                    u.label(eyebrow("主题预览", paint));
+                    if let Some(i) = index {
+                        u.label(eyebrow(&format!("{} / {}", i + 1, choices.len()), paint));
+                    }
+                    u.add(
+                        egui::Label::new(RichText::new(&trial.preset.name).size(17.).strong())
+                            .truncate(),
+                    )
+                    .on_hover_text(&trial.preset.name);
+                });
+                let native = egui::vec2(WIDTH as f32, HEIGHT as f32);
+                let scale = (width / native.x).min((screen.height() - 180.).max(64.) / native.y);
+                let (area, _) = u
+                    .allocate_exact_size(egui::vec2(width, native.y * scale), egui::Sense::hover());
+                let rect = egui::Rect::from_center_size(area.center(), native * scale);
+                u.painter().rect_filled(rect, 4., paint.canvas);
+                match &trial.frame {
+                    Frame::Ready(tex) => {
+                        u.painter().image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                            Color32::WHITE,
+                        );
+                    }
+                    Frame::Failed => {
+                        u.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "预览失败，请关闭后重试。",
+                            egui::FontId::proportional(14.),
+                            paint.error,
+                        );
+                    }
+                    Frame::Queued(_) | Frame::Rendering => {
+                        egui::Spinner::new().paint_at(
+                            u,
+                            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(24.)),
+                        );
+                    }
+                }
+                u.label(eyebrow(
+                    "960 × 360 · 静态示例，不读取本地壁纸。预览不改草稿、不推送。",
+                    paint,
+                ));
+                if let Some(reason) = blocked {
+                    u.colored_label(paint.warning, reason);
+                } else {
+                    let scope = if trial.preset.visual.is_some() {
+                        "替换卡片、背景和方向"
+                    } else {
+                        "只替换卡片"
+                    };
+                    let output = if self.state.as_ref().is_some_and(|s| s.mock) {
+                        "模拟输出"
+                    } else {
+                        "实体屏输出"
+                    };
+                    u.label(format!("应用将{scope}，同步{output}并自动保存，可撤销。"));
+                }
+                u.horizontal_wrapped(|u| {
+                    let can_switch = choices.len() > 1 && !outdated;
+                    if let Some(i) = index {
+                        for (label, target) in [
+                            ("上一个", (i + choices.len() - 1) % choices.len()),
+                            ("下一个", (i + 1) % choices.len()),
+                        ] {
+                            let button = u.add_enabled(can_switch, egui::Button::new(label));
+                            workspace::focus_ring(u, &button, paint, 7);
+                            if button.clicked() {
+                                switch = Some(choices[target]);
+                            }
+                        }
+                    }
+                    let close = u.button("关闭预览");
+                    workspace::focus_ring(u, &close, paint, 7);
+                    if close.on_hover_text("Esc").clicked() {
+                        u.close();
+                    }
+                    let button = u.add_enabled(
+                        ready && blocked.is_none(),
+                        egui::Button::new(RichText::new("应用到草稿").strong())
+                            .fill(paint.tint(paint.control))
+                            .stroke(egui::Stroke::new(1.0_f32, paint.blue)),
+                    );
+                    workspace::focus_ring(u, &button, paint, 7);
+                    apply = button.clicked();
+                });
+            });
+        if response.should_close() {
+            self.theme_preview.close();
+        } else if let Some(preset) = switch {
+            self.open_theme_preview(preset);
+            ctx.request_repaint();
+        } else if apply {
+            trial.preset.apply(&mut self.draft);
+            self.active = 0;
+            self.selected_theme = Some(trial.preset.name.clone());
+            self.view = View::Canvas;
+            self.theme_preview.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::state;
+    use super::*;
+
+    const DESKTOP: [f32; 2] = [1220., 780.];
+    const COMPACT: [f32; 2] = [467., 360.];
+
+    fn studio() -> (App, egui::Context, mpsc::Receiver<Job>) {
+        let (tx, jobs) = mpsc::sync_channel(3);
+        let (_, read) = mpsc::sync_channel(1);
+        let path = std::env::temp_dir()
+            .join(vk_core::config::random_id().unwrap())
+            .join("studio.toml");
+        let mut app = App::new(tx, read, Arc::default(), path, None);
+        app.view = View::Themes;
+        app.preview_demand.store(PREVIEW_OFF, Ordering::Relaxed);
+        let ctx = egui::Context::default();
+        if let Some(bytes) = fonts().into_iter().find_map(|p| std::fs::read(p).ok()) {
+            let mut defs = FontDefinitions::default();
+            defs.font_data
+                .insert("theme-cjk".into(), FontData::from_owned(bytes).into());
+            defs.families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("theme-cjk".into());
+            ctx.set_fonts(defs);
+        }
+        Paint::from(true, 0).apply(&ctx, true);
+        (app, ctx, jobs)
+    }
+
+    fn draw(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: [f32; 2],
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw_workspace(ctx),
+        )
+    }
+
+    fn pointer(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, size: [f32; 2], label: &str) {
+        draw(app, ctx, size, vec![]);
+        let pos = draw(app, ctx, size, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(
+                        s.clip_rect.expand(0.5).contains_rect(rect),
+                        "{label} clipped: {rect:?} / {:?}",
+                        s.clip_rect
+                    );
+                    Some(rect.center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label} not visible"));
+        draw(app, ctx, size, pointer(pos));
+    }
+
+    fn wait_ready(app: &mut App, ctx: &egui::Context, size: [f32; 2]) {
+        let start = Instant::now();
+        loop {
+            let output = draw(app, ctx, size, vec![]);
+            let trial = app
+                .theme_preview
+                .trial
+                .as_ref()
+                .expect("dialog should stay open");
+            if let Frame::Ready(tex) = &trial.frame {
+                assert_eq!(tex.size(), [WIDTH, HEIGHT]);
+                let rect = output
+                    .shapes
+                    .iter()
+                    .find(|s| s.shape.texture_id() == tex.id())
+                    .unwrap()
+                    .shape
+                    .visual_bounding_rect();
+                assert!((rect.aspect_ratio() - WIDTH as f32 / HEIGHT as f32).abs() < 0.001);
+                assert!(ctx.screen_rect().contains_rect(rect));
+                return;
+            }
+            assert!(!matches!(trial.frame, Frame::Failed));
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn gallery_switch_cancel_and_apply_enter_history_and_ipc_only_once() {
+        let (mut app, ctx, jobs) = studio();
+        let mut st = state("preview", 8);
+        st.config.sensor.interval_ms = 2500;
+        st.config.display.grid_snap = true;
+        st.config.display.flip = true;
+        st.config.background.path = "private-sample.png".into();
+        let original = st.config.clone();
+        app.apply_status(st.clone());
+        app.active = 2;
+        app.selected_theme = Some("旧主题".into());
+        let prefs = app.preferences.clone();
+        let gallery = draw(&mut app, &ctx, DESKTOP, vec![]);
+        let thumb = app.thumbs[0].1.id();
+        let center = gallery
+            .shapes
+            .iter()
+            .find(|s| s.shape.texture_id() == thumb)
+            .unwrap()
+            .shape
+            .visual_bounding_rect()
+            .center();
+        draw(&mut app, &ctx, DESKTOP, pointer(center));
+        wait_ready(&mut app, &ctx, DESKTOP);
+        click(&mut app, &ctx, DESKTOP, "下一个");
+        wait_ready(&mut app, &ctx, DESKTOP);
+        let expected = Preset::instrument_dashboard();
+        assert_eq!(app.theme_preview.trial.as_ref().unwrap().preset, expected);
+        draw(
+            &mut app,
+            &ctx,
+            DESKTOP,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!app.theme_preview.is_open());
+        assert_eq!(app.active, 2);
+        assert_eq!(app.selected_theme.as_deref(), Some("旧主题"));
+        assert_eq!(app.preferences, prefs);
+        assert!(!app.path.parent().unwrap().exists());
+        assert!(!app.history.available(false));
+        assert!(app.pending_since.is_none() && app.draft_base.is_none());
+        assert_eq!(app.draft, original);
+        assert!(jobs.try_recv().is_err());
+
+        app.search = expected.name.clone();
+        click(&mut app, &ctx, DESKTOP, "预览主题");
+        wait_ready(&mut app, &ctx, DESKTOP);
+        assert!(jobs.try_recv().is_err());
+        click(&mut app, &ctx, DESKTOP, "应用到草稿");
+        assert_eq!(app.view, View::Canvas);
+        assert!(!app.theme_preview.is_open());
+        expected.apply(&mut st.config);
+        assert_eq!(app.draft, st.config);
+        assert!(app.history.available(false));
+        assert!(app.pending_since.is_some() && !app.save_next);
+        // Returning to the canvas re-enables its existing live preview, not an Update.
+        assert!(matches!(jobs.try_recv(), Ok(Job::WakePreview)));
+        assert!(jobs.try_recv().is_err());
+        app.pending_since = Some(Instant::now() - Duration::from_millis(70));
+        app.poll(&ctx);
+        let Job::DraftUpdate(Request::Update {
+            instance,
+            base,
+            config,
+        }) = jobs.try_recv().unwrap()
+        else {
+            panic!("expected a normal revision-checked draft update");
+        };
+        assert_eq!(
+            (instance, base, *config),
+            ("preview".into(), 8, st.config.clone())
+        );
+        assert!(jobs.try_recv().is_err());
+        st.revision += 1;
+        app.apply_draft_result(Ok(Box::new(st)));
+        app.step_history(false);
+        assert_eq!(app.draft, original);
+        assert!(!app.history.available(false) && app.history.available(true));
+    }
+
+    #[test]
+    fn offline_gallery_and_changed_base_cannot_apply_even_in_a_compact_window() {
+        let (mut app, ctx, jobs) = studio();
+        click(&mut app, &ctx, DESKTOP, "预览主题");
+        wait_ready(&mut app, &ctx, COMPACT);
+        click(&mut app, &ctx, COMPACT, "应用到草稿");
+        assert!(app.theme_preview.is_open());
+        app.apply_status(state("online", 3));
+        click(&mut app, &ctx, COMPACT, "应用到草稿");
+        assert!(app.theme_preview.is_open());
+        click(&mut app, &ctx, COMPACT, "关闭预览");
+        assert!(!app.theme_preview.is_open());
+
+        click(&mut app, &ctx, DESKTOP, "预览主题");
+        wait_ready(&mut app, &ctx, DESKTOP);
+        app.apply_status(state("online", 4));
+        click(&mut app, &ctx, DESKTOP, "应用到草稿");
+        assert!(app.theme_preview.is_open());
+        assert_eq!(app.draft, Config::default());
+        assert!(!app.history.available(false));
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn modal_blocks_global_undo_and_never_bypasses_a_conflicting_draft() {
+        let (mut app, ctx, jobs) = studio();
+        app.apply_status(state("original", 3));
+        let mut previous = app.draft.clone();
+        previous.display.flip = true;
+        app.history
+            .record(Visual::of(&previous), &app.draft, false, Instant::now());
+        app.search = "双大卡".into();
+        click(&mut app, &ctx, DESKTOP, "预览主题");
+        wait_ready(&mut app, &ctx, DESKTOP);
+        draw(
+            &mut app,
+            &ctx,
+            DESKTOP,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert!(!app.draft.display.flip && app.history.available(false));
+        app.draft_base = Some(DraftBase::Known {
+            instance: "previous".into(),
+            revision: 3,
+        });
+        click(&mut app, &ctx, DESKTOP, "应用到草稿");
+        assert!(app.theme_preview.is_open() && app.draft_conflicted());
+        app.draft_base = None;
+        app.apply_status(state("restarted", 3));
+        click(&mut app, &ctx, DESKTOP, "应用到草稿");
+        assert!(app.theme_preview.is_open());
+        assert_eq!(app.draft, Config::default());
+        assert!(app.pending_since.is_none() && jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn late_frames_cannot_paint_a_switched_or_closed_theme() {
+        let (mut app, ctx, ipc) = studio();
+        let (jobs, requests) = mpsc::sync_channel(1);
+        let (results, images) = mpsc::sync_channel(1);
+        app.theme_preview.worker = Some(Worker {
+            jobs,
+            images,
+            busy: false,
+        });
+        app.draft.background.path = "never-open.png".into();
+        app.draft.display.flip = true;
+        app.draft.background.effect = Effect::Wave;
+        let old = app.draft.clone();
+        app.open_theme_preview(&old.presets[1]);
+        app.theme_preview.poll(&ctx);
+        let sample = requests.try_recv().unwrap();
+        assert_eq!(sample.cards, old.presets[1].cards);
+        assert!(sample.background.path.is_empty() && sample.presets.is_empty());
+        assert!(sample.display.flip);
+        assert_eq!(sample.background.effect, Effect::Wave);
+        let final_choice = Preset::instrument_dashboard();
+        for p in [Preset::midnight_aurora(), final_choice.clone()] {
+            app.open_theme_preview(&p);
+            app.theme_preview.poll(&ctx);
+        }
+        assert!(requests.try_recv().is_err());
+        let frame = || ColorImage::filled([2, 2], Color32::RED);
+        let before = ctx.tex_manager().read().num_allocated();
+        results.send(frame()).unwrap();
+        app.theme_preview.poll(&ctx);
+        assert_eq!(requests.try_recv().unwrap().cards, final_choice.cards);
+        assert!(matches!(
+            app.theme_preview.trial.as_ref().unwrap().frame,
+            Frame::Rendering
+        ));
+        app.theme_preview.close();
+        results.send(frame()).unwrap();
+        app.theme_preview.poll(&ctx);
+        assert!(!app.theme_preview.is_open());
+        assert!(app.theme_preview.worker.is_none());
+        assert_eq!(before, ctx.tex_manager().read().num_allocated());
+        assert_eq!(old, app.draft);
+        assert!(ipc.try_recv().is_err());
+    }
+}
