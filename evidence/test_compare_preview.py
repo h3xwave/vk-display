@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -116,9 +117,13 @@ class Comparison(unittest.TestCase):
             output = root / "comparison.md"
             command = [sys.executable, "-B", str(tool), "compare", "before.json", "after.json",
                        "--before-bin", "before", "--after-bin", "after", "--output", "comparison.md"]
-            run = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8", check=True)
+            # A console without UTF-8 must still print the report.
+            legacy_console = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+            run = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8",
+                                 check=True, env=legacy_console)
             self.assertIn("Local binaries verified", run.stdout)
             self.assertIn("daemon only; no Studio window", run.stdout)
+            self.assertTrue(run.stdout.isascii(), "report must print on consoles without UTF-8")
             self.assertEqual(run.stdout, output.read_text(encoding="utf-8"))
             run = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8")
             self.assertEqual(run.returncode, 2)

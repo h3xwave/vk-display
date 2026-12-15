@@ -426,7 +426,7 @@ def build_comparison(before, after, builds=None):
         "Recorded conditions match. The label is a same-setup attestation, not proof of host identity.",
         "One pair of mock runs, not a performance gate. Compare several alternating runs before drawing conclusions.",
         "",
-        "| Phase | Metric | Baseline | Candidate | Δ candidate − baseline |",
+        "| Phase | Metric | Baseline | Candidate | Delta (candidate - baseline) |",
         "| --- | --- | ---: | ---: | ---: |",
     ]
     for (phase, label), a in old.items():
@@ -493,7 +493,7 @@ def main():
     p.add_argument("--output", type=Path, help="save JSON to a new file")
     a = p.parse_args()
     if not valid_settings(a.seconds, a.warmup, a.edits):
-        p.error("seconds range 1–7200, warmup range 0–60, edits range 20–500")
+        p.error("seconds range 1-7200, warmup range 0-60, edits range 20-500")
     if not (WIN or sys.platform.startswith("linux")):
         p.error("Windows or Linux required")
     daemon_name = "vk-daemon.exe" if WIN else "vk-daemon"
