@@ -10,6 +10,8 @@ pub const MAX_CONFIG: usize = 32 * 1024;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Metric {
+    Fan,
+    SystemPower,
     Cpu,
     Gpu,
     Memory,
@@ -18,16 +20,20 @@ pub enum Metric {
     Clock,
 }
 impl Metric {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
+        Self::Fan,
         Self::Cpu,
         Self::Gpu,
         Self::Memory,
         Self::Network,
-        Self::Music,
+        Self::SystemPower,
         Self::Clock,
+        Self::Music,
     ];
     pub fn label(self) -> &'static str {
         match self {
+            Self::Fan => "风扇转速",
+            Self::SystemPower => "系统功耗",
             Self::Cpu => "CPU 处理器",
             Self::Gpu => "GPU 显卡",
             Self::Memory => "内存",
@@ -75,6 +81,137 @@ impl CardStyle {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstrumentShape {
+    #[default]
+    Rectangle,
+    Dial,
+    Ring,
+    Capsule,
+    Asymmetric,
+}
+impl InstrumentShape {
+    pub const ALL: [Self; 5] = [
+        Self::Rectangle,
+        Self::Dial,
+        Self::Ring,
+        Self::Capsule,
+        Self::Asymmetric,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rectangle => "矩形",
+            Self::Dial => "圆形表盘",
+            Self::Ring => "环形仪表",
+            Self::Capsule => "胶囊形",
+            Self::Asymmetric => "自定义异形",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DialArc {
+    #[default]
+    Deg270,
+    Deg360,
+    Deg180,
+}
+impl DialArc {
+    pub const ALL: [Self; 3] = [Self::Deg270, Self::Deg360, Self::Deg180];
+    pub fn degrees(self) -> u16 {
+        match self {
+            Self::Deg270 => 270,
+            Self::Deg360 => 360,
+            Self::Deg180 => 180,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deg270 => "270° 弧形",
+            Self::Deg360 => "360° 全圆",
+            Self::Deg180 => "180° 半圆",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FanField {
+    #[default]
+    Rpm,
+    Duty,
+    Temperature,
+}
+impl FanField {
+    pub const ALL: [Self; 3] = [Self::Rpm, Self::Duty, Self::Temperature];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rpm => "转速 (RPM)",
+            Self::Duty => "PWM 占空比",
+            Self::Temperature => "温度",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Instrument {
+    pub shape: InstrumentShape,
+    pub arc: DialArc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan_id: Option<String>,
+    pub fan_field: FanField,
+    pub center_icon: bool,
+    pub ticks: bool,
+    #[serde(skip_serializing_if = "disabled")]
+    pub animate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tick_color: Option<[u8; 4]>,
+}
+impl Default for Instrument {
+    fn default() -> Self {
+        Self {
+            shape: InstrumentShape::Rectangle,
+            arc: DialArc::Deg270,
+            fan_id: None,
+            fan_field: FanField::Rpm,
+            center_icon: true,
+            ticks: true,
+            animate: false,
+            tick_color: None,
+        }
+    }
+}
+
+/// A card may use the classic column layout or absolute native display coordinates.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CardPlacement {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+impl CardPlacement {
+    pub const LEFT: u16 = 8;
+    pub const TOP: u16 = 30;
+    pub const RIGHT: u16 = crate::WIDTH as u16 - 8;
+    pub const BOTTOM: u16 = crate::HEIGHT as u16 - 10;
+    pub const MIN_WIDTH: u16 = 96;
+    pub const MIN_HEIGHT: u16 = 64;
+
+    pub fn valid(self) -> bool {
+        self.x >= Self::LEFT
+            && self.y >= Self::TOP
+            && self.width >= Self::MIN_WIDTH
+            && self.height >= Self::MIN_HEIGHT
+            && u32::from(self.x) + u32::from(self.width) <= u32::from(Self::RIGHT)
+            && u32::from(self.y) + u32::from(self.height) <= u32::from(Self::BOTTOM)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Card {
@@ -95,6 +232,10 @@ pub struct Card {
     pub progress: Option<[u8; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight: Option<[u8; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<Instrument>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<CardPlacement>,
 }
 fn classic_style(s: &CardStyle) -> bool {
     *s == CardStyle::Classic
@@ -118,12 +259,16 @@ impl Default for Card {
             border: None,
             progress: None,
             highlight: None,
+            instrument: None,
+            placement: None,
         }
     }
 }
 impl Card {
     pub fn metric(metric: Metric) -> Self {
         let accent = match metric {
+            Metric::Fan => [0, 212, 178, 255],
+            Metric::SystemPower => [247, 191, 97, 255],
             Metric::Cpu => [110, 183, 254, 255],
             Metric::Gpu => [199, 161, 255, 255],
             Metric::Memory => [104, 223, 196, 255],
@@ -135,7 +280,25 @@ impl Card {
             metric,
             span: 1,
             accent,
+            instrument: match metric {
+                Metric::Fan => Some(Instrument {
+                    shape: InstrumentShape::Dial,
+                    ..Instrument::default()
+                }),
+                Metric::SystemPower => Some(Instrument::default()),
+                _ => None,
+            },
             ..Self::default()
+        }
+    }
+
+    pub fn instrument(metric: Metric, shape: InstrumentShape) -> Self {
+        Self {
+            instrument: Some(Instrument {
+                shape,
+                ..Instrument::default()
+            }),
+            ..Self::metric(metric)
         }
     }
 }
@@ -195,6 +358,8 @@ pub struct Display {
     pub flip: bool,
     pub dirty_check: bool,
     pub clear_on_exit: bool,
+    #[serde(skip_serializing_if = "disabled")]
+    pub grid_snap: bool,
 }
 impl Default for Display {
     fn default() -> Self {
@@ -203,6 +368,7 @@ impl Default for Display {
             flip: false,
             dirty_check: true,
             clear_on_exit: true,
+            grid_snap: false,
         }
     }
 }
@@ -282,6 +448,55 @@ impl Preset {
             }),
         }
     }
+    /// Opt-in arrangement matching the new workbench reference. It does not
+    /// override the saved configuration or synthesize any hardware readings.
+    pub fn instrument_dashboard() -> Self {
+        use InstrumentShape::{Asymmetric, Capsule, Dial, Ring};
+        let place = |metric, shape, x, y, width, height| {
+            let mut card = Card::instrument(metric, shape);
+            card.placement = Some(CardPlacement {
+                x,
+                y,
+                width,
+                height,
+            });
+            card
+        };
+        let mut fan = place(Metric::Fan, Dial, 18, 33, 235, 296);
+        fan.progress = Some([110, 183, 254, 255]);
+        fan.instrument
+            .as_mut()
+            .expect("instrumented fan")
+            .tick_color = Some([0, 212, 178, 255]);
+        let mut cpu = place(Metric::Cpu, Dial, 260, 34, 223, 296);
+        let dial = cpu.instrument.as_mut().expect("instrumented CPU");
+        dial.arc = DialArc::Deg270;
+        dial.center_icon = false;
+        dial.ticks = false;
+        let gpu = place(Metric::Gpu, Capsule, 493, 33, 280, 144);
+        let mut memory = place(Metric::Memory, Ring, 782, 33, 164, 170);
+        let ring = memory.instrument.as_mut().expect("instrumented memory");
+        ring.arc = DialArc::Deg360;
+        ring.center_icon = false;
+        ring.ticks = false;
+        let mut network = place(Metric::Network, Asymmetric, 501, 194, 444, 146);
+        network.progress = Some([110, 183, 254, 255]);
+        Self {
+            name: "异形全能监控".into(),
+            cards: vec![fan, cpu, gpu, memory, network],
+            visual: Some(PresetVisual {
+                background: Background {
+                    solid: Some([11, 24, 39]),
+                    dim: 0,
+                    effect: Effect::Grid,
+                    effect_opacity: 32,
+                    ..Background::default()
+                },
+                flip: false,
+            }),
+        }
+    }
+
     pub fn reference_themes() -> Vec<Self> {
         use {CardStyle::*, Effect::*, Metric::*};
         let make = |name: &str,
@@ -317,6 +532,7 @@ impl Preset {
         };
         vec![
             Self::midnight_aurora(),
+            Self::instrument_dashboard(),
             make(
                 "Apple 极简银白",
                 [238, 242, 247],
@@ -491,7 +707,18 @@ impl Config {
         let valid_cards = |c: &[Card]| {
             !c.is_empty()
                 && c.len() <= 9
-                && c.iter().all(|x| (1..=3).contains(&x.span))
+                && c.iter().all(|x| {
+                    (1..=3).contains(&x.span)
+                        && x.placement.is_none_or(CardPlacement::valid)
+                        && x.instrument
+                            .as_ref()
+                            .and_then(|item| item.fan_id.as_deref())
+                            .is_none_or(|id| {
+                                !id.is_empty()
+                                    && id.len() <= 96
+                                    && !id.chars().any(char::is_control)
+                            })
+                })
                 && layout(c).1 <= 4
         };
         if !valid_cards(&self.cards) || self.presets.len() > 12 {
@@ -568,8 +795,16 @@ pub fn lhm_id_valid(id: &str) -> bool {
 pub fn layout(cards: &[Card]) -> (Vec<(u8, u8, u8)>, u8) {
     let (mut row, mut col) = (0, 0);
     let mut out = Vec::with_capacity(cards.len());
+    let mut automatic = false;
     for c in cards {
         let span = c.span.clamp(1, 3);
+        if c.placement.is_some_and(CardPlacement::valid) {
+            // The renderer uses the absolute rectangle for this entry; it does
+            // not occupy a cell in the automatic layout.
+            out.push((0, 0, span));
+            continue;
+        }
+        automatic = true;
         if col + span > 3 {
             row += 1;
             col = 0;
@@ -577,7 +812,7 @@ pub fn layout(cards: &[Card]) -> (Vec<(u8, u8, u8)>, u8) {
         out.push((row, col, span));
         col += span;
     }
-    (out, if cards.is_empty() { 0 } else { row + 1 })
+    (out, if automatic { row + 1 } else { 0 })
 }
 pub fn default_path() -> io::Result<PathBuf> {
     let exe = env::current_exe()?;
@@ -772,5 +1007,38 @@ mod tests {
         assert!(invalid.save(&p).is_err());
         assert_eq!(Config::load(&p).unwrap(), c);
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod instrument_config_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_omits_new_fields_and_instruments_roundtrip() {
+        let mut c = Config::default();
+        let before = c.to_toml().unwrap();
+        assert!(!before.contains("grid_snap"));
+        assert!(!before.contains("instrument"));
+        assert!(!before.contains("placement"));
+        assert_eq!(toml::from_str::<Config>(&before).unwrap(), c);
+        c.display.grid_snap = true;
+        c.cards[0] = Card::instrument(Metric::Fan, InstrumentShape::Dial);
+        let meter = c.cards[0].instrument.as_mut().unwrap();
+        meter.arc = DialArc::Deg180;
+        meter.fan_id = Some("provider:board:fan1".into());
+        meter.fan_field = FanField::Duty;
+        meter.tick_color = Some([0, 212, 178, 255]);
+        c.cards[0].placement = Some(CardPlacement {
+            x: 25,
+            y: 30,
+            width: 215,
+            height: 290,
+        });
+        let after = c.to_toml().unwrap();
+        assert_eq!(toml::from_str::<Config>(&after).unwrap(), c);
+        assert_eq!(layout(&c.cards).1, 1);
+        c.cards[0].placement.as_mut().unwrap().width = u16::MAX;
+        assert!(c.validate().is_err());
     }
 }

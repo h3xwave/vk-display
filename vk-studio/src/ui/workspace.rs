@@ -82,7 +82,7 @@ pub(super) struct Paint {
     pub(super) blue: Color32,
 }
 pub(super) const ACCENTS: [(&str, [u8; 3]); 6] = [
-    ("蓝", [50, 117, 220]),
+    ("蓝", [55, 154, 235]),
     ("紫", [172, 82, 222]),
     ("粉", [238, 40, 99]),
     ("橙", [201, 104, 10]),
@@ -95,17 +95,17 @@ impl Paint {
         let accent = c_from_accent(dark, accent);
         if dark {
             Self {
-                canvas: c(25, 25, 29),
-                sidebar: c(35, 35, 40),
-                inspector: c(32, 32, 37),
-                card: c(42, 42, 48),
-                ink: c(244, 244, 247),
-                control: c(49, 49, 56),
-                hover: c(61, 61, 69),
-                muted: c(177, 177, 187),
-                strong: c(85, 85, 96),
-                line: c(58, 58, 65),
-                secondary: c(203, 203, 213),
+                canvas: c(18, 24, 29),
+                sidebar: c(35, 39, 44),
+                inspector: c(27, 33, 38),
+                card: c(34, 44, 52),
+                ink: c(244, 248, 250),
+                control: c(46, 55, 61),
+                hover: c(56, 67, 74),
+                muted: c(177, 185, 190),
+                strong: c(93, 108, 117),
+                line: c(63, 74, 81),
+                secondary: c(201, 210, 215),
                 success: c(104, 221, 169),
                 warning: c(247, 199, 108),
                 error: c(255, 132, 144),
@@ -113,14 +113,14 @@ impl Paint {
             }
         } else {
             Self {
-                canvas: c(244, 244, 247),
-                sidebar: c(235, 235, 240),
-                inspector: c(246, 246, 249),
+                canvas: c(238, 243, 247),
+                sidebar: c(229, 236, 243),
+                inspector: c(245, 248, 251),
                 card: Color32::WHITE,
                 ink: c(35, 35, 41),
-                control: c(234, 234, 240),
-                hover: c(225, 225, 232),
-                muted: c(83, 83, 97),
+                control: c(232, 236, 241),
+                hover: c(222, 229, 236),
+                muted: c(79, 87, 95),
                 strong: c(173, 173, 186),
                 line: c(219, 219, 227),
                 secondary: c(73, 73, 86),
@@ -242,10 +242,37 @@ pub(super) fn focus_ring(ui: &egui::Ui, response: &egui::Response, paint: Paint,
         ui.painter().rect_stroke(
             response.rect,
             radius,
-            Stroke::new(2.0_f32, paint.blue),
+            Stroke::new(2.0_f32, paint.ink),
             egui::StrokeKind::Inside,
         );
     }
+}
+
+/// A clipped, opaque gradient reproduces the prototype's warm center and cool edges.
+/// It does not request a transparent or blurred OS window.
+pub(super) fn rail_surface(ui: &egui::Ui, paint: Paint) {
+    if !ui.visuals().dark_mode {
+        return;
+    }
+    let rail = ui.max_rect().expand(12.).intersect(ui.clip_rect());
+    if !rail.is_positive() {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for (offset, color) in [
+        (0., paint.sidebar),
+        (0.51, Color32::from_rgb(53, 47, 44)),
+        (1., Color32::from_rgb(33, 45, 53)),
+    ] {
+        let y = rail.top() + offset * rail.height();
+        mesh.colored_vertex(egui::pos2(rail.left(), y), color);
+        mesh.colored_vertex(egui::pos2(rail.right(), y), color);
+    }
+    for top in [0, 2] {
+        mesh.add_triangle(top, top + 1, top + 3);
+        mesh.add_triangle(top, top + 3, top + 2);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 pub(super) fn eyebrow(text: &str, paint: Paint) -> RichText {
@@ -278,6 +305,7 @@ pub(super) struct Visual {
     cards: Vec<Card>,
     background: Background,
     flip: bool,
+    grid_snap: bool,
     presets: Vec<Preset>,
 }
 impl Visual {
@@ -286,6 +314,7 @@ impl Visual {
             cards: c.cards.clone(),
             background: c.background.clone(),
             flip: c.display.flip,
+            grid_snap: c.display.grid_snap,
             presets: c.presets.clone(),
         }
     }
@@ -293,6 +322,7 @@ impl Visual {
         c.cards = self.cards;
         c.background = self.background;
         c.display.flip = self.flip;
+        c.display.grid_snap = self.grid_snap;
         c.presets = self.presets;
     }
 }
@@ -366,9 +396,22 @@ pub(super) fn icon(p: &egui::Painter, c: egui::Pos2, kind: View, color: Color32)
             }
         }
         View::Device => {
-            p.circle_stroke(c, 6.5, stroke);
-            p.line_segment([c + egui::vec2(-2., 1.), c + egui::vec2(0., 3.)], stroke);
-            p.line_segment([c + egui::vec2(0., 3.), c + egui::vec2(3., -2.)], stroke);
+            let point = |x, y| c + egui::vec2(x, y);
+            p.add(egui::Shape::closed_line(
+                vec![
+                    point(0., -7.),
+                    point(6., -4.),
+                    point(5., 3.),
+                    point(0., 7.),
+                    point(-5., 3.),
+                    point(-6., -4.),
+                ],
+                stroke,
+            ));
+            p.add(egui::Shape::line(
+                vec![point(-2.5, 0.), point(-0.5, 2.), point(3., -2.)],
+                stroke,
+            ));
         }
     }
 }
@@ -383,44 +426,33 @@ pub(super) fn nav(
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
-            true,
+            ui.is_enabled(),
             selected,
             view.title(),
         )
     });
     let p = ui.painter_at(r);
-    if selected || resp.hovered() {
-        p.rect_filled(
-            r,
-            8,
-            if selected {
-                paint.tint(paint.card)
-            } else {
-                paint.control
-            },
-        );
-    }
     if selected {
+        // One translucent inset and a fine highlight, rather than a real window blur.
+        p.rect_filled(r, 8, paint.tint(paint.control));
         p.rect_stroke(
             r,
             8,
-            Stroke::new(1.0_f32, paint.line),
+            Stroke::new(1.0_f32, paint.blue),
             egui::StrokeKind::Inside,
         );
         selection_mark(&p, r, paint);
+    } else if resp.hovered() {
+        p.rect_filled(r, 8, paint.control);
     }
     icon(
         &p,
         egui::pos2(r.left() + 19., r.center().y),
         view,
-        if selected {
-            paint.blue
-        } else {
-            paint.secondary
-        },
+        paint.blue,
     );
     p.text(
-        egui::pos2(r.left() + 34., r.center().y),
+        egui::pos2(r.left() + 37., r.center().y),
         egui::Align2::LEFT_CENTER,
         view.title(),
         FontId::proportional(14.),
@@ -522,6 +554,63 @@ mod tests {
                 let thumb = if dark { p.canvas } else { Color32::WHITE };
                 assert!(contrast(p.blue, thumb) >= 3., "dark={dark} accent={accent}");
             }
+        }
+    }
+
+    #[test]
+    fn prototype_nav_keeps_a_visible_focus_outline_and_keyboard_selection() {
+        for (dark, width) in [(true, 238.), (false, 136.)] {
+            let ctx = egui::Context::default();
+            let paint = Paint::from(dark, 0);
+            paint.apply(&ctx, dark);
+            let mut id = None;
+            let mut activated = false;
+            let mut rect = egui::Rect::NOTHING;
+            for focused in [false, true] {
+                if let Some(id) = id
+                    && focused
+                {
+                    ctx.memory_mut(|mem| mem.request_focus(id));
+                }
+                let events = if focused {
+                    vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                } else {
+                    vec![]
+                };
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width + 20., 80.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |u| {
+                            let response = nav(u, View::Device, true, width, paint);
+                            assert!(u.clip_rect().contains_rect(response.rect));
+                            id = Some(response.id);
+                            rect = response.rect;
+                            activated |= response.clicked();
+                        });
+                    },
+                );
+                assert_eq!(
+                    out.shapes.iter().any(|s| {
+                        matches!(&s.shape, egui::Shape::Rect(r)
+                            if r.rect == rect && r.stroke.width == 2. && r.stroke.color == paint.ink)
+                    }),
+                    focused,
+                );
+            }
+            assert!(activated);
         }
     }
 

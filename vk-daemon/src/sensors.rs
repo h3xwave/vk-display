@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sysinfo::{Networks, System};
 use vk_core::{
     config::{SensorSource, Sensors},
@@ -12,6 +12,8 @@ pub struct Basic {
     sample_no: u64,
     demo: bool,
     cpu_name: String,
+    cpu_cores: Option<u16>,
+    next_cpu_clock: Instant,
     #[cfg(windows)]
     nvml: Option<crate::nvml::Nvml>,
     #[cfg(windows)]
@@ -34,6 +36,13 @@ fn lhm_gpu_pinned(sensor: &Sensors) -> bool {
     sensor.source == SensorSource::Auto && sensor.lhm_port != 0 && !sensor.lhm_gpu_id.is_empty()
 }
 
+fn average_cpu_mhz(frequencies: impl Iterator<Item = u64>) -> Option<u32> {
+    let (sum, count) = frequencies
+        .filter(|value| (1..=20_000).contains(value))
+        .fold((0, 0), |(sum, count), value| (sum + value, count + 1));
+    sum.checked_div(count).map(|value| value as u32)
+}
+
 impl Basic {
     pub fn new(demo: bool) -> Self {
         let mut sys = System::new();
@@ -54,6 +63,12 @@ impl Basic {
             sample_no: 0,
             demo,
             cpu_name,
+            cpu_cores: (!demo)
+                .then(System::physical_core_count)
+                .flatten()
+                .and_then(|cores| u16::try_from(cores).ok())
+                .filter(|&cores| cores != 0),
+            next_cpu_clock: Instant::now(),
             #[cfg(windows)]
             nvml: None,
             #[cfg(windows)]
@@ -81,10 +96,23 @@ impl Basic {
                 cpu_name: "演示 CPU".into(),
                 cpu_pct: Some(22 + (n % 12) as u8),
                 cpu_temp: Some(54),
+                cpu_mhz: Some(4100),
+                cpu_cores: Some(16),
                 cpu_watts: Some(47),
                 gpu_name: "演示 GPU".into(),
                 gpu_pct: Some(55 + (n % 18) as u8),
                 gpu_temp: Some(58),
+                gpu_mhz: Some(1750),
+                fans: vec![vk_core::monitor::FanReading {
+                    id: "demo:fan-1".into(),
+                    label: "演示风扇 01".into(),
+                    rpm: Some(2150 + ((n % 8) * 30) as u32),
+                    duty_pct: Some(65),
+                    temperature_c: Some(41),
+                }],
+                system_watts: Some(280),
+                memory_clock_mhz: Some(4800),
+                memory_kind: Some("DDR5".into()),
                 gpu_watts: Some(137),
                 vram_used: Some(4 << 30),
                 vram_total: Some(12 << 30),
@@ -111,6 +139,11 @@ impl Basic {
             return r;
         }
         self.sys.refresh_cpu_usage();
+        // OS-reported current clocks can be comparatively expensive to refresh.
+        if now >= self.next_cpu_clock {
+            self.sys.refresh_cpu_frequency();
+            self.next_cpu_clock = now + Duration::from_secs(2);
+        }
         self.sys.refresh_memory();
         self.net.refresh(true);
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
@@ -130,6 +163,8 @@ impl Basic {
         self.sample_no += 1;
         let mut r = Reading {
             cpu_name: self.cpu_name.clone(),
+            cpu_cores: self.cpu_cores,
+            cpu_mhz: average_cpu_mhz(self.sys.cpus().iter().map(sysinfo::Cpu::frequency)),
             cpu_pct: (!boot).then(|| self.sys.global_cpu_usage().round().clamp(0., 100.) as u8),
             ram_used: Some(self.sys.used_memory()),
             ram_total: Some(self.sys.total_memory()),
@@ -155,13 +190,18 @@ impl Basic {
         let pinned_lhm = lhm_gpu_pinned(sensor);
         #[cfg(windows)]
         let mut auto_gpu_fallback = !pinned_lhm;
+        #[cfg(windows)]
+        let mut auto_power_fallback = true;
         if *source != SensorSource::Basic {
             #[cfg(windows)]
             match hwinfo::read() {
-                Ok(values) => {
+                Ok(snapshot) => {
+                    let values = &snapshot.readings;
                     let gpu =
                         !pinned_lhm && matches!(source, SensorSource::Auto | SensorSource::Hwinfo);
-                    let (cpu_ambiguous, gpu_ambiguous) = apply_hw(&mut r, &values, gpu);
+                    let (cpu_ambiguous, gpu_ambiguous) = apply_hw(&mut r, values, gpu);
+                    auto_power_fallback = !snapshot.multiple_psus;
+                    apply_hw_aux(&mut r, values, snapshot.multiple_psus);
                     auto_gpu_fallback &= !gpu_ambiguous;
                     if r.cpu_temp.is_some() || r.cpu_watts.is_some() {
                         cpu_source = "HWiNFO";
@@ -187,9 +227,12 @@ impl Basic {
                         if gpu {
                             ""
                         } else {
-                            "（仅采集 CPU，不覆盖指定显卡）"
+                            "（保留指定显卡，不使用 HWiNFO 显卡读数）"
                         }
                     );
+                    if snapshot.multiple_psus {
+                        r.hwinfo.push_str(MULTI_PSU_NOTE);
+                    }
                     if cpu_ambiguous {
                         r.hwinfo.push_str("；检测到多个 CPU 封装，未合并读数");
                     }
@@ -256,6 +299,7 @@ impl Basic {
                 sensor.lhm_port,
                 &sensor.lhm_gpu_id,
                 auto_gpu_fallback || pinned_lhm,
+                auto_power_fallback,
                 &mut r,
             );
             if cpu_source == "未读取" && (r.cpu_temp.is_some() || r.cpu_watts.is_some()) {
@@ -321,10 +365,13 @@ fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
         };
     }
     row!(system, "CPU", "使用率", cpu_pct, "%");
+    row!(system, "CPU", "物理核心", cpu_cores, "");
+    row!(system, "CPU", "报告频率平均值", cpu_mhz, "MHz");
     row!(cpu, "CPU", "温度", cpu_temp, "°C");
     row!(cpu, "CPU", "功耗", cpu_watts, "W");
     row!(gpu, "GPU", "使用率", gpu_pct, "%");
     row!(gpu, "GPU", "温度", gpu_temp, "°C");
+    row!(gpu, "GPU", "图形核心频率", gpu_mhz, "MHz");
     row!(gpu, "GPU", "功耗", gpu_watts, "W");
     row!(gpu, "GPU", "已用显存", vram_used, "B");
     row!(gpu, "GPU", "总显存", vram_total, "B");
@@ -332,6 +379,10 @@ fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
     row!(system, "内存", "总计", ram_total, "B");
     row!(system, "网络", "上传", up, "B/s");
     row!(system, "网络", "下载", down, "B/s");
+    // These values retain their provider labels in the raw or demo rows.
+    if system == "演示" {
+        row!(system, "整机", "电源读数", system_watts, "W");
+    }
     rows.append(&mut r.sensor_rows);
     r.sensor_rows = rows;
 }
@@ -409,6 +460,8 @@ pub fn process_health() -> (Option<u64>, Option<f64>) {
 #[derive(Debug)]
 struct HwReading {
     group_id: u32,
+    sensor_id: [u8; 8],
+    reading_id: u32,
     group: String,
     label: String,
     unit: String,
@@ -427,6 +480,7 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
         gpu_pct: Option<u8>,
         gpu_temp: Option<i16>,
         gpu_watts: Option<u16>,
+        gpu_mhz: Option<u32>,
         vram_used: Option<u64>,
         vram_total: Option<u64>,
     }
@@ -474,6 +528,12 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
             let (_, r): &mut (&str, Gpu) = gpus
                 .entry(x.group_id)
                 .or_insert_with(|| (x.group.as_str(), Gpu::default()));
+            if (1. ..=20_000.).contains(&v)
+                && x.unit.eq_ignore_ascii_case("MHz")
+                && matches!(label.as_str(), "gpu clock" | "gpu core clock")
+            {
+                r.gpu_mhz.get_or_insert(v.round() as u32);
+            }
             if temp && (-30. ..=150.).contains(&v) && label == "gpu temperature" {
                 r.gpu_temp.get_or_insert(v.round() as i16);
             }
@@ -537,15 +597,134 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
         r.gpu_pct = gpu.gpu_pct;
         r.gpu_temp = gpu.gpu_temp;
         r.gpu_watts = gpu.gpu_watts;
+        r.gpu_mhz = gpu.gpu_mhz;
         r.vram_used = gpu.vram_used;
         r.vram_total = gpu.vram_total;
     }
     (cpu_ambiguous, gpu_ambiguous)
 }
+// Labels associate a secondary measurement with the speed channel, never with
+// an unrelated temperature or a fan of the same name on another provider/device.
+#[cfg(any(windows, test))]
+pub(crate) fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn fan_label(source: &str, device: &str, name: &str, id: &str) -> String {
+    // Display only a short, stable tag; the full identity remains the selection key.
+    let suffix = id.bytes().fold(0x811c9dc5u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
+    });
+    let clean = |s: &str, n| {
+        s.trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(n)
+            .collect::<String>()
+    };
+    format!(
+        "{source} · {} / {} [{suffix:08x}]",
+        clean(device, 13),
+        clean(name, 24)
+    )
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const MULTI_PSU_NOTE: &str =
+    "；检测到多个电源，未显示整机输入功耗；单路读数见原始传感器";
+
+#[cfg(any(windows, test))]
+fn is_psu_group(group: &str) -> bool {
+    let group = group.to_ascii_lowercase();
+    matches!(group.as_str(), "psu" | "power supply")
+        || group.starts_with("psu ")
+        || group.starts_with("power supply ")
+}
+
+#[cfg(any(windows, test))]
+fn apply_hw_aux(r: &mut Reading, values: &[HwReading], multiple_psus: bool) {
+    use vk_core::monitor::FanReading;
+
+    let rpm =
+        |v: &HwReading| v.unit.eq_ignore_ascii_case("rpm") && (0. ..=65_535.).contains(&v.value);
+    let mut candidates = std::collections::BTreeMap::new();
+    for speed in values.iter().filter(|v| rpm(v)) {
+        let sensor = u64::from_le_bytes(speed.sensor_id);
+        let id = format!("hwinfo:{sensor:016x}:{:08x}", speed.reading_id);
+        // Duplicate identities are ambiguous even if their labels happen to match.
+        candidates
+            .entry(id)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(speed));
+    }
+    r.fans = candidates
+        .into_iter()
+        .filter_map(|(id, speed)| speed.map(|v| (id, v)))
+        .take(16)
+        .map(|(id, speed)| {
+            let companions = || values.iter().filter(|v| v.group_id == speed.group_id);
+            let distinct = unique(
+                companions().filter(|v| rpm(v) && v.label.eq_ignore_ascii_case(&speed.label)),
+            )
+            .is_some();
+            let pwm = format!("{} PWM", speed.label);
+            let duty = format!("{} Duty Cycle", speed.label);
+            let temp = format!("{} Temperature", speed.label);
+            FanReading {
+                label: fan_label("HWiNFO", &speed.group, &speed.label, &id),
+                id,
+                rpm: Some(speed.value.round() as u32),
+                duty_pct: unique(companions().filter_map(|v| {
+                    (distinct
+                        && v.unit == "%"
+                        && (0. ..=100.).contains(&v.value)
+                        && (v.label.eq_ignore_ascii_case(&speed.label)
+                            || v.label.eq_ignore_ascii_case(&pwm)
+                            || v.label.eq_ignore_ascii_case(&duty)))
+                    .then_some(v.value.round() as u8)
+                })),
+                temperature_c: unique(companions().filter_map(|v| {
+                    (distinct
+                        && (v.unit == "°C" || v.unit.eq_ignore_ascii_case("C"))
+                        && (-30. ..=150.).contains(&v.value)
+                        && v.label.eq_ignore_ascii_case(&temp))
+                    .then_some(v.value.round() as i16)
+                })),
+            }
+        })
+        .collect();
+
+    r.memory_clock_mhz = unique(values.iter().filter_map(|v| {
+        (v.group.eq_ignore_ascii_case("Memory Timings")
+            && v.label.eq_ignore_ascii_case("Memory Clock")
+            && v.unit.eq_ignore_ascii_case("MHz")
+            && (1. ..=20_000.).contains(&v.value))
+        .then_some(v.value.round() as u32)
+    }));
+
+    r.system_watts = if multiple_psus {
+        None
+    } else {
+        unique(values.iter().filter_map(|v| {
+            (v.unit.eq_ignore_ascii_case("W")
+                && v.label.eq_ignore_ascii_case("Total Input Power")
+                && (0. ..=6000.).contains(&v.value)
+                && is_psu_group(&v.group))
+            .then_some(v.value.round() as u16)
+        }))
+    };
+}
 #[cfg(any(windows, test))]
 mod hwinfo {
-    use super::HwReading;
+    use super::{HwReading, is_psu_group};
     use std::io;
+
+    pub(super) struct Snapshot {
+        pub(super) readings: Vec<HwReading>,
+        pub(super) multiple_psus: bool,
+    }
     const MAX: usize = 16 * 1024 * 1024;
     fn bad() -> io::Error {
         io::Error::other("不支持或损坏的 HWiNFO 共享内存")
@@ -594,7 +773,7 @@ mod hwinfo {
         header: &[u8; 44],
         read: &mut impl FnMut(usize, &mut [u8]) -> io::Result<()>,
         capture: bool,
-    ) -> io::Result<(Vec<HwReading>, u64)> {
+    ) -> io::Result<(Snapshot, u64)> {
         use std::hash::Hasher;
         let mut hash = std::hash::DefaultHasher::new();
         let (a, b, c) = (
@@ -613,11 +792,22 @@ mod hwinfo {
             Vec::new()
         };
         let mut field = [0u8; 128];
+        let mut sensor_id = [0u8; 8];
+        let mut first_psu = None;
+        let mut multiple_psus = false;
         for i in 0..c {
-            read(a + i * b + 264, &mut field)?;
+            let base = a + i * b;
+            read(base, &mut sensor_id)?;
+            read(base + 264, &mut field)?;
+            hash.write(&sensor_id);
             hash.write(&field);
             if capture {
-                groups.push(string(&field).to_owned());
+                let group = string(&field);
+                // The group's sensor ID and instance identify a PSU even with no usable leaves.
+                if is_psu_group(group) {
+                    multiple_psus |= *first_psu.get_or_insert(sensor_id) != sensor_id;
+                }
+                groups.push((sensor_id, group.to_owned()));
             }
         }
         let mut out = if capture {
@@ -625,30 +815,32 @@ mod hwinfo {
         } else {
             Vec::new()
         };
-        let mut group_id = [0u8; 4];
+        let mut reading_identity = [0u8; 8];
         let mut reading = [0u8; 8];
         let mut names = [0u8; 144];
         for i in 0..z {
             let base = x + i * y;
-            read(base + 4, &mut group_id)?;
+            read(base + 4, &mut reading_identity)?;
             read(base + 284, &mut reading)?;
             read(base + 316, &mut names)?;
-            hash.write(&group_id);
+            hash.write(&reading_identity);
             hash.write(&reading);
             hash.write(&names);
             if capture {
-                let group_id = u32::from_le_bytes(group_id);
-                let group = groups
-                    .get(group_id as usize)
-                    .map(String::as_str)
-                    .unwrap_or_default();
+                let group_id = u32_at(&reading_identity, 0)? as u32;
+                let reading_id = u32_at(&reading_identity, 4)? as u32;
+                let Some((sensor_id, group)) = groups.get(group_id as usize) else {
+                    continue;
+                };
                 let label = string(&names[..128]);
                 let unit = string(&names[128..]);
                 let value = f64::from_le_bytes(reading);
                 if !group.is_empty() && !label.is_empty() && value.is_finite() {
                     out.push(HwReading {
                         group_id,
-                        group: group.into(),
+                        sensor_id: *sensor_id,
+                        reading_id,
+                        group: group.clone(),
                         label: label.into(),
                         unit: unit.into(),
                         value,
@@ -656,14 +848,20 @@ mod hwinfo {
                 }
             }
         }
-        Ok((out, hash.finish()))
+        Ok((
+            Snapshot {
+                readings: out,
+                multiple_psus,
+            },
+            hash.finish(),
+        ))
     }
     fn coherent(
         header: [u8; 44],
         len: usize,
         now: u64,
         mut read: impl FnMut(usize, &mut [u8]) -> io::Result<()>,
-    ) -> io::Result<Vec<HwReading>> {
+    ) -> io::Result<Snapshot> {
         if boundary(&header)? > len {
             return Err(bad());
         }
@@ -690,7 +888,7 @@ mod hwinfo {
         Ok(result)
     }
     #[cfg(test)]
-    fn decode(d: &[u8], now: u64) -> io::Result<Vec<HwReading>> {
+    fn decode(d: &[u8], now: u64) -> io::Result<Snapshot> {
         let header = d.get(..44).ok_or_else(bad)?.try_into().unwrap();
         coherent(header, d.len(), now, |offset, dst| {
             dst.copy_from_slice(d.get(offset..offset + dst.len()).ok_or_else(bad)?);
@@ -699,7 +897,7 @@ mod hwinfo {
     }
 
     #[cfg(windows)]
-    pub fn read() -> io::Result<Vec<HwReading>> {
+    pub fn read() -> io::Result<Snapshot> {
         use windows_sys::Win32::{
             Foundation::{CloseHandle, HANDLE},
             System::Memory::{
@@ -773,6 +971,8 @@ mod hwinfo {
             let values = [
                 HwReading {
                     group_id: 0,
+                    sensor_id: [0; 8],
+                    reading_id: 0,
                     group: "CPU fixture".into(),
                     label: "CPU Package".into(),
                     unit: "°C".into(),
@@ -780,6 +980,8 @@ mod hwinfo {
                 },
                 HwReading {
                     group_id: 1,
+                    sensor_id: [0; 8],
+                    reading_id: 0,
                     group: "GPU another card".into(),
                     label: "GPU Core Load".into(),
                     unit: "%".into(),
@@ -815,6 +1017,8 @@ mod hwinfo {
         fn only_one_physical_device_supplies_each_normalized_metric_group() {
             let sample = |group_id, group: &str, label: &str, unit: &str, value| HwReading {
                 group_id,
+                sensor_id: u64::from(group_id).to_le_bytes(),
+                reading_id: 0,
                 group: group.into(),
                 label: label.into(),
                 unit: unit.into(),
@@ -845,6 +1049,240 @@ mod hwinfo {
         }
 
         #[test]
+        fn gpu_clocks_do_not_block_auto_fallback_or_create_ambiguity() {
+            let sample = |group_id, group: &str, label: &str, unit: &str, value| HwReading {
+                group_id,
+                sensor_id: u64::from(group_id).to_le_bytes(),
+                reading_id: 0,
+                group: group.into(),
+                label: label.into(),
+                unit: unit.into(),
+                value,
+            };
+            let clocks = [
+                sample(0, "GPU first", "GPU Core Clock", "MHz", 1700.),
+                sample(1, "GPU second", "GPU Core Clock", "MHz", 2100.),
+            ];
+            let mut r = vk_core::monitor::Reading::default();
+            assert_eq!(
+                crate::sensors::apply_hw(&mut r, &clocks, true),
+                (false, false)
+            );
+            assert!(
+                r.gpu_name.is_empty(),
+                "Auto remains free to try another provider"
+            );
+            assert_eq!(r.gpu_mhz, None);
+            let [first, second] = clocks;
+            let active = [
+                first,
+                second,
+                sample(0, "GPU first", "GPU Core Load", "%", 44.),
+            ];
+            assert_eq!(
+                crate::sensors::apply_hw(&mut r, &active, true),
+                (false, false)
+            );
+            assert_eq!(r.gpu_name, "GPU first");
+            assert_eq!(r.gpu_mhz, Some(1700));
+        }
+
+        #[test]
+        fn aux_fan_association_and_measured_power_are_conservative() {
+            use crate::sensors::{apply_hw_aux, average_cpu_mhz};
+            let row =
+                |group_id, reading_id, group: &str, label: &str, unit: &str, value| HwReading {
+                    group_id,
+                    sensor_id: u64::from(group_id).to_le_bytes(),
+                    reading_id,
+                    group: group.into(),
+                    label: label.into(),
+                    unit: unit.into(),
+                    value,
+                };
+            let mut input = vec![
+                row(9, 1, "Board", "Case Fan", "RPM", 0.),
+                row(9, 2, "Board", "Case Fan PWM", "%", 65.),
+                row(9, 3, "Board", "Case Fan Temperature", "°C", 41.),
+                row(8, 1, "Other", "Case Fan PWM", "%", 90.),
+                row(1, 1, "CPU [#0]", "CPU Package Power", "W", 45.),
+                row(2, 1, "GPU [#0]", "GPU Power", "W", 71.),
+                row(7, 1, "Memory Timings", "Memory Clock", "MHz", 2400.),
+            ];
+            let mut reading = vk_core::monitor::Reading::default();
+            apply_hw_aux(&mut reading, &input, false);
+            let id = reading.fans[0].id.clone();
+            assert_eq!(
+                (
+                    reading.fans[0].rpm,
+                    reading.fans[0].duty_pct,
+                    reading.fans[0].temperature_c
+                ),
+                (Some(0), Some(65), Some(41))
+            );
+            assert_eq!(reading.system_watts, None);
+            assert!(reading.fans[0].label.contains("HWiNFO · Board / Case Fan"));
+            assert_eq!(reading.memory_clock_mhz, Some(2400));
+
+            input.push(row(3, 1, "PSU #0", "Total Input Power", "W", 122.));
+            input.reverse();
+            apply_hw_aux(&mut reading, &input, false);
+            assert_eq!(reading.fans[0].id, id);
+            assert_eq!(reading.system_watts, Some(122));
+
+            input.push(row(9, 4, "Board", "Case Fan", "RPM", 1100.));
+            input.push(row(4, 1, "PSU #1", "Fan", "RPM", 200.));
+            apply_hw_aux(&mut reading, &input, true);
+            assert!(
+                reading
+                    .fans
+                    .iter()
+                    .all(|fan| fan.duty_pct.is_none() && fan.temperature_c.is_none())
+            );
+            assert_eq!(reading.system_watts, None);
+            assert_eq!(
+                average_cpu_mhz([3800, 4000, 0, 90_000].into_iter()),
+                Some(3900)
+            );
+            assert_eq!(average_cpu_mhz([0, 0].into_iter()), None);
+        }
+
+        #[test]
+        fn multiple_psus_in_either_source_suppress_only_system_power() {
+            let psu = |group_id, unit: &str, label: &str, value| HwReading {
+                group_id,
+                sensor_id: u64::from(group_id).to_le_bytes(),
+                reading_id: 0,
+                group: format!("PSU #{group_id}"),
+                label: label.into(),
+                unit: unit.into(),
+                value,
+            };
+            let hw = [
+                psu(0, "W", "Total Input Power", 130.),
+                psu(1, "RPM", "Other PSU fan", 500.),
+            ];
+            // Only the first PSU is visible in LHM. CPU/GPU remain independently usable.
+            let lhm = br#"{"Children":[
+                {"HardwareId":"/psu/example/0","Children":[{"SensorId":"/psu/example/0/power/0","Type":"Power","Text":"Total Input Power","RawValue":145}]},
+                {"HardwareId":"/intelcpu/0","Children":[{"SensorId":"/intelcpu/0/temp/0","Type":"Temperature","Text":"CPU Package","RawValue":45}]},
+                {"HardwareId":"/gpu-amd/0","Children":[{"SensorId":"/gpu-amd/0/load/0","Type":"Load","Text":"GPU Core","RawValue":42}]}
+            ]}"#;
+            for (upstream, multi, expected) in [
+                (&hw[..], true, None),
+                (&hw[..1], false, Some(130)),
+                (&[][..], false, Some(145)),
+            ] {
+                let mut r = vk_core::monitor::Reading::default();
+                crate::sensors::apply_hw_aux(&mut r, upstream, multi);
+                let status = crate::lhm::apply_body_with_sources(lhm, "", true, !multi, &mut r);
+                assert!(!status.contains(crate::sensors::MULTI_PSU_NOTE));
+                assert_eq!(r.system_watts, expected);
+                assert_eq!((r.cpu_temp, r.gpu_pct), (Some(45), Some(42)));
+                if multi {
+                    assert!(r.sensor_rows.iter().any(|row| row.source == "LHM 原始"
+                        && row.group == "/psu/example/0"
+                        && row.name == "Total Input Power"
+                        && row.value == "145"));
+                }
+            }
+            // Conversely, only LHM sees a second PSU, even though it has no input meter.
+            let mut r = vk_core::monitor::Reading::default();
+            crate::sensors::apply_hw_aux(&mut r, &hw[..1], false);
+            assert_eq!(r.system_watts, Some(130));
+            r.raw("HWiNFO 原始", "PSU #0", "Total Input Power", 130, "W");
+            let raw = r.sensor_rows[0].clone();
+            let mut both: serde_json::Value = serde_json::from_slice(lhm).unwrap();
+            both["Children"].as_array_mut().unwrap().push(serde_json::json!({
+                "HardwareId":"/psu/example/1","Children":[
+                    {"SensorId":"/psu/example/1/fan/0","Type":"Fan","Text":"Fan #1","RawValue":911}
+                ]
+            }));
+            let status = crate::lhm::apply_body_with_sources(
+                &serde_json::to_vec(&both).unwrap(),
+                "",
+                true,
+                true,
+                &mut r,
+            );
+            assert!(status.contains(crate::sensors::MULTI_PSU_NOTE));
+            assert_eq!(r.system_watts, None);
+            assert!(r.sensor_rows.contains(&raw));
+            assert!(r.sensor_rows.iter().any(|row| row.source == "LHM 原始"
+                && row.group == "/psu/example/0"
+                && row.name == "Total Input Power"
+                && row.value == "145"
+                && row.unit == "W"));
+            assert_eq!((r.cpu_temp, r.gpu_pct), (Some(45), Some(42)));
+            assert_eq!(r.fans[0].rpm, Some(911));
+
+            // The power suppression on its own must not disable LHM fan fallback either.
+            let mut r = vk_core::monitor::Reading::default();
+            let lhm_fan = br#"{"HardwareId":"/cooler/a","Children":[{"SensorId":"/cooler/a/fan/0","Type":"Fan","Text":"Fan #1","RawValue":911}]}"#;
+            crate::lhm::apply_body_with_sources(lhm_fan, "", true, false, &mut r);
+            assert_eq!(r.fans[0].rpm, Some(911));
+        }
+
+        #[test]
+        fn psu_topology_survives_missing_or_invalid_readings() {
+            let row_offset = 44 + 2 * 392;
+            let mut d = vec![0; row_offset + 2 * 460];
+            d[..4].copy_from_slice(b"HWiS");
+            d[12..20].copy_from_slice(&1000u64.to_le_bytes());
+            for (i, v) in [
+                (4, 2u32),
+                (20, 44),
+                (24, 392),
+                (28, 2),
+                (32, row_offset as u32),
+                (36, 460),
+                (40, 2),
+            ] {
+                d[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let group_base = |index: usize| 44 + index * 392;
+            let first = group_base(0);
+            let second = group_base(1);
+            for (instance, base) in [(0u32, first), (1u32, second)] {
+                d[base..base + 4].copy_from_slice(&99u32.to_le_bytes());
+                d[base + 4..base + 8].copy_from_slice(&instance.to_le_bytes());
+                d[base + 264..base + 269].copy_from_slice(b"PSU A");
+            }
+            let write_reading = |d: &mut [u8], group: u32, label: &[u8], value: f64| {
+                let o = row_offset + group as usize * 460;
+                d[o + 4..o + 8].copy_from_slice(&group.to_le_bytes());
+                d[o + 284..o + 292].copy_from_slice(&value.to_le_bytes());
+                d[o + 316..o + 444].fill(0);
+                d[o + 316..o + 316 + label.len()].copy_from_slice(label);
+                d[o + 444] = b'W';
+            };
+            write_reading(&mut d, 0, b"Total Input Power", 130.);
+            let verify = |d: &[u8], expected_readings, multiple_psus, expected| {
+                let snapshot = decode(d, 1003).unwrap();
+                assert_eq!(snapshot.readings.len(), expected_readings);
+                assert_eq!(snapshot.multiple_psus, multiple_psus);
+                let mut r = vk_core::monitor::Reading::default();
+                crate::sensors::apply_hw_aux(&mut r, &snapshot.readings, snapshot.multiple_psus);
+                assert_eq!(r.system_watts, expected);
+            };
+            d[40..44].copy_from_slice(&1u32.to_le_bytes());
+            verify(&d, 1, true, None);
+            d[40..44].copy_from_slice(&2u32.to_le_bytes());
+            write_reading(&mut d, 1, b"Total Input Power", f64::NAN);
+            verify(&d, 1, true, None);
+            write_reading(&mut d, 1, b"", 160.);
+            verify(&d, 1, true, None);
+
+            d[second + 4..second + 8].copy_from_slice(&0u32.to_le_bytes());
+            verify(&d, 1, false, Some(130));
+
+            d[second + 4..second + 8].copy_from_slice(&1u32.to_le_bytes());
+            d[second + 264..second + 269].copy_from_slice(b"GPU B");
+            write_reading(&mut d, 1, b"Total Input Power", 160.);
+            verify(&d, 2, false, Some(130));
+        }
+
+        #[test]
         fn v2_snapshot_checked() {
             let mut d = vec![0; 44 + 392 + 460];
             d[..4].copy_from_slice(b"HWiS");
@@ -860,8 +1298,10 @@ mod hwinfo {
             ] {
                 d[i..i + 4].copy_from_slice(&v.to_le_bytes());
             }
+            d[44..52].copy_from_slice(&99u64.to_le_bytes());
             d[308..315].copy_from_slice(b"GPU AMD");
             let o = 436;
+            d[o + 8..o + 12].copy_from_slice(&73u32.to_le_bytes());
             d[o + 316..o + 329].copy_from_slice(b"GPU Core Load");
             d[o + 444] = b'%';
             d[o + 284..o + 292].copy_from_slice(&43f64.to_le_bytes());
@@ -873,7 +1313,9 @@ mod hwinfo {
                 dst.copy_from_slice(&d[offset..offset + dst.len()]);
                 Ok(())
             };
-            assert_eq!(coherent(header, d.len(), 1003, copy).unwrap().len(), 1);
+            let snapshot = coherent(header, d.len(), 1003, copy).unwrap();
+            assert_eq!(snapshot.readings.len(), 1);
+            assert!(!snapshot.multiple_psus);
             assert!(bytes_read < d.len(), "never copies the entire mapping");
             let changes = coherent(header, d.len(), 1003, |offset, dst| {
                 dst.copy_from_slice(&d[offset..offset + dst.len()]);
@@ -889,8 +1331,10 @@ mod hwinfo {
                 changes.is_err(),
                 "must reject a changed sample even if the header stays identical"
             );
-            let list = decode(&d, 1003).unwrap();
+            let list = decode(&d, 1003).unwrap().readings;
             assert_eq!(list.len(), 1);
+            assert_eq!(list[0].sensor_id, 99u64.to_le_bytes());
+            assert_eq!(list[0].reading_id, 73);
             let mut r = vk_core::monitor::Reading::default();
             crate::sensors::apply_hw(&mut r, &list, true);
             assert_eq!(r.gpu_pct, Some(43));
@@ -900,6 +1344,23 @@ mod hwinfo {
             assert!(decode(&d, 1000).is_err());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn demo_exposes_instrument_samples_and_basic_does_not_fabricate_sensors() {
+    let sensor = Sensors {
+        source: SensorSource::Basic,
+        ..Sensors::default()
+    };
+    let demo = Basic::new(true).sample_for(&sensor, false, Instant::now());
+    assert!(demo.hwinfo.contains("模拟"));
+    assert_eq!(demo.fans[0].id, "demo:fan-1");
+    assert!(demo.system_watts.is_some() && demo.cpu_mhz.is_some() && demo.gpu_mhz.is_some());
+    assert_ne!(demo.up, demo.down);
+    let live = Basic::new(false).sample_for(&sensor, false, Instant::now());
+    assert!(live.fans.is_empty());
+    assert!(live.system_watts.is_none() && live.gpu_mhz.is_none() && live.memory_kind.is_none());
 }
 
 #[derive(Default)]

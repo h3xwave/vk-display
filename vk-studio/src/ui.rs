@@ -1,7 +1,9 @@
+mod canvas_stage;
 mod inspector;
 mod panels;
 mod preview_mailbox;
 mod runtime;
+mod wallpaper;
 #[cfg(windows)]
 pub mod win;
 mod workspace;
@@ -24,25 +26,39 @@ use std::{
 use vk_core::ipc::AutostartTarget;
 use vk_core::{
     HEIGHT, RGBA_BYTES, WIDTH,
-    config::{Card, Config, Effect, Metric, Preset, SensorSource, layout},
-    ipc::{CheckLevel, Endpoint, FrameReader, Request, State},
-    monitor::{column_guides, fonts, tiles, wallpaper_thumbnail},
+    config::{Card, CardPlacement, Config, Effect, Metric, Preset, SensorSource, layout},
+    ipc::{CheckLevel, Endpoint, FrameReader, MediaControlError, Request, State},
+    monitor::{Tile, column_guides, fonts, tiles, wallpaper_thumbnail},
 };
 use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
 enum Job {
     Request(Request),
     DraftUpdate(Request),
+    Media { ticket: u64, request: Request },
     WakePreview,
     RestartMock { instance: String, demo: bool },
 }
 enum Output {
-    Status { state: Box<State>, stream: u64 },
+    Status {
+        state: Box<State>,
+        stream: u64,
+    },
     Sensors(vk_core::ipc::SensorPage),
     Ack(Box<State>),
     DraftResult(Result<Box<State>, String>),
+    MediaResult {
+        ticket: u64,
+        result: Result<Box<State>, MediaControlError>,
+    },
     Bad(String),
     Offline,
 }
+struct MediaFlight {
+    ticket: u64,
+    instance: String,
+    session: String,
+}
+
 /// The backend state from which the local draft was actually derived.
 #[derive(Debug, PartialEq, Eq)]
 enum DraftBase {
@@ -73,6 +89,64 @@ enum Inspector {
 struct CardDrag {
     from: usize,
     cards: Vec<Card>,
+}
+struct PlacementDrag {
+    index: usize,
+    cards: Vec<Card>,
+    initial: CardPlacement,
+    start: egui::Pos2,
+    flipped: bool,
+    snapped: bool,
+}
+
+impl PlacementDrag {
+    fn target(&self, pointer: egui::Pos2, scale: f32) -> CardPlacement {
+        let direction = if self.flipped { -1. } else { 1. };
+        let delta = (pointer - self.start) * (direction / scale);
+        let step = if self.snapped { 8. } else { 1. };
+        let axis = |initial: u16, change: f32, minimum: u16, maximum: u16| {
+            (((f32::from(initial) + change) / step).round() * step)
+                .clamp(f32::from(minimum), f32::from(maximum)) as u16
+        };
+        CardPlacement {
+            x: axis(
+                self.initial.x,
+                delta.x,
+                CardPlacement::LEFT,
+                CardPlacement::RIGHT - self.initial.width,
+            ),
+            y: axis(
+                self.initial.y,
+                delta.y,
+                CardPlacement::TOP,
+                CardPlacement::BOTTOM - self.initial.height,
+            ),
+            ..self.initial
+        }
+    }
+}
+
+fn card_tile_rect(area: egui::Rect, tile: Tile, scale: f32, flipped: bool) -> egui::Rect {
+    let tile = if flipped { tile.flipped() } else { tile };
+    egui::Rect::from_min_size(
+        area.min + egui::vec2(tile.x as f32, tile.y as f32) * scale,
+        egui::vec2(tile.w as f32, tile.h as f32) * scale,
+    )
+}
+
+fn restore_automatic_card(cards: &[Card], index: usize) -> Option<Vec<Card>> {
+    let mut next = cards.to_vec();
+    next.get_mut(index)?.placement = None;
+    (layout(&next).1 <= 4).then_some(next)
+}
+
+fn placement_for_tile(tile: Tile) -> CardPlacement {
+    CardPlacement {
+        x: tile.x as u16,
+        y: tile.y as u16,
+        width: tile.w as u16,
+        height: tile.h as u16,
+    }
 }
 pub const TITLE: &str = "VK Display Studio";
 
@@ -170,6 +244,9 @@ struct App {
     pending_since: Option<Instant>,
     draft_base: Option<DraftBase>,
     draft_error: Option<String>,
+    media_ticket: u64,
+    media_flight: Option<MediaFlight>,
+    media_error: Option<MediaControlError>,
     inflight: bool,
     online: bool,
     save_next: bool,
@@ -180,8 +257,7 @@ struct App {
     #[cfg(windows)]
     confirm_start: Option<AutostartConfirmation>,
     descriptor_help: bool,
-    wallpaper: Option<(String, TextureHandle)>,
-    crop_start: Option<egui::Pos2>,
+    wallpaper: wallpaper::CropPreview,
     #[cfg(windows)]
     lhm_gpu_entry: Option<String>,
 }
@@ -239,6 +315,9 @@ impl App {
             pending_since: None,
             draft_base: None,
             draft_error: None,
+            media_ticket: 0,
+            media_flight: None,
+            media_error: None,
             inflight: false,
             online: false,
             save_next: false,
@@ -249,8 +328,7 @@ impl App {
             #[cfg(windows)]
             confirm_start: None,
             descriptor_help: false,
-            wallpaper: None,
-            crop_start: None,
+            wallpaper: wallpaper::CropPreview::default(),
             #[cfg(windows)]
             lhm_gpu_entry: None,
         }
@@ -263,6 +341,32 @@ impl App {
             false
         }
     }
+    fn send_media(&mut self, request: Request) -> bool {
+        let Request::MediaControl {
+            instance, session, ..
+        } = &request
+        else {
+            return false;
+        };
+        if self.media_flight.is_some() || !self.online {
+            return false;
+        }
+        let ticket = self.media_ticket.wrapping_add(1);
+        let flight = MediaFlight {
+            ticket,
+            instance: instance.clone(),
+            session: session.clone(),
+        };
+        if self.tx.try_send(Job::Media { ticket, request }).is_err() {
+            self.error = Some("后台命令繁忙".into());
+            return false;
+        }
+        self.media_ticket = ticket;
+        self.media_flight = Some(flight);
+        self.media_error = None;
+        true
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(r) = self.read.try_recv() {
             match r {
@@ -285,12 +389,27 @@ impl App {
                     self.error = None;
                 }
                 Output::DraftResult(result) => self.apply_draft_result(result),
+                Output::MediaResult { ticket, result } => {
+                    if self
+                        .media_flight
+                        .as_ref()
+                        .is_some_and(|f| f.ticket == ticket)
+                    {
+                        self.media_flight = None;
+                        match result {
+                            Ok(state) => self.apply_status(*state),
+                            Err(error) => self.media_error = Some(error),
+                        }
+                    }
+                }
                 Output::Bad(e) => self.error = Some(e),
                 Output::Offline => {
                     self.online = false;
                     self.sensor_page = None;
                     self.sensor_refresh = None;
                     self.texture = None;
+                    self.media_flight = None;
+                    self.media_error = None;
                 }
             }
         }
@@ -346,6 +465,20 @@ impl App {
         })
     }
     fn apply_status(&mut self, s: State) {
+        let session = s.media_controls.as_ref().map(|c| c.session.as_str());
+        if self
+            .media_flight
+            .as_ref()
+            .is_some_and(|f| f.instance != s.instance || Some(f.session.as_str()) != session)
+        {
+            self.media_flight = None;
+        }
+        if self.state.as_ref().is_some_and(|old| {
+            old.instance != s.instance
+                || old.media_controls.as_ref().map(|c| c.session.as_str()) != session
+        }) {
+            self.media_error = None;
+        }
         if s.sample_stale
             || self
                 .state
@@ -419,42 +552,38 @@ impl App {
         }
     }
     fn preview(&mut self, ui: &mut egui::Ui, paint: Paint, available_height: f32) {
-        const MARGIN: f32 = 22.;
-        let height = available_height.clamp(254., 1400.);
-        let pp = ui.ctx().pixels_per_point().max(0.5);
-        let width = ui.available_width();
-        let size = self.zoom.scale((width - MARGIN * 2. - 28.).max(1.), pp);
-        let size = if self.zoom == Zoom::Fit {
-            size.min((height - 80.) / 388.)
+        let mode = if self.monitor {
+            canvas_stage::Mode::Monitor
+        } else if self.clean {
+            canvas_stage::Mode::Clean
         } else {
-            size
+            canvas_stage::Mode::Editor
         };
-        let canvas_sz = egui::vec2(size * WIDTH as f32, size * HEIGHT as f32);
-        let total_w = width.max(canvas_sz.x + 28. * size + 2. * MARGIN);
-        let total_h = height.max(canvas_sz.y + 28. * size + 2. * MARGIN + 25.);
-        let (region, resp) =
-            ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::hover());
-        let r = egui::Rect::from_center_size(region.center() + egui::vec2(0., 11.), canvas_sz);
+        let pp = ui.ctx().pixels_per_point().max(0.5);
+        let geometry = canvas_stage::Geometry::new(
+            ui.available_width(),
+            available_height,
+            self.zoom,
+            pp,
+            mode,
+        );
+        let size = geometry.scale;
+        let (region, resp) = ui.allocate_exact_size(geometry.area, egui::Sense::hover());
+        let r = geometry.screen(region);
         let painter = ui.painter_at(region);
-        workspace::workbench(&painter, region, paint);
-        workspace::bezel(&painter, r, size);
-        let meta = r.expand(14. * size);
-        let y = meta.top() - 15.;
-        let font = egui::FontId::proportional(11.);
-        painter.text(
-            egui::pos2(meta.left(), y),
-            egui::Align2::LEFT_CENTER,
-            "VK03M · 6.2 英寸副屏",
-            font,
-            paint.secondary,
-        );
-        painter.text(
-            egui::pos2(meta.right(), y),
-            egui::Align2::RIGHT_CENTER,
-            format!("960 × 360 · {:.0}%", size * pp * 100.),
-            egui::FontId::monospace(10.),
-            paint.secondary,
-        );
+        if mode == canvas_stage::Mode::Editor {
+            canvas_stage::workbench(&painter, region, paint, ui.visuals().dark_mode);
+            canvas_stage::prototype_bezel(&painter, r, size);
+        } else if mode == canvas_stage::Mode::Monitor {
+            workspace::workbench(&painter, region, paint);
+            workspace::bezel(&painter, r, size);
+        } else {
+            painter.rect_filled(region, 0., paint.canvas);
+            workspace::bezel(&painter, r, size);
+        }
+        if !geometry.reduced {
+            canvas_stage::monitor_labels(&painter, r, paint, size, pp);
+        }
         if let Some(t) = &self.texture {
             painter.image(
                 t.id(),
@@ -480,17 +609,21 @@ impl App {
                         );
                     }
                 }
+                let flipped = self.draft.display.flip;
+                let snapped = self.draft.display.grid_snap;
+                let (pressed, pointer, released) = ui.input(|input| {
+                    (
+                        input.pointer.press_origin(),
+                        input.pointer.interact_pos(),
+                        input.pointer.button_released(egui::PointerButton::Primary),
+                    )
+                });
                 let mut dropped = None;
                 for (i, b) in tiles(&self.draft).into_iter().enumerate() {
-                    let b = if self.draft.display.flip {
-                        b.flipped()
-                    } else {
-                        b
-                    };
-                    let q = egui::Rect::from_min_size(
-                        r.min + egui::vec2(b.x as f32, b.y as f32) * size,
-                        egui::vec2(b.w as f32, b.h as f32) * size,
-                    );
+                    let q = card_tile_rect(r, b, size, flipped);
+                    let card = &self.draft.cards[i];
+                    let placement = card.placement;
+                    let free = placement.is_some();
                     let tile = ui
                         .interact(
                             q,
@@ -499,19 +632,68 @@ impl App {
                         )
                         .on_hover_cursor(egui::CursorIcon::Grab);
                     let tile = if self.smoke.is_none() {
-                        tile.on_hover_text("点选卡片；拖到另一张卡片上可调整顺序")
+                        tile.on_hover_text(if free {
+                            "拖动自由放置；右键切换自动布局"
+                        } else {
+                            "拖到另一张卡片调整顺序；右键可自由放置"
+                        })
                     } else {
                         tile
                     };
+                    tile.context_menu(|u| {
+                        let (label, next) = if placement.is_some() {
+                            ("恢复自动布局", restore_automatic_card(&self.draft.cards, i))
+                        } else {
+                            let initial = placement_for_tile(b);
+                            (
+                                "自由放置",
+                                initial.valid().then(|| {
+                                    let mut next = self.draft.cards.clone();
+                                    next[i].placement = Some(initial);
+                                    next
+                                }),
+                            )
+                        };
+                        if u.add_enabled(next.is_some(), egui::Button::new(label))
+                            .on_disabled_hover_text("自动布局空间不足或尺寸不适合自由放置")
+                            .clicked()
+                            && let Some(next) = next
+                        {
+                            self.draft.cards = next;
+                            self.active = i;
+                            self.inspector = Inspector::Card;
+                            u.close();
+                        }
+                    });
                     if tile.drag_started_by(egui::PointerButton::Primary) {
-                        egui::DragAndDrop::set_payload(
-                            ui.ctx(),
-                            CardDrag {
-                                from: i,
-                                cards: self.draft.cards.clone(),
-                            },
-                        );
+                        if free {
+                            let initial = placement.unwrap_or_else(|| placement_for_tile(b));
+                            if initial.valid()
+                                && let Some(start) = pressed.or(pointer)
+                            {
+                                egui::DragAndDrop::set_payload(
+                                    ui.ctx(),
+                                    PlacementDrag {
+                                        index: i,
+                                        cards: self.draft.cards.clone(),
+                                        initial,
+                                        start,
+                                        flipped,
+                                        snapped,
+                                    },
+                                );
+                            }
+                        } else {
+                            egui::DragAndDrop::set_payload(
+                                ui.ctx(),
+                                CardDrag {
+                                    from: i,
+                                    cards: self.draft.cards.clone(),
+                                },
+                            );
+                        }
                         self.active = i;
+                        self.inspector = Inspector::Card;
                     }
                     let hovered_card = tile
                         .dnd_hover_payload::<CardDrag>()
@@ -530,9 +712,9 @@ impl App {
                         self.active = i;
                         self.inspector = Inspector::Card;
                     }
-                    let released = ui
-                        .input(|input| input.pointer.button_released(egui::PointerButton::Primary));
-                    let item = if released {
+                    let item = if released
+                        && egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
+                    {
                         tile.dnd_release_payload::<CardDrag>()
                     } else {
                         None
@@ -545,6 +727,40 @@ impl App {
                     move_card(&mut self.draft.cards, &item, to).then_some(to)
                 }) {
                     self.active = to;
+                }
+                if let Some(drag) = egui::DragAndDrop::payload::<PlacementDrag>(ui.ctx()) {
+                    if drag.cards == self.draft.cards
+                        && drag.flipped == flipped
+                        && drag.snapped == snapped
+                        && let Some(pointer) =
+                            pointer.filter(|p| ui.clip_rect().intersect(r).contains(*p))
+                    {
+                        let to = drag.target(pointer, size);
+                        let ghost = card_tile_rect(
+                            r,
+                            Tile {
+                                x: to.x.into(),
+                                y: to.y.into(),
+                                w: to.width.into(),
+                                h: to.height.into(),
+                            },
+                            size,
+                            flipped,
+                        );
+                        painter.rect_filled(ghost, 6, paint.blue.gamma_multiply(0.14));
+                        painter.rect_stroke(
+                            ghost,
+                            6,
+                            egui::Stroke::new(2.0_f32, paint.blue),
+                            egui::StrokeKind::Inside,
+                        );
+                        if released && to != drag.initial {
+                            self.draft.cards[drag.index].placement = Some(to);
+                        }
+                    }
+                    if released {
+                        egui::DragAndDrop::take_payload::<PlacementDrag>(ui.ctx());
+                    }
                 }
             }
         } else {
@@ -571,7 +787,6 @@ impl App {
             .filter(|_| self.online)
             .map(|state| state.config.background.path.as_str());
         let b = &mut self.draft.background;
-        let mut load_crop = false;
         let mut reload_wallpaper = false;
 
         inspector::title(ui, "背景动效", paint);
@@ -663,11 +878,7 @@ impl App {
                 if u.button("清除").clicked() {
                     b.path.clear();
                 }
-                if u.add_enabled(!b.path.is_empty(), egui::Button::new("载入裁切图"))
-                    .clicked()
-                {
-                    load_crop = true;
-                }
+                self.wallpaper.load_button(u, &b.path, &self.path);
                 if u.add_enabled(
                     !b.path.is_empty() && backend_wallpaper == Some(b.path.as_str()),
                     egui::Button::new("重新加载后台壁纸"),
@@ -679,55 +890,7 @@ impl App {
                     reload_wallpaper = true;
                 }
             });
-            if load_crop {
-                let root = self.path.parent().unwrap_or(std::path::Path::new("."));
-                match wallpaper_thumbnail(&b.path, root) {
-                    Ok((w, h, p)) => {
-                        self.wallpaper = Some((
-                            b.path.clone(),
-                            ui.ctx().load_texture(
-                                "crop_source",
-                                ColorImage::from_rgba_unmultiplied([w, h], &p),
-                                TextureOptions::LINEAR,
-                            ),
-                        ));
-                        self.error = None;
-                    }
-                    Err(e) => self.error = Some(format!("裁切图：{e}")),
-                }
-            }
-            if let Some((_, tex)) = self.wallpaper.as_ref().filter(|(path, _)| path == &b.path) {
-                let size = tex.size_vec2();
-                let scale = (ui.available_width() / size.x).min(1.);
-                let (area, resp) = ui.allocate_exact_size(size * scale, egui::Sense::drag());
-                let painter = ui.painter_at(area);
-                let canvas = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.));
-                painter.image(tex.id(), area, canvas, Color32::WHITE);
-                if resp.drag_started() {
-                    self.crop_start = resp.interact_pointer_pos();
-                }
-                if let Some((a, p)) = self.crop_start.zip(resp.interact_pointer_pos())
-                    && (resp.dragged() || resp.drag_stopped())
-                    && let Some(c) = crop_from_drag(area, a, p)
-                {
-                    b.crop = c;
-                }
-                if resp.drag_stopped() {
-                    self.crop_start = None;
-                }
-                let [x, y, w, h] = b.crop.map(|v| f32::from(v) / 10000.);
-                let clip = egui::Rect::from_min_size(
-                    area.min + area.size() * egui::vec2(x, y),
-                    area.size() * egui::vec2(w, h),
-                );
-                painter.rect_stroke(
-                    clip,
-                    0.,
-                    egui::Stroke::new(2.0_f32, Color32::LIGHT_BLUE),
-                    egui::StrokeKind::Inside,
-                );
-                ui.small("在缩略图上拖出裁切区；后台保持屏幕比例填满。");
-            }
+            self.wallpaper.show(ui, &mut b.crop);
             egui::CollapsingHeader::new("精确裁切").show(ui, |ui| {
                 ui.horizontal_wrapped(|u| {
                     u.label("裁切（万分比）");
@@ -1299,9 +1462,14 @@ impl App {
                 self.step_history(false);
             }
         }
+        let title_fill = if dark {
+            Color32::from_rgb(46, 49, 55)
+        } else {
+            paint.sidebar
+        };
         egui::TopBottomPanel::top("studio-title")
-            .exact_height(42.)
-            .frame(paint.panel(paint.sidebar, 9))
+            .exact_height(43.)
+            .frame(paint.panel(title_fill, 9))
             .show(ctx, |ui| {
                 ui.horizontal(|u| {
                     let (r, _) = u.allocate_exact_size(egui::vec2(24., 24.), egui::Sense::hover());
@@ -1320,7 +1488,13 @@ impl App {
                     );
                     u.label(RichText::new("VK Display Studio").strong());
                     if u.available_width() > 680. {
-                        u.label(eyebrow("STUDIO 2.0", paint));
+                        egui::Frame::new()
+                            .corner_radius(3)
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .stroke(egui::Stroke::new(1.0_f32, paint.blue))
+                            .show(u, |u| {
+                                u.label(RichText::new("STUDIO 2.0").size(10.).color(paint.ink));
+                            });
                     }
                     u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                         u.menu_button("应用外观", |u| {
@@ -1399,8 +1573,8 @@ impl App {
         }
         let width = ctx.screen_rect().width();
         let compact = width <= 950.;
-        let sidebar = if width <= 1180. { 185. } else { 222. };
-        let inspector = if width <= 1180. { 256. } else { 282. };
+        let sidebar = (width * 0.208).clamp(190., 300.);
+        let inspector = (width * 0.223).clamp(246., 330.);
         egui::TopBottomPanel::bottom("studio-status")
             .exact_height(28.)
             .frame(paint.panel(paint.sidebar, 6))
@@ -1513,19 +1687,30 @@ impl App {
                         .show(ui, |ui| self.inspector_ui(ui, paint));
                 });
         }
+        // A wide window can still be too short for a fixed dock. Use the
+        // actual central width and dock column count, reserving the controls,
+        // status, and at least as much canvas as the shared scroll variant.
+        let center = ctx.available_rect();
+        let rows = 12usize.div_ceil(panels::canvas_dock_columns(center.width() - 16.)) as f32;
+        let dock_budget = if self.clean {
+            0.
+        } else {
+            68. + rows * (34. + ctx.style().spacing.item_spacing.y)
+        };
+        let short_canvas = center.height() < 55. + 42. + 229. + dock_budget;
+        let embedded_tools = short_canvas || compact;
         if self.view == View::Canvas {
-            egui::TopBottomPanel::top("canvas-header")
-                .exact_height(54.)
-                .frame(paint.panel(paint.inspector, 11))
+            egui::TopBottomPanel::top("canvas-tools")
+                .frame(paint.panel(paint.inspector, if short_canvas { 4 } else { 11 }))
                 .show(ctx, |ui| self.canvas_top(ui, paint));
-            if !compact {
+            if !embedded_tools {
                 egui::TopBottomPanel::bottom("canvas-output")
                     .exact_height(42.)
                     .frame(paint.panel(paint.sidebar, 7))
                     .show(ctx, |u| self.output_bar(u, paint));
                 if !self.clean {
-                    egui::TopBottomPanel::bottom("canvas-dock")
-                        .frame(paint.panel(paint.inspector, 12))
+                    egui::TopBottomPanel::bottom("canvas-components")
+                        .frame(paint.panel(paint.inspector, 8))
                         .show(ctx, |u| self.canvas_dock(u, paint));
                 }
             }
@@ -1533,7 +1718,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(paint.panel(paint.canvas, 0))
             .show(ctx, |u| match self.view {
-                View::Canvas if !compact => {
+                View::Canvas if !embedded_tools => {
                     let height = u.available_height();
                     egui::ScrollArea::both()
                         .id_salt("canvas_stage")
@@ -1545,6 +1730,7 @@ impl App {
                         .show(u, |u| self.preview(u, paint, height));
                 }
                 View::Canvas => {
+                    let visible_height = u.available_height();
                     egui::ScrollArea::vertical()
                         .id_salt("compact_canvas")
                         .show(u, |u| {
@@ -1554,16 +1740,23 @@ impl App {
                                     drag: false,
                                     ..Default::default()
                                 })
-                                .show(u, |u| self.preview(u, paint, 315.));
+                                .show(u, |u| {
+                                    let height = if short_canvas {
+                                        visible_height.clamp(93., 229.)
+                                    } else {
+                                        (u.available_width() * 0.38 + 58.).clamp(245., 335.)
+                                    };
+                                    self.preview(u, paint, height);
+                                });
+                            paint
+                                .panel(paint.sidebar, 9)
+                                .show(u, |u| self.output_bar(u, paint));
                             if !self.clean {
                                 paint
                                     .panel(paint.inspector, 12)
                                     .show(u, |u| self.canvas_dock(u, paint));
                             }
-                            paint
-                                .panel(paint.sidebar, 9)
-                                .show(u, |u| self.output_bar(u, paint));
-                            if !self.clean {
+                            if !self.clean && compact {
                                 paint
                                     .panel(paint.inspector, 15)
                                     .show(u, |u| self.inspector_ui(u, paint));
@@ -1625,6 +1818,13 @@ impl App {
                 });
         }
         self.restart_dialog(ctx);
+        if !self.online
+            || self.view != View::Canvas
+            || self.clean
+            || self.inspector != Inspector::Background
+        {
+            self.wallpaper.hide(ctx, &self.draft.background.path);
+        }
         const SMOKE_ACCENT: [u8; 4] = [90, 200, 250, 255];
         // The GUI regression drives the same edit queue as a color-picker action,
         // then waits for both the saved revision and the newly rendered frame.
@@ -1842,9 +2042,18 @@ fn worker(
                 if draft_update {
                     notify(Output::DraftResult(Err("后台未连接，草稿未发送".into())));
                 }
+                if let Some(Job::Media { ticket, .. }) = job {
+                    notify(Output::MediaResult {
+                        ticket,
+                        result: Err(MediaControlError::NotConfirmed),
+                    });
+                }
                 if connected
                     || draft_update
-                    || matches!(job, Some(Job::Request(_) | Job::RestartMock { .. }))
+                    || matches!(
+                        job,
+                        Some(Job::Request(_) | Job::Media { .. } | Job::RestartMock { .. })
+                    )
                 {
                     notify(Output::Offline);
                 }
@@ -1903,6 +2112,20 @@ fn worker(
                     }
                 }
             }
+            Some(Job::Media { ticket, request }) => {
+                let result = match ep.send(request) {
+                    Ok(response) if response.ok => response
+                        .state
+                        .map(Box::new)
+                        .ok_or(MediaControlError::NotConfirmed),
+                    Ok(_) => Err(MediaControlError::NotConfirmed),
+                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                        Err(MediaControlError::TimedOut)
+                    }
+                    Err(_) => Err(MediaControlError::NotConfirmed),
+                };
+                notify(Output::MediaResult { ticket, result });
+            }
             Some(Job::WakePreview) => {
                 frame_at = Instant::now();
             }
@@ -1924,8 +2147,12 @@ fn worker(
             match ep.send(Request::State) {
                 Ok(v) if v.ok => {
                     if let Some(s) = v.state {
-                        animated =
-                            !s.paused && !s.black && s.config.background.effect != Effect::Off;
+                        animated = !s.paused
+                            && !s.black
+                            && (s.config.background.effect != Effect::Off
+                                || vk_core::monitor::has_animated_instruments(
+                                    &s.config, &s.reading,
+                                ));
                         if !connected || instance.as_deref() != Some(&s.instance) {
                             stream = stream.wrapping_add(1);
                             instance = Some(s.instance.clone());
@@ -2176,6 +2403,7 @@ mod tests {
             cooldown_ms: None,
             autostart: None,
             autostart_error: None,
+            media_controls: None,
             autostart_guarded: true,
             autostart_pending: false,
         }
@@ -2409,7 +2637,7 @@ mod tests {
             for shape in result.shapes {
                 find(&shape.shape, &mut thumbnails);
             }
-            assert_eq!(thumbnails.len(), 9);
+            assert_eq!(thumbnails.len(), 3 + Preset::reference_themes().len());
             assert!(
                 thumbnails
                     .iter()
@@ -2452,7 +2680,7 @@ mod tests {
                     let footer_in_bounds = out.shapes.iter().any(|p| {
                         if let egui::Shape::Rect(rect) = &p.shape {
                             rect.fill == Paint::from(true, 0).card
-                                && rect.rect.right() < 222.
+                                && rect.rect.right() < width * 0.208 + 1.
                                 && rect.rect.top() > 550.
                                 && rect.rect.bottom() < 717.
                         } else {
@@ -2556,6 +2784,221 @@ mod tests {
         assert!(move_card(&mut cards, &drag, 2));
         assert_eq!(cards, original);
     }
+    #[test]
+    fn dragging_overlapping_cards_moves_the_top_card_with_native_snap() {
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let (_out, read) = mpsc::sync_channel(4);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+        let mut s = state("placed", 1);
+        s.config.display.grid_snap = true;
+        let first = CardPlacement {
+            x: 100,
+            y: 65,
+            width: 200,
+            height: 108,
+        };
+        let top = CardPlacement {
+            x: 192,
+            y: 104,
+            width: 200,
+            height: 110,
+        };
+        s.config.cards = vec![Card::metric(Metric::Cpu), Card::metric(Metric::Memory)];
+        s.config.cards[0].placement = Some(first);
+        s.config.cards[1].placement = Some(top);
+        app.apply_status(s);
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "placement-fixture",
+            ColorImage::filled([WIDTH, HEIGHT], Color32::GRAY),
+            TextureOptions::NEAREST,
+        );
+        let id = tex.id();
+        app.texture = Some(tex);
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(780., 560.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.preview(ui, Paint::from(true, 0), 450.));
+                },
+            )
+        };
+        let initial = frame(&mut app, vec![]);
+        let screen = initial
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .expect("canvas image is drawn");
+        let scale = screen.width() / WIDTH as f32;
+        let p = screen.min + egui::vec2(230., 132.) * scale;
+        let q = p + egui::vec2(29., 17.) * scale;
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(p), button(p, true)],
+        );
+        let _ = frame(&mut app, vec![egui::Event::PointerMoved(q)]);
+        assert_eq!(app.active, 1, "the topmost drawn card takes the drag");
+        assert_eq!(
+            app.draft.cards[1].placement,
+            Some(top),
+            "movement is only a ghost before release"
+        );
+        let _ = frame(&mut app, vec![button(q, false)]);
+        assert_eq!(app.draft.cards[0].placement, Some(first));
+        assert_eq!(
+            app.draft.cards[1].placement,
+            Some(CardPlacement {
+                x: 224,
+                y: 120,
+                ..top
+            })
+        );
+
+        let placement = app.draft.cards[1].placement.unwrap();
+        let start = screen.min + egui::vec2(255., 145.) * scale;
+        let margin = egui::pos2(screen.left() - 6., start.y);
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        let _ = frame(&mut app, vec![egui::Event::PointerMoved(margin)]);
+        let _ = frame(&mut app, vec![button(margin, false)]);
+        assert_eq!(
+            app.draft.cards[1].placement,
+            Some(placement),
+            "the margin is not a valid drop target"
+        );
+
+        let reverse = PlacementDrag {
+            index: 1,
+            cards: app.draft.cards.clone(),
+            initial: placement,
+            start: egui::Pos2::ZERO,
+            flipped: true,
+            snapped: false,
+        };
+        assert_eq!(
+            reverse.target(egui::pos2(20., 15.), 0.5),
+            CardPlacement {
+                x: placement.x - 40,
+                y: placement.y - 30,
+                ..placement
+            }
+        );
+        let border = reverse.target(egui::pos2(-5000., -5000.), 1.);
+        assert_eq!(border.x + border.width, CardPlacement::RIGHT);
+        assert_eq!(border.y + border.height, CardPlacement::BOTTOM);
+        assert!(border.valid());
+    }
+
+    #[test]
+    fn grid_setting_never_converts_automatic_or_restored_asymmetric_cards() {
+        use vk_core::config::InstrumentShape;
+
+        for restore in [false, true] {
+            let (tx, _rx) = mpsc::sync_channel(4);
+            let (_out, read) = mpsc::sync_channel(4);
+            let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+            let mut state = state("ordinary-reorder", 2);
+            state.config.display.grid_snap = true;
+            let first = if restore {
+                Metric::Network
+            } else {
+                Metric::Cpu
+            };
+            let mut card = Card::instrument(
+                first,
+                if restore {
+                    InstrumentShape::Asymmetric
+                } else {
+                    InstrumentShape::Rectangle
+                },
+            );
+            if restore {
+                card.placement = Some(CardPlacement {
+                    x: 20,
+                    y: 50,
+                    width: 200,
+                    height: 200,
+                });
+            }
+            state.config.cards = vec![card, Card::metric(Metric::Memory)];
+            app.apply_status(state);
+            if restore {
+                app.draft.cards = restore_automatic_card(&app.draft.cards, 0).unwrap();
+            }
+            let ctx = egui::Context::default();
+            let tex = ctx.load_texture(
+                "ordinary-reorder",
+                ColorImage::filled([WIDTH, HEIGHT], Color32::GRAY),
+                TextureOptions::NEAREST,
+            );
+            let id = tex.id();
+            app.texture = Some(tex);
+            let frame = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(780., 560.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| app.preview(ui, Paint::from(true, 0), 450.));
+                    },
+                )
+            };
+            let out = frame(&mut app, vec![]);
+            let screen = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .unwrap();
+            let scale = screen.width() / WIDTH as f32;
+            let actual = tiles(&app.draft);
+            let a = card_tile_rect(screen, actual[0], scale, false).center();
+            let b = card_tile_rect(screen, actual[1], scale, false).center();
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(
+                &mut app,
+                vec![egui::Event::PointerMoved(a), button(a, true)],
+            );
+            let _ = frame(&mut app, vec![egui::Event::PointerMoved(b)]);
+            let _ = frame(&mut app, vec![button(b, false)]);
+            assert_eq!(app.draft.cards[0].metric, Metric::Memory);
+            assert_eq!(app.draft.cards[1].metric, first);
+            assert!(app.draft.cards.iter().all(|c| c.placement.is_none()));
+        }
+    }
+
     #[test]
     fn card_drag_ignores_same_slot_invalid_index_and_stale_layout() {
         let mut cards = vec![Card::metric(Metric::Cpu), Card::metric(Metric::Memory)];

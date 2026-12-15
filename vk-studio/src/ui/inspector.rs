@@ -1,16 +1,21 @@
 use super::*;
+use vk_core::{
+    config::{CardPlacement, DialArc, FanField, InstrumentShape},
+    ipc::{MediaAction, MediaControlError},
+    monitor::{FanReading, Reading},
+};
 
 impl App {
     pub(super) fn inspector_ui(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.spacing_mut().item_spacing.y = 8.;
         ui.horizontal(|u| {
-            u.label(RichText::new("属性检查器").size(14.).strong());
+            u.label(RichText::new("属性检查器").size(15.).strong());
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                u.label(eyebrow("960 × 360", paint));
+                chip(u, paint, "960 × 360");
             });
         });
         paint
-            .panel(paint.control, 4)
+            .panel(paint.control, 3)
             .corner_radius(10)
             .stroke(egui::Stroke::new(1.0_f32, paint.line))
             .show(ui, |u| {
@@ -20,7 +25,16 @@ impl App {
                     for (item, label) in
                         [(Inspector::Card, "组件"), (Inspector::Background, "背景")]
                     {
-                        if segment(u, label, item == self.inspector, width, paint).clicked() {
+                        if segment(
+                            u,
+                            label,
+                            item == self.inspector,
+                            width,
+                            paint,
+                            SegmentTone::Accent,
+                        )
+                        .clicked()
+                        {
                             self.inspector = item;
                         }
                     }
@@ -48,10 +62,14 @@ impl App {
         let metric = card.metric;
         let [r, g, b, _] = card.border.unwrap_or(card.accent);
         let tint = Color32::from_rgb(r, g, b);
-        let (kind, detail) = metric_info(metric);
+        let (kind, _) = metric_info(metric);
+        let card_title = card.instrument.as_ref().map_or_else(
+            || metric.label().to_owned(),
+            |i| format!("{} · {}", metric.label(), shape_label(i.shape)),
+        );
         section(ui, paint, |u| {
             u.horizontal(|u| {
-                let (area, _) = u.allocate_exact_size(egui::vec2(38., 38.), egui::Sense::hover());
+                let (area, _) = u.allocate_exact_size(egui::vec2(36., 36.), egui::Sense::hover());
                 u.painter().rect_filled(
                     area,
                     9.,
@@ -61,10 +79,16 @@ impl App {
                         mix(paint.canvas.b(), b),
                     ),
                 );
+                u.painter().rect_stroke(
+                    area,
+                    9.,
+                    egui::Stroke::new(1_f32, paint.strong),
+                    egui::StrokeKind::Inside,
+                );
                 metric_icon(u.painter(), area.center(), metric, tint);
                 u.vertical(|u| {
                     u.spacing_mut().item_spacing.y = 3.;
-                    u.label(RichText::new(metric.label()).size(16.).strong());
+                    u.label(RichText::new(&card_title).size(16.).strong());
                     u.label(eyebrow(
                         &format!("第 {:02} 个组件 · {kind}", self.active + 1),
                         paint,
@@ -73,68 +97,96 @@ impl App {
             });
         });
         ui.add_space(2.);
-        title(ui, "布局与数据", paint);
+        self.instrument_panel(ui, paint);
+        if self.draft.cards[self.active].metric == Metric::Music {
+            self.music_transport(ui, paint);
+        }
+        title(ui, "位置与尺寸", paint);
         section(ui, paint, |u| {
-            u.label(RichText::new("组件宽度").size(12.).strong());
-            paint.panel(paint.control, 4).corner_radius(9).show(u, |u| {
-                u.horizontal(|u| {
-                    u.spacing_mut().item_spacing.x = 4.;
-                    let w = (u.available_width() - 8.) / 3.;
-                    for span in 1..=3 {
-                        let next = with_span(&self.draft.cards, self.active, span);
-                        let selected = self.draft.cards[self.active].span == span;
-                        if u.add_enabled_ui(next.is_some(), |u| {
-                            segment(u, &format!("{span} 栏"), selected, w, paint)
-                        })
-                        .inner
-                        .on_disabled_hover_text("此宽度会让布局超过四行")
-                        .clicked()
-                            && let Some(next) = next
-                        {
-                            self.draft.cards = next;
-                        }
-                    }
-                });
-            });
-            settings_rule(u, paint);
-            let c = &mut self.draft.cards[self.active];
-            u.horizontal(|u| {
-                u.label("显示数据");
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    egui::ComboBox::from_id_salt("metric")
-                        .width(112.)
-                        .selected_text(c.metric.label())
-                        .show_ui(u, |u| {
-                            for m in Metric::ALL {
-                                u.selectable_value(&mut c.metric, m, m.label());
+            if let Some(placement) = &mut self.draft.cards[self.active].placement {
+                placement_fields(u, placement);
+                return;
+            }
+            u.label(RichText::new("组件宽度").size(12.).color(paint.secondary));
+            paint
+                .panel(paint.control, 2)
+                .corner_radius(7)
+                .stroke(egui::Stroke::new(1_f32, paint.line))
+                .show(u, |u| {
+                    u.horizontal(|u| {
+                        u.spacing_mut().item_spacing.x = 4.;
+                        let w = (u.available_width() - 8.) / 3.;
+                        for span in 1..=3 {
+                            let next = with_span(&self.draft.cards, self.active, span);
+                            let selected = self.draft.cards[self.active].span == span;
+                            if u.add_enabled_ui(next.is_some(), |u| {
+                                segment(
+                                    u,
+                                    &format!("{span} 栏"),
+                                    selected,
+                                    w,
+                                    paint,
+                                    SegmentTone::Neutral,
+                                )
+                            })
+                            .inner
+                            .on_disabled_hover_text("此宽度会让布局超过四行")
+                            .clicked()
+                                && let Some(next) = next
+                            {
+                                self.draft.cards = next;
                             }
-                        });
+                        }
+                    });
                 });
-            });
-            u.add(egui::Label::new(eyebrow(detail, paint)).wrap());
         });
         ui.add_space(2.);
         ui.horizontal(|u| {
-            title(u, "配色", paint);
+            title(u, "配色与视觉", paint);
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                 let c = &mut self.draft.cards[self.active];
-                let custom = c.border.is_some() || c.progress.is_some() || c.highlight.is_some();
-                if u.add_enabled(custom, egui::Button::new("恢复默认").frame(false))
+                let custom = c.border.is_some()
+                    || c.progress.is_some()
+                    || c.highlight.is_some()
+                    || c.instrument
+                        .as_ref()
+                        .is_some_and(|i| i.tick_color.is_some());
+                if u.add_enabled(custom, egui::Button::new("恢复默认"))
                     .clicked()
                 {
                     c.border = None;
                     c.progress = None;
                     c.highlight = None;
+                    if let Some(instrument) = &mut c.instrument {
+                        instrument.tick_color = None;
+                    }
                 }
             });
         });
         section(ui, paint, |u| {
             let c = &mut self.draft.cards[self.active];
+            if let Some(i) = &mut c.instrument {
+                if radial(i.shape) {
+                    color_row(u, paint, "表盘刻度", &mut i.tick_color, c.accent);
+                    settings_rule(u, paint);
+                }
+                let progress_label = if radial(i.shape) {
+                    "进度弧线"
+                } else {
+                    "进度颜色"
+                };
+                color_row(u, paint, progress_label, &mut c.progress, c.accent);
+                settings_rule(u, paint);
+                color_row(u, paint, "中心数值", &mut c.highlight, [242, 246, 253, 255]);
+                settings_rule(u, paint);
+            }
             color_row(u, paint, "边框", &mut c.border, c.accent);
-            settings_rule(u, paint);
-            color_row(u, paint, "进度条", &mut c.progress, c.accent);
-            settings_rule(u, paint);
-            color_row(u, paint, "数值高亮", &mut c.highlight, [242, 246, 253, 255]);
+            if c.instrument.is_none() {
+                settings_rule(u, paint);
+                color_row(u, paint, "进度条", &mut c.progress, c.accent);
+                settings_rule(u, paint);
+                color_row(u, paint, "数值高亮", &mut c.highlight, [242, 246, 253, 255]);
+            }
         });
         ui.add_space(2.);
         title(ui, "组件操作", paint);
@@ -171,7 +223,9 @@ impl App {
                     u,
                     w,
                     n > 1,
-                    egui::Button::new(RichText::new("移除").color(paint.error)).frame(false),
+                    egui::Button::new(RichText::new("移除").color(paint.error))
+                        .fill(paint.control.lerp_to_gamma(paint.error, 0.10))
+                        .stroke(egui::Stroke::new(1_f32, paint.line)),
                 )
                 .on_disabled_hover_text("至少保留一个组件")
                 .on_hover_text("移除所选组件，可撤销")
@@ -182,53 +236,422 @@ impl App {
                 }
             });
         });
-        egui::CollapsingHeader::new("更多样式与显示选项").show(ui, |ui| {
-            section(ui, paint, |u| {
-                use vk_core::config::CardStyle;
-                let c = &mut self.draft.cards[self.active];
-                egui::ComboBox::from_id_salt("card_style")
-                    .selected_text(c.style.label())
-                    .show_ui(u, |u| {
-                        for style in CardStyle::ALL
-                            .into_iter()
-                            .filter(|style| style.supports(c.metric))
-                        {
-                            u.selectable_value(&mut c.style, style, style.label());
+        let legacy = self.draft.cards[self.active].instrument.is_none();
+        if legacy {
+            egui::CollapsingHeader::new("更多样式与显示选项").show(ui, |ui| {
+                section(ui, paint, |u| {
+                    use vk_core::config::CardStyle;
+                    let c = &mut self.draft.cards[self.active];
+                    egui::ComboBox::from_id_salt("card_style")
+                        .selected_text(c.style.label())
+                        .show_ui(u, |u| {
+                            for style in CardStyle::ALL
+                                .into_iter()
+                                .filter(|style| style.supports(c.metric))
+                            {
+                                u.selectable_value(&mut c.style, style, style.label());
+                            }
+                        });
+                    settings_rule(u, paint);
+                    setting_switch(u, "进度条", &mut c.show_bar, paint);
+                    settings_rule(u, paint);
+                    setting_switch(u, "温度、功耗和显存", &mut c.show_details, paint);
+                    settings_rule(u, paint);
+                    setting_switch(u, "标题分割线", &mut c.show_divider, paint);
+                    u.horizontal(|u| {
+                        for [r, g, b] in [
+                            [0, 122, 255],
+                            [52, 199, 89],
+                            [175, 82, 222],
+                            [255, 45, 85],
+                            [255, 149, 0],
+                            [90, 200, 250],
+                            [29, 29, 31],
+                            [245, 245, 247],
+                        ] {
+                            let (rect, resp) =
+                                u.allocate_exact_size(egui::vec2(15., 17.), egui::Sense::click());
+                            let rgba = [r, g, b, 255];
+                            u.painter()
+                                .rect_filled(rect, 3., Color32::from_rgb(r, g, b));
+                            if resp.on_hover_text(rgba_hex(rgba)).clicked() {
+                                c.accent = rgba;
+                                c.border = None;
+                                c.progress = None;
+                            }
                         }
                     });
-                settings_rule(u, paint);
-                setting_switch(u, "进度条", &mut c.show_bar, paint);
-                settings_rule(u, paint);
-                setting_switch(u, "温度、功耗和显存", &mut c.show_details, paint);
-                settings_rule(u, paint);
-                setting_switch(u, "标题分割线", &mut c.show_divider, paint);
+                });
+                ui.add_space(2.);
+            });
+        }
+        ui.add_space(5.);
+    }
+
+    fn music_transport(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        let state = self.state.as_ref().filter(|_| self.online);
+        let local_pending = self.media_flight.is_some();
+        title(ui, "音乐控制", paint);
+        let command = section(ui, paint, |u| {
+            let Some(state) = state else {
+                u.small("连接后台后才能控制本机播放器。");
+                return None;
+            };
+            if state.demo {
+                u.small("样例演练只显示模拟曲目，不控制本机播放器。");
+                return None;
+            }
+            let Some(controls) = state
+                .media_controls
+                .as_ref()
+                .filter(|c| !c.session.is_empty())
+            else {
+                u.small("当前没有可控制的本机媒体会话，或后台不支持媒体控制。");
+                return None;
+            };
+            u.small("控制本机当前播放器。");
+            let pending = local_pending || controls.pending;
+            if pending {
+                u.small("等待播放器确认…");
+            } else if let Some(error) = self.media_error.or(controls.error) {
+                u.colored_label(paint.warning, media_error_text(error));
+            }
+            let mut command = None;
+            u.horizontal_wrapped(|u| {
+                for (label, action) in [
+                    ("上一曲", MediaAction::Previous),
+                    ("播放 / 暂停", MediaAction::TogglePlayPause),
+                    ("下一曲", MediaAction::Next),
+                ] {
+                    let request = if pending {
+                        None
+                    } else {
+                        media_request(state, action)
+                    };
+                    if u.add_enabled(request.is_some(), egui::Button::new(label))
+                        .on_disabled_hover_text(if pending {
+                            "等待上一次操作确认"
+                        } else {
+                            "当前播放器不支持此操作"
+                        })
+                        .clicked()
+                    {
+                        command = request;
+                    }
+                }
+            });
+            command
+        });
+        if let Some(command) = command {
+            self.send_media(command);
+        }
+    }
+
+    fn instrument_panel(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        let sample_stale = self.state.as_ref().is_some_and(|s| s.sample_stale);
+        let reading = self
+            .state
+            .as_ref()
+            .filter(|s| !s.sample_stale)
+            .map(|s| &s.reading);
+        let fans = reading.map_or(&[][..], |r| r.fans.as_slice());
+        let card = &mut self.draft.cards[self.active];
+        title(ui, "组件形状与样式", paint);
+        section(ui, paint, |u| {
+            u.label(eyebrow("组件形状", paint));
+            let shape = card
+                .instrument
+                .as_ref()
+                .map_or(InstrumentShape::Rectangle, |i| i.shape);
+            if let Some(choice) = shape_options(u, paint, shape) {
+                set_shape(card, choice);
+            }
+            if card.instrument.is_some()
+                && !matches!(card.metric, Metric::Fan | Metric::SystemPower)
+                && u.button("恢复经典矩形")
+                    .on_hover_text("保留配色、位置和经典显示选项；清除仪表专用选项。可撤销。")
+                    .clicked()
+            {
+                restore_classic(card);
+            }
+            if let Some(i) = &mut card.instrument
+                && radial(i.shape)
+            {
+                u.label(eyebrow("表盘弧度", paint));
                 u.horizontal(|u| {
-                    for [r, g, b] in [
-                        [0, 122, 255],
-                        [52, 199, 89],
-                        [175, 82, 222],
-                        [255, 45, 85],
-                        [255, 149, 0],
-                        [90, 200, 250],
-                        [29, 29, 31],
-                        [245, 245, 247],
+                    u.spacing_mut().item_spacing.x = 3.;
+                    let width = (u.available_width() - 6.) / 3.;
+                    for (arc, label) in [
+                        (DialArc::Deg270, "270°"),
+                        (DialArc::Deg360, "360°"),
+                        (DialArc::Deg180, "180°"),
                     ] {
-                        let (rect, resp) =
-                            u.allocate_exact_size(egui::vec2(15., 17.), egui::Sense::click());
-                        let rgba = [r, g, b, 255];
-                        u.painter()
-                            .rect_filled(rect, 3., Color32::from_rgb(r, g, b));
-                        if resp.on_hover_text(rgba_hex(rgba)).clicked() {
-                            c.accent = rgba;
-                            c.border = None;
-                            c.progress = None;
+                        if segment(u, label, i.arc == arc, width, paint, SegmentTone::Neutral)
+                            .clicked()
+                        {
+                            i.arc = arc;
                         }
                     }
                 });
+            }
+            settings_rule(u, paint);
+            let before = card.metric;
+            u.horizontal_wrapped(|u| {
+                u.label(RichText::new("数据源").strong());
+                egui::ComboBox::from_id_salt("metric")
+                    .width(112.)
+                    .selected_text(card.metric.label())
+                    .show_ui(u, |u| {
+                        for m in Metric::ALL {
+                            u.selectable_value(&mut card.metric, m, m.label());
+                        }
+                    });
             });
-            ui.add_space(2.);
+            if card.metric != before && card.metric == Metric::Fan && card.instrument.is_none() {
+                set_shape(card, InstrumentShape::Dial);
+            }
+            if card.metric == Metric::Fan
+                && let Some(i) = &mut card.instrument
+            {
+                let selected = i.fan_id.as_deref().map_or_else(
+                    || "自动选择".into(),
+                    |id| {
+                        reading.and_then(|r| r.selected_fan(Some(id))).map_or_else(
+                            || "已选风扇不可用".into(),
+                            |fan| fan_display_name(fans, fan),
+                        )
+                    },
+                );
+                egui::ComboBox::from_id_salt("instrument_fan")
+                    .width(u.available_width())
+                    .truncate()
+                    .selected_text(selected)
+                    .show_ui(u, |u| {
+                        u.selectable_value(&mut i.fan_id, None, "自动选择");
+                        if let Some(reading) = reading {
+                            for fan in fans
+                                .iter()
+                                .filter(|f| reading.selected_fan(Some(&f.id)).is_some())
+                            {
+                                u.selectable_value(
+                                    &mut i.fan_id,
+                                    Some(fan.id.clone()),
+                                    fan_display_name(fans, fan),
+                                );
+                            }
+                        }
+                    });
+                egui::ComboBox::from_id_salt("instrument_fan_field")
+                    .width(u.available_width())
+                    .selected_text(fan_field_label(i.fan_field))
+                    .show_ui(u, |u| {
+                        for field in [FanField::Rpm, FanField::Duty, FanField::Temperature] {
+                            u.selectable_value(&mut i.fan_field, field, fan_field_label(field));
+                        }
+                    });
+                u.small(fan_reading_note(
+                    reading,
+                    sample_stale,
+                    i.fan_id.as_deref(),
+                    i.fan_field,
+                ));
+            } else {
+                u.add(egui::Label::new(eyebrow(metric_info(card.metric).1, paint)).wrap());
+            }
         });
-        ui.add_space(5.);
+
+        if let Some(i) = &mut card.instrument
+            && radial(i.shape)
+        {
+            title(ui, "显示选项", paint);
+            section(ui, paint, |u| {
+                u.horizontal_wrapped(|u| {
+                    u.checkbox(&mut i.center_icon, "显示中心图标");
+                    u.checkbox(&mut i.ticks, "显示刻度");
+                    if card.metric == Metric::Fan && i.shape == InstrumentShape::Dial {
+                        u.checkbox(&mut i.animate, "动态旋转动画")
+                            .on_hover_text("有有效转速时才旋转，不控制硬件风扇。");
+                    }
+                });
+            });
+        }
+    }
+}
+
+fn media_request(state: &State, action: MediaAction) -> Option<Request> {
+    let controls = state.media_controls.as_ref()?;
+    (!state.demo && !controls.pending && !controls.session.is_empty() && controls.supports(action))
+        .then(|| Request::MediaControl {
+            instance: state.instance.clone(),
+            session: controls.session.clone(),
+            action,
+        })
+}
+
+fn media_error_text(error: MediaControlError) -> &'static str {
+    match error {
+        MediaControlError::SessionChanged => "当前播放器已切换，请核对后再操作。",
+        MediaControlError::Unsupported => "当前播放器不支持此操作。",
+        MediaControlError::TimedOut => "等待确认超时，请先查看播放器目前的状态。",
+        MediaControlError::NotConfirmed => "播放器未确认操作，请先查看播放器目前的状态。",
+    }
+}
+
+const SHAPE_OPTIONS: [(InstrumentShape, &str); 5] = [
+    (InstrumentShape::Dial, "表盘"),
+    (InstrumentShape::Ring, "环形"),
+    (InstrumentShape::Capsule, "胶囊"),
+    (InstrumentShape::Rectangle, "矩形"),
+    (InstrumentShape::Asymmetric, "异形"),
+];
+
+fn shape_options(
+    ui: &mut egui::Ui,
+    paint: Paint,
+    selected: InstrumentShape,
+) -> Option<InstrumentShape> {
+    // Size for the actual glyphs and the left selection/focus-safe inset, then
+    // wrap whole controls on narrow inspectors instead of clipping their names.
+    let spacing = 4.;
+    let preferred = (ui.available_width() - 4. * spacing) / 5.;
+    // Measure each option: installed fonts can have different character widths.
+    let min_width = SHAPE_OPTIONS
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap((*label).into(), egui::FontId::proportional(13.), paint.ink)
+                .size()
+                .x
+        })
+        .fold(0_f32, f32::max)
+        + 20.;
+    let width = preferred.max(min_width).min(ui.available_width());
+    ui.horizontal_wrapped(|u| {
+        u.spacing_mut().item_spacing.x = spacing;
+        let mut choice = None;
+        for (shape, label) in SHAPE_OPTIONS {
+            if segment(
+                u,
+                label,
+                selected == shape,
+                width,
+                paint,
+                SegmentTone::Accent,
+            )
+            .on_hover_text(shape_label(shape))
+            .clicked()
+            {
+                choice = Some(shape);
+            }
+        }
+        choice
+    })
+    .inner
+}
+
+fn set_shape(card: &mut Card, shape: InstrumentShape) {
+    if let Some(i) = &mut card.instrument {
+        i.shape = shape;
+    } else if shape != InstrumentShape::Rectangle
+        || matches!(card.metric, Metric::Fan | Metric::SystemPower)
+    {
+        card.instrument = Card::instrument(card.metric, shape).instrument;
+    }
+}
+fn restore_classic(card: &mut Card) {
+    if !matches!(card.metric, Metric::Fan | Metric::SystemPower) {
+        card.instrument = None;
+    }
+}
+
+fn fan_display_name(fans: &[FanReading], fan: &FanReading) -> String {
+    if fans
+        .iter()
+        .filter(|item| item.label == fan.label)
+        .nth(1)
+        .is_some()
+        && let Some(index) = fans.iter().position(|item| std::ptr::eq(item, fan))
+    {
+        return format!("{:02} · {}", index + 1, fan.label);
+    }
+    fan.label.clone()
+}
+
+fn shape_label(shape: InstrumentShape) -> &'static str {
+    match shape {
+        InstrumentShape::Rectangle => "矩形",
+        InstrumentShape::Dial => "圆形表盘",
+        InstrumentShape::Ring => "环形仪表",
+        InstrumentShape::Capsule => "胶囊形",
+        InstrumentShape::Asymmetric => "自定义异形",
+    }
+}
+fn radial(shape: InstrumentShape) -> bool {
+    matches!(shape, InstrumentShape::Dial | InstrumentShape::Ring)
+}
+fn fan_field_label(field: FanField) -> &'static str {
+    match field {
+        FanField::Rpm => "转速 (RPM)",
+        FanField::Duty => "占空比 (PWM)",
+        FanField::Temperature => "温度 (°C)",
+    }
+}
+fn fan_reading_note(
+    reading: Option<&Reading>,
+    stale: bool,
+    id: Option<&str>,
+    field: FanField,
+) -> String {
+    if stale {
+        return "风扇采样已过期，等待新的只读数据。".into();
+    }
+    let Some(reading) = reading else {
+        return "等待可用的风扇采样。".into();
+    };
+    let Some(fan) = reading.selected_fan(id) else {
+        return if id.is_some() {
+            "已选风扇不可用；已保留选择。"
+        } else if reading.fans.is_empty() {
+            "当前未发现可用风扇渠道。"
+        } else {
+            "检测到多个风扇，请明确选择一个渠道。"
+        }
+        .into();
+    };
+    let value = match field {
+        FanField::Rpm => fan.rpm.map(|v| format!("{v} RPM")),
+        FanField::Duty => fan
+            .duty_pct
+            .filter(|&v| v <= 100)
+            .map(|v| format!("{v}% PWM")),
+        FanField::Temperature => fan.temperature_c.map(|v| format!("{v} °C")),
+    };
+    value.map_or_else(
+        || "此渠道未提供所选读数。".into(),
+        |v| format!("当前读数：{v}（只读）"),
+    )
+}
+
+fn placement_fields(u: &mut egui::Ui, p: &mut CardPlacement) {
+    let max_x = CardPlacement::RIGHT.saturating_sub(p.width);
+    let max_y = CardPlacement::BOTTOM.saturating_sub(p.height);
+    let max_width = CardPlacement::RIGHT.saturating_sub(p.x);
+    let max_height = CardPlacement::BOTTOM.saturating_sub(p.y);
+    u.small("自由位置 · 原生副屏像素");
+    for (label, value, min, max) in [
+        ("X", &mut p.x, CardPlacement::LEFT, max_x),
+        ("Y", &mut p.y, CardPlacement::TOP, max_y),
+        ("宽", &mut p.width, CardPlacement::MIN_WIDTH, max_width),
+        ("高", &mut p.height, CardPlacement::MIN_HEIGHT, max_height),
+    ] {
+        u.horizontal(|u| {
+            u.label(label);
+            u.add(
+                egui::DragValue::new(value)
+                    .range(min..=max.max(min))
+                    .clamp_existing_to_range(false),
+            );
+        });
     }
 }
 
@@ -250,15 +673,44 @@ pub(super) fn title(ui: &mut egui::Ui, label: &str, paint: Paint) {
             .color(paint.secondary),
     );
 }
+fn chip(ui: &mut egui::Ui, paint: Paint, label: &str) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .corner_radius(9)
+        .stroke(egui::Stroke::new(1_f32, paint.line))
+        .show(ui, |u| u.label(eyebrow(label, paint)));
+}
+
+#[derive(Clone, Copy)]
+enum SegmentTone {
+    Accent,
+    Neutral,
+}
+
+fn segment_fill(paint: Paint, dark: bool, tone: SegmentTone) -> Color32 {
+    match tone {
+        SegmentTone::Accent => paint
+            .control
+            .lerp_to_gamma(paint.blue, if dark { 0.46 } else { 0.21 }),
+        SegmentTone::Neutral => paint.hover.lerp_to_gamma(paint.secondary, 0.18),
+    }
+}
+
 fn segment(
     ui: &mut egui::Ui,
     label: &str,
     selected: bool,
     width: f32,
     paint: Paint,
+    tone: SegmentTone,
 ) -> egui::Response {
+    let height = if matches!(tone, SegmentTone::Accent) {
+        26.
+    } else {
+        25.
+    };
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width.max(1.), 28.), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(width.max(1.), height), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -268,29 +720,48 @@ fn segment(
         )
     });
     let painter = ui.painter_at(rect);
-    if selected || response.hovered() {
-        painter.rect_filled(rect, 7, if selected { paint.card } else { paint.hover });
-    }
+    let enabled = ui.is_enabled();
     if selected {
+        painter.rect_filled(rect, 6, segment_fill(paint, ui.visuals().dark_mode, tone));
         painter.rect_stroke(
             rect,
-            7,
-            egui::Stroke::new(1.0_f32, paint.strong),
+            6,
+            egui::Stroke::new(1_f32, paint.strong),
             egui::StrokeKind::Inside,
         );
-        workspace::selection_mark(&painter, rect, paint);
+        // A short shape makes selection legible even when the fills are close.
+        // Keep it inside and clear of the full keyboard-focus outline.
+        let mark = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 6., rect.center().y),
+            egui::vec2(2., 10.),
+        );
+        painter.rect_filled(mark, 1, paint.ink);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 6, paint.hover);
     }
-    // Preserve space for the selected mark, including at narrow inspector widths.
     painter
-        .with_clip_rect(rect.shrink2(egui::vec2(10.0_f32.min(rect.width() / 2.), 0.)))
+        .with_clip_rect(rect.shrink2(egui::vec2(9.0_f32.min(rect.width() / 2.), 0.)))
         .text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(13.),
-            if selected { paint.ink } else { paint.secondary },
+            if !enabled {
+                paint.secondary.lerp_to_gamma(paint.control, 0.52)
+            } else if selected {
+                paint.ink
+            } else {
+                paint.secondary
+            },
         );
-    workspace::focus_ring(ui, &response, paint, 7);
+    if response.has_focus() && enabled {
+        painter.rect_stroke(
+            rect,
+            6,
+            egui::Stroke::new(2_f32, paint.ink),
+            egui::StrokeKind::Inside,
+        );
+    }
     response
 }
 fn settings_rule(ui: &mut egui::Ui, paint: Paint) {
@@ -383,6 +854,8 @@ fn metric_info(metric: Metric) -> (&'static str, &'static str) {
         Metric::Network => ("网络监控", "显示当前上传和下载速率。"),
         Metric::Music => ("媒体播放", "显示曲目、艺人和可用的封面。"),
         Metric::Clock => ("时间", "按本机时区显示时、分、秒。"),
+        Metric::Fan => ("硬件监控", "读取当前可用风扇遥测，不控制硬件。"),
+        Metric::SystemPower => ("硬件监控", "显示可用的系统功耗读数。"),
     }
 }
 fn rgba_hex(rgba: [u8; 4]) -> String {
@@ -402,7 +875,7 @@ fn color_row(
 ) {
     let mut rgba = color.unwrap_or(fallback);
     ui.horizontal(|u| {
-        u.label(label);
+        u.label(RichText::new(label).strong());
         u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
             let id = u.id().with(label);
             u.push_id(id, |u| {
@@ -482,6 +955,18 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
             line(0., 0., 0., -5.);
             line(0., 0., 5., 0.);
         }
+        Metric::Fan => {
+            p.circle_stroke(c, 8., stroke);
+            p.circle_filled(c, 2., color);
+            for (x, y) in [(0., -5.), (4., 3.), (-4., 3.)] {
+                p.circle_filled(pt(x, y), 2., color);
+            }
+        }
+        Metric::SystemPower => {
+            line(2., -9., -5., 1.);
+            line(-5., 1., 3., 1.);
+            line(3., 1., -2., 9.);
+        }
         Metric::Music => {
             line(-3., 5., -3., -6.);
             line(5., 3., 5., -8.);
@@ -496,44 +981,370 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
 mod tests {
     use super::*;
     #[test]
-    fn nonfocused_segments_paint_a_distinct_selection_mark() {
+    fn narrow_shape_options_fit_chinese_labels_and_respond_to_mouse_and_keyboard() {
+        let ctx = egui::Context::default();
+        let mut defs = FontDefinitions::default();
+        if let Some(bytes) = fonts()
+            .into_iter()
+            .find_map(|path| std::fs::read(path).ok())
+        {
+            defs.font_data
+                .insert("inspector-cjk".into(), FontData::from_owned(bytes).into());
+            defs.families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("inspector-cjk".into());
+        }
+        ctx.set_fonts(defs);
+        let paint = Paint::from(true, 0);
+        paint.apply(&ctx, true);
+        let current = std::cell::Cell::new(InstrumentShape::Rectangle);
+        let draw = |events: Vec<egui::Event>| {
+            let modifiers = events
+                .iter()
+                .find_map(|event| match event {
+                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(160., 200.),
+                    )),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |u| {
+                        if let Some(next) = shape_options(u, paint, current.get()) {
+                            current.set(next);
+                        }
+                    });
+                },
+            )
+        };
+        let first = draw(Vec::new());
+        let mut row_a = f32::INFINITY;
+        let mut row_b = f32::NEG_INFINITY;
+        let mut asymmetric = None;
+        for (_, label) in SHAPE_OPTIONS {
+            let (text, clip) = first
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some((text, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+            assert!(
+                clip.expand(0.5).contains_rect(rect),
+                "{label} must fit fully inside its clip"
+            );
+            row_a = row_a.min(rect.top());
+            row_b = row_b.max(rect.top());
+            if label == "异形" {
+                asymmetric = Some(rect.center());
+            }
+        }
+        assert!(
+            row_b > row_a + 10.,
+            "shape options should wrap at the test width"
+        );
+
+        let pos = asymmetric.unwrap();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+        draw(vec![pointer(false)]);
+        assert_eq!(
+            current.get(),
+            InstrumentShape::Asymmetric,
+            "the pointer must select the final wrapped button"
+        );
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        if let Some(id) = ctx.memory(|memory| memory.focused()) {
+            ctx.memory_mut(|memory| memory.surrender_focus(id));
+        }
+        draw(vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+        draw(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(
+            current.get(),
+            InstrumentShape::Dial,
+            "Tab and Enter must select the first shape without a mouse click"
+        );
+    }
+
+    #[test]
+    fn media_double_click_queues_one_action_until_matching_receipt() {
+        use vk_core::ipc::MediaControls;
+        let (tx, jobs) = mpsc::sync_channel(4);
+        let (out, read) = mpsc::sync_channel(4);
+        let mut app = App::new(
+            tx,
+            read,
+            Arc::new(PreviewMailbox::default()),
+            PathBuf::new(),
+            None,
+        );
+        let mut state = super::super::tests::state("instance-test", 1);
+        state.media_controls = Some(MediaControls {
+            session: "session-test".into(),
+            previous: false,
+            toggle: true,
+            next: true,
+            pending: false,
+            error: None,
+        });
+        app.apply_status(state.clone());
+        let command = || media_request(&state, MediaAction::TogglePlayPause).unwrap();
+        assert!(app.send_media(command()));
+        assert!(!app.send_media(command()));
+        let Some(Job::Media { ticket, .. }) = jobs.try_recv().ok() else {
+            panic!("must emit one specialized media request");
+        };
+        assert!(jobs.try_recv().is_err());
+
+        out.send(Output::Ack(Box::new(state.clone()))).ok().unwrap();
+        out.send(Output::MediaResult {
+            ticket: ticket.wrapping_add(1),
+            result: Err(MediaControlError::TimedOut),
+        })
+        .ok()
+        .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(!app.send_media(command()));
+
+        out.send(Output::MediaResult {
+            ticket,
+            result: Err(MediaControlError::TimedOut),
+        })
+        .ok()
+        .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.media_flight.is_none());
+        assert_eq!(app.media_error, Some(MediaControlError::TimedOut));
+        assert!(app.send_media(command()));
+
+        let mut replacement = state.clone();
+        replacement.media_controls.as_mut().unwrap().session = "replacement".into();
+        app.apply_status(replacement);
+        assert!(app.media_flight.is_none());
+        out.send(Output::Offline).ok().unwrap();
+        app.poll(&egui::Context::default());
+        assert!(!app.send_media(command()));
+    }
+
+    #[test]
+    fn media_request_targets_only_current_supported_real_session() {
+        use vk_core::ipc::MediaControls;
+        let mut state = super::super::tests::state("instance-test", 1);
+        assert!(media_request(&state, MediaAction::Next).is_none());
+
+        state.media_controls = Some(MediaControls {
+            session: "session-test".into(),
+            previous: false,
+            toggle: true,
+            next: true,
+            pending: false,
+            error: None,
+        });
+        let r = media_request(&state, MediaAction::TogglePlayPause);
+        assert!(
+            matches!(r, Some(Request::MediaControl { instance, session, action: MediaAction::TogglePlayPause })
+            if instance == "instance-test" && session == "session-test")
+        );
+        assert!(media_request(&state, MediaAction::Previous).is_none());
+
+        state.media_controls.as_mut().unwrap().pending = true;
+        assert!(media_request(&state, MediaAction::Next).is_none());
+        state.media_controls.as_mut().unwrap().pending = false;
+        state.demo = true;
+        assert!(media_request(&state, MediaAction::Next).is_none());
+        state.demo = false;
+        state.media_controls.as_mut().unwrap().session.clear();
+        assert!(media_request(&state, MediaAction::Next).is_none());
+    }
+
+    #[test]
+    fn switching_shape_preserves_instrument_source_color_and_placement() {
+        let mut classic = Card::metric(Metric::Cpu);
+        set_shape(&mut classic, InstrumentShape::Rectangle);
+        assert!(classic.instrument.is_none());
+        let mut card = Card::instrument(Metric::Fan, InstrumentShape::Dial);
+        let i = card.instrument.as_mut().unwrap();
+        i.fan_id = Some("fan-2".into());
+        i.fan_field = FanField::Temperature;
+        i.arc = DialArc::Deg180;
+        i.tick_color = Some([20, 40, 65, 255]);
+        card.highlight = Some([70, 90, 110, 120]);
+        card.placement = Some(CardPlacement {
+            x: 50,
+            y: 70,
+            width: 200,
+            height: 100,
+        });
+        let previous = card.clone();
+        for shape in InstrumentShape::ALL {
+            set_shape(&mut card, shape);
+            let mut expected = previous.clone();
+            expected.instrument.as_mut().unwrap().shape = shape;
+            assert_eq!(card, expected);
+        }
+    }
+
+    #[test]
+    fn classic_restore_retains_legacy_colors_and_display_options_but_keeps_sensor_instruments() {
+        let mut classic = Card::metric(Metric::Gpu);
+        classic.border = Some([1, 2, 3, 4]);
+        classic.show_details = false;
+        classic.show_bar = false;
+        let previous = classic.clone();
+        set_shape(&mut classic, InstrumentShape::Dial);
+        set_shape(&mut classic, InstrumentShape::Rectangle);
+        restore_classic(&mut classic);
+        assert_eq!(classic, previous);
+
+        let mut fan = Card::instrument(Metric::Fan, InstrumentShape::Dial);
+        let previous = fan.clone();
+        restore_classic(&mut fan);
+        assert_eq!(fan, previous);
+    }
+
+    #[test]
+    fn fan_preview_never_guesses_channels_or_reuses_stale_readings() {
+        let mut reading = Reading::default();
+        fn note(r: &Reading, id: Option<&str>, field: FanField) -> String {
+            fan_reading_note(Some(r), false, id, field)
+        }
+        assert!(note(&reading, None, FanField::Rpm).contains("未发现"));
+        reading.fans.push(FanReading {
+            id: "test-a".into(),
+            label: "A".into(),
+            rpm: Some(0),
+            duty_pct: None,
+            temperature_c: Some(33),
+        });
+        assert!(note(&reading, None, FanField::Rpm).contains("0 RPM"));
+        assert!(note(&reading, None, FanField::Duty).contains("未提供"));
+        reading.fans.push(FanReading {
+            id: "test-b".into(),
+            label: "B".into(),
+            rpm: Some(505),
+            duty_pct: Some(75),
+            temperature_c: None,
+        });
+        assert!(note(&reading, None, FanField::Rpm).contains("明确选择"));
+        assert!(note(&reading, Some("gone"), FanField::Rpm).contains("已保留选择"));
+        assert!(note(&reading, Some("test-b"), FanField::Duty).contains("75% PWM"));
+        reading.fans[1].duty_pct = Some(101);
+        assert!(note(&reading, Some("test-b"), FanField::Duty).contains("未提供"));
+        reading.fans[1].label = "A".into();
+        assert_ne!(
+            fan_display_name(&reading.fans, &reading.fans[0]),
+            fan_display_name(&reading.fans, &reading.fans[1])
+        );
+        reading.fans[1].id = "test-a".into();
+        assert!(note(&reading, Some("test-a"), FanField::Rpm).contains("已保留选择"));
+        assert!(
+            fan_reading_note(Some(&reading), true, Some("test-b"), FanField::Rpm).contains("过期")
+        );
+    }
+
+    #[test]
+    fn segment_selection_and_focus_are_distinct_in_both_themes() {
+        fn contrast(first: Color32, second: Color32) -> f32 {
+            fn luminance(color: Color32) -> f32 {
+                fn channel(value: u8) -> f32 {
+                    let value = f32::from(value) / 255.;
+                    if value <= 0.04045 {
+                        value / 12.92
+                    } else {
+                        ((value + 0.055) / 1.055).powf(2.4)
+                    }
+                }
+                0.2126 * channel(color.r())
+                    + 0.7152 * channel(color.g())
+                    + 0.0722 * channel(color.b())
+            }
+            let a = luminance(first);
+            let b = luminance(second);
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
         for dark in [false, true] {
             for accent in 0..workspace::ACCENTS.len() {
-                let ctx = egui::Context::default();
-                let paint = Paint::from(dark, accent);
-                paint.apply(&ctx, dark);
-                let mut selected = None;
-                let output = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(194., 100.),
-                        )),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |u| {
-                            u.horizontal(|u| {
-                                let on = segment(u, "Selected", true, 65., paint);
-                                let off = segment(u, "Other", false, 65., paint);
-                                assert!(!on.has_focus() && !off.has_focus());
-                                selected = Some(on.rect);
-                            });
-                        });
-                    },
-                );
-                let on = selected.unwrap();
-                let marks: Vec<_> = output
-                    .shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Rect(r) if r.fill == paint.blue => Some(r.rect),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(marks.len(), 1, "dark={dark}, accent={accent}");
-                assert!(on.contains_rect(marks[0]));
-                assert!(marks[0].width() <= 3. && marks[0].right() - on.left() < 10.);
+                for tone in [SegmentTone::Accent, SegmentTone::Neutral] {
+                    let ctx = egui::Context::default();
+                    let paint = Paint::from(dark, accent);
+                    paint.apply(&ctx, dark);
+                    let fill = segment_fill(paint, dark, tone);
+                    assert!(contrast(paint.ink, fill) >= 4.5);
+                    assert!(contrast(paint.ink, paint.control) >= 3.);
+                    let mut selected = None;
+                    for focus in [false, true] {
+                        if let Some((id, _)) = selected {
+                            ctx.memory_mut(|m| m.request_focus(id));
+                        }
+                        let output = ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(194., 100.),
+                                )),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::CentralPanel::default().show(ctx, |u| {
+                                    u.horizontal(|u| {
+                                        let on = segment(u, "Selected", true, 65., paint, tone);
+                                        let off = segment(u, "Other", false, 65., paint, tone);
+                                        assert_eq!(on.has_focus(), focus);
+                                        assert!(!off.has_focus());
+                                        selected = Some((on.id, on.rect));
+                                    });
+                                });
+                            },
+                        );
+                        let (_, on) = selected.unwrap();
+                        let rectangles: Vec<_> = output
+                            .shapes
+                            .iter()
+                            .filter_map(|s| match &s.shape {
+                                egui::Shape::Rect(r) => Some(r),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(rectangles.iter().any(|r| r.fill == fill && r.rect == on));
+                        assert!(
+                            rectangles.iter().any(|r| r.fill == paint.ink
+                                && r.rect.width() == 2.
+                                && on.contains_rect(r.rect)),
+                            "selection mark must persist without focus"
+                        );
+                        assert_eq!(
+                            rectangles.iter().any(|r| r.rect == on
+                                && r.stroke.color == paint.ink
+                                && r.stroke.width == 2.),
+                            focus,
+                            "focus alone adds a full ink outline",
+                        );
+                    }
+                }
             }
         }
     }
@@ -580,7 +1391,14 @@ mod tests {
                         egui::CentralPanel::default().show(ctx, |u| {
                             let right = u.max_rect().right();
                             let w = u.available_width() / 2. - 4.;
-                            let tab = segment(u, "Background", current == 1, w, paint);
+                            let tab = segment(
+                                u,
+                                "Background",
+                                current == 1,
+                                w,
+                                paint,
+                                SegmentTone::Accent,
+                            );
                             if tab.clicked() {
                                 current = 1;
                             }

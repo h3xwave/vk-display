@@ -1,0 +1,1277 @@
+use super::{FanReading, Reading, Renderer, Tile, optional, ratio, stats, value};
+use crate::config::{Card, DialArc, FanField, Instrument, InstrumentShape, Metric};
+use std::{
+    collections::VecDeque,
+    f32::consts::{FRAC_PI_2, TAU},
+};
+use tiny_skia::{FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+
+type Ink = [u8; 4];
+type Series = VecDeque<Option<f32>>;
+
+#[derive(PartialEq, Debug)]
+struct ViewData {
+    number: String,
+    detail: String,
+    detail_extra: Option<String>,
+    unit: Option<&'static str>,
+    scale: String,
+    progress: Option<f32>,
+}
+
+fn fraction(value: Option<u32>, full: u32) -> Option<f32> {
+    value.map(|n| (n as f32 / full as f32).clamp(0., 1.))
+}
+
+fn data(metric: Metric, meter: &Instrument, r: &Reading) -> ViewData {
+    if metric == Metric::Fan {
+        let fan = r.selected_fan(meter.fan_id.as_deref());
+        let (number, progress, scale) = match meter.fan_field {
+            FanField::Rpm => {
+                let rpm = fan.and_then(|f| f.rpm);
+                let full = rpm.unwrap_or(0).clamp(3000, 100_000).div_ceil(1000) * 1000;
+                (
+                    optional(rpm, ""),
+                    fraction(rpm, full),
+                    format!("{full} RPM"),
+                )
+            }
+            FanField::Duty => {
+                let duty = fan.and_then(FanReading::duty_percent);
+                (
+                    optional(duty, ""),
+                    fraction(duty.map(u32::from), 100),
+                    "100%".into(),
+                )
+            }
+            FanField::Temperature => {
+                let temp = fan.and_then(|f| f.temperature_c);
+                (
+                    optional(temp, ""),
+                    fraction(temp.map(|n| u32::try_from(n).unwrap_or_default()), 120),
+                    "120 °C".into(),
+                )
+            }
+        };
+        let detail = fan.map_or_else(
+            || {
+                if r.fans.len() > 1 && meter.fan_id.is_none() {
+                    "请选择风扇".into()
+                } else {
+                    "未报告风扇".into()
+                }
+            },
+            |f| match meter.fan_field {
+                FanField::Rpm => format!("{} PWM · {}", optional(f.duty_percent(), "%"), f.label),
+                FanField::Duty | FanField::Temperature => {
+                    format!("{} · {}", optional(f.rpm, " RPM"), f.label)
+                }
+            },
+        );
+        return ViewData {
+            number,
+            detail,
+            detail_extra: None,
+            unit: Some(match meter.fan_field {
+                FanField::Rpm => "RPM",
+                FanField::Duty => "%",
+                FanField::Temperature => "°C",
+            }),
+            scale,
+            progress,
+        };
+    }
+    if metric == Metric::SystemPower {
+        let full = u32::from(r.system_watts.unwrap_or(0))
+            .clamp(500, 10_000)
+            .div_ceil(100)
+            * 100;
+        return ViewData {
+            number: optional(r.system_watts, ""),
+            detail: if r.system_watts.is_some() {
+                "电源输入功率"
+            } else {
+                "未报告电源实测功率"
+            }
+            .into(),
+            detail_extra: None,
+            unit: Some("W"),
+            scale: format!("{full} W"),
+            progress: fraction(r.system_watts.map(u32::from), full),
+        };
+    }
+    let (mut number, mut detail, activity) = value(metric, r);
+    let detail_extra = match metric {
+        Metric::Cpu => {
+            detail = format!(
+                "{}  ·  {}",
+                optional(r.cpu_cores, " 核"),
+                optional(r.cpu_mhz, " MHz")
+            );
+            Some(stats(r.cpu_temp, r.cpu_watts))
+        }
+        Metric::Gpu => {
+            detail = format!(
+                "{}  ·  {}",
+                optional(r.gpu_mhz, " MHz"),
+                stats(r.gpu_temp, r.gpu_watts)
+            );
+            None
+        }
+        Metric::Memory => {
+            let used = optional(ratio(r.ram_used, r.ram_total), "%");
+            detail = if matches!(meter.shape, InstrumentShape::Dial | InstrumentShape::Ring) {
+                number = r
+                    .ram_used
+                    .map_or_else(|| "--".into(), |n| format!("{:.1}", super::bytes_to_gb(n)));
+                format!(
+                    "{} · {used}",
+                    r.ram_total.map_or_else(
+                        || "-- GiB".into(),
+                        |n| format!("/ {:.1} GiB", super::bytes_to_gb(n))
+                    )
+                )
+            } else {
+                used
+            };
+            match (&r.memory_kind, r.memory_clock_mhz) {
+                (None, None) => None,
+                (kind, mhz) => Some(format!(
+                    "{}  {}",
+                    kind.as_deref().unwrap_or("内存"),
+                    optional(mhz, " MHz")
+                )),
+            }
+        }
+        _ => None,
+    };
+    ViewData {
+        number,
+        detail,
+        detail_extra,
+        unit: None,
+        scale: "100%".into(),
+        progress: fraction(activity.map(u32::from), 100),
+    }
+}
+
+pub(super) fn requests_motion(card: &Card, meter: &Instrument, reading: &Reading) -> bool {
+    card.metric == Metric::Fan
+        && meter.shape == InstrumentShape::Dial
+        && meter.animate
+        && meter.center_icon
+        && card.progress.unwrap_or(card.accent)[3] != 0
+        && reading
+            .selected_fan(meter.fan_id.as_deref())
+            .and_then(|f| f.rpm)
+            .is_some_and(|rpm| rpm > 0)
+}
+
+pub(super) fn animates(card: &Card, meter: &Instrument, reading: &Reading, tile: Tile) -> bool {
+    requests_motion(card, meter, reading)
+        && dial_layout(tile, detail_rows(card), meter.ticks).icon_visible(meter)
+}
+
+pub(super) fn visible_changed(
+    metric: Metric,
+    meter: &Instrument,
+    a: &Reading,
+    b: &Reading,
+) -> bool {
+    data(metric, meter, a) != data(metric, meter, b)
+        || metric == Metric::Gpu && (a.vram_used, a.vram_total) != (b.vram_used, b.vram_total)
+}
+
+fn paint(rgba: Ink) -> Paint<'static> {
+    let mut p = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    p.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    p
+}
+fn fill(frame: &mut Pixmap, path: &Path, rgba: Ink) {
+    frame.fill_path(
+        path,
+        &paint(rgba),
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+fn stroke(frame: &mut Pixmap, path: &Path, rgba: Ink, width: f32) {
+    frame.stroke_path(
+        path,
+        &paint(rgba),
+        &Stroke {
+            width,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        },
+        Transform::identity(),
+        None,
+    );
+}
+fn point((x, y): (f32, f32), radius: f32, angle: f32) -> (f32, f32) {
+    (x + angle.cos() * radius, y + angle.sin() * radius)
+}
+fn circle(frame: &mut Pixmap, center: (f32, f32), radius: f32, ink: Ink) {
+    if let Some(path) = PathBuilder::from_circle(center.0, center.1, radius) {
+        fill(frame, &path, ink);
+    }
+}
+fn line(frame: &mut Pixmap, a: (f32, f32), b: (f32, f32), ink: Ink, width: f32) {
+    let mut path = PathBuilder::new();
+    path.move_to(a.0, a.1);
+    path.line_to(b.0, b.1);
+    if let Some(path) = path.finish() {
+        stroke(frame, &path, ink, width);
+    }
+}
+fn arc_path(center: (f32, f32), radius: f32, start: f32, sweep: f32) -> Option<Path> {
+    if sweep <= 0.001 || radius <= 0. {
+        return None;
+    }
+    let length = ((sweep.abs() / TAU * 64.).ceil() as usize).clamp(3, 64);
+    let mut path = PathBuilder::new();
+    for i in 0..=length {
+        let (x, y) = point(center, radius, start + sweep * i as f32 / length as f32);
+        if i == 0 {
+            path.move_to(x, y);
+        } else {
+            path.line_to(x, y);
+        }
+    }
+    path.finish()
+}
+fn stroke_arc(
+    frame: &mut Pixmap,
+    center: (f32, f32),
+    radius: f32,
+    angles: (f32, f32),
+    ink: Ink,
+    width: f32,
+) {
+    if let Some(path) = arc_path(center, radius, angles.0, angles.1) {
+        stroke(frame, &path, ink, width);
+    }
+}
+
+fn body(b: Tile, shape: InstrumentShape) -> Option<Path> {
+    let (l, t, r, d) = (
+        b.x as f32 + 1.,
+        b.y as f32 + 1.,
+        (b.x + b.w) as f32 - 1.,
+        (b.y + b.h) as f32 - 1.,
+    );
+    let radius: f32 = if shape == InstrumentShape::Capsule {
+        40.
+    } else {
+        13.
+    };
+    let k = radius.min((r - l) / 2.).min((d - t) / 2.);
+    let (notch, shoulder) = if shape == InstrumentShape::Asymmetric {
+        (((d - t) * 0.20).min(45.), l + (r - l) * 0.64)
+    } else {
+        (0., r - k)
+    };
+    let mut p = PathBuilder::new();
+    p.move_to(l + k, t);
+    p.line_to(shoulder, t);
+    if notch > 0. {
+        let width = (r - k - shoulder).min(44.);
+        p.cubic_to(
+            shoulder + width * 0.45,
+            t,
+            shoulder + width * 0.55,
+            t + notch,
+            shoulder + width,
+            t + notch,
+        );
+        p.line_to(r - k, t + notch);
+    }
+    p.quad_to(r, t + notch, r, t + notch + k);
+    p.line_to(r, d - k);
+    p.quad_to(r, d, r - k, d);
+    p.line_to(l + k, d);
+    p.quad_to(l, d, l, d - k);
+    p.line_to(l, t + k);
+    p.quad_to(l, t, l + k, t);
+    p.close();
+    p.finish()
+}
+
+fn spin_icon(
+    frame: &mut Pixmap,
+    center: (f32, f32),
+    angle: f32,
+    radius: f32,
+    ink: Ink,
+    metric: Metric,
+) {
+    if metric == Metric::Fan {
+        for i in 0..4 {
+            let blade = angle + i as f32 * FRAC_PI_2;
+            let far = point(center, radius * 0.66, blade);
+            line(
+                frame,
+                point(center, radius * 0.25, blade - 0.7),
+                far,
+                ink,
+                radius * 0.30,
+            );
+            circle(frame, far, radius * 0.27, ink);
+        }
+        circle(frame, center, radius * 0.24, ink);
+    } else if let Some(path) = arc_path(center, radius * 0.65, -FRAC_PI_2, TAU) {
+        stroke(frame, &path, ink, 1.3);
+        line(
+            frame,
+            (center.0 - radius * 0.34, center.1),
+            (center.0 + radius * 0.34, center.1),
+            ink,
+            1.3,
+        );
+        if metric == Metric::SystemPower {
+            line(
+                frame,
+                (center.0, center.1 - radius * 0.35),
+                (center.0, center.1 + radius * 0.35),
+                ink,
+                1.3,
+            );
+        }
+    }
+}
+
+// Reserve real non-overlapping text rows before laying out the circle.
+struct DialLayout {
+    center: (f32, f32),
+    radius: f32,
+    title: Option<u32>,
+    scale: Option<u32>,
+    detail: Option<u32>,
+    detail_extra: Option<u32>,
+}
+impl DialLayout {
+    fn icon_visible(&self, meter: &Instrument) -> bool {
+        meter.center_icon && self.radius >= 37.
+    }
+}
+
+fn detail_rows(card: &Card) -> u8 {
+    if !card.show_details {
+        0
+    } else if matches!(card.metric, Metric::Cpu | Metric::Memory) {
+        2
+    } else {
+        1
+    }
+}
+
+fn dial_layout(b: Tile, detail_rows: u8, show_ticks: bool) -> DialLayout {
+    let title = (b.h >= 84).then_some(b.y + 4);
+    let detail_extra = (detail_rows >= 2 && b.h >= 158).then_some(b.y + b.h - 18);
+    let detail = (detail_rows >= 1 && b.h >= 127)
+        .then_some(b.y + b.h - if detail_extra.is_some() { 38 } else { 18 });
+    let scale_min = if detail_extra.is_some() {
+        196
+    } else if detail.is_some() {
+        176
+    } else {
+        145
+    };
+    let scale = (show_ticks && b.h >= scale_min).then_some(
+        b.y + b.h
+            - if detail_extra.is_some() {
+                58
+            } else if detail.is_some() {
+                38
+            } else {
+                18
+            },
+    );
+    let top = title.map_or(b.y + 3, |row| row + 20);
+    let bottom = scale.or(detail).map_or(b.y + b.h - 3, |row| row - 3);
+    DialLayout {
+        center: ((b.x + b.w / 2) as f32, (top + bottom) as f32 / 2.),
+        radius: (b.w as f32 / 2. - 7.)
+            .min((bottom - top) as f32 / 2. - 5.)
+            .max(1.),
+        title,
+        scale,
+        detail,
+        detail_extra,
+    }
+}
+
+fn radial_unit(
+    metric: Metric,
+    unit: Option<&'static str>,
+    shows_capacity: bool,
+    width: u32,
+) -> Option<&'static str> {
+    if metric == Metric::Memory && (!shows_capacity || width < 140) {
+        Some("GiB")
+    } else {
+        unit
+    }
+}
+
+fn rectangular_readout(metric: Metric, info: &ViewData, r: &Reading, width: u32) -> String {
+    if metric == Metric::Memory && width < 140 {
+        optional(
+            r.ram_used
+                .map(|bytes| format!("{:.1}", super::bytes_to_gb(bytes))),
+            " GiB",
+        )
+    } else {
+        info.unit.map_or_else(
+            || info.number.clone(),
+            |unit| format!("{} {unit}", info.number),
+        )
+    }
+}
+
+fn non_radial_number_area(
+    b: Tile,
+    shape: InstrumentShape,
+    metric: Metric,
+    cap: u32,
+    inset: u32,
+) -> (u32, u32) {
+    if shape == InstrumentShape::Asymmetric && metric == Metric::Memory && b.w < 140 {
+        // A narrow memory readout can use the full body width just below the notch.
+        let shoulder_bottom = (((b.h - 2) as f32 * 0.20).min(45.)).ceil() as u32 + 5;
+        (28.max(shoulder_bottom), b.w.saturating_sub(inset + 12))
+    } else {
+        (28, cap)
+    }
+}
+
+fn fit_rectangular_readout(
+    renderer: &mut Renderer,
+    card: &Card,
+    info: &ViewData,
+    reading: &Reading,
+    b: Tile,
+    cap: u32,
+) -> (String, u8, bool) {
+    let mut size = if b.w < 140 {
+        0
+    } else if b.h >= 104 {
+        2
+    } else {
+        1
+    };
+    let mut text = rectangular_readout(card.metric, info, reading, b.w);
+    if card.metric == Metric::Memory && renderer.measure_readout(size, &text) > cap as f32 {
+        text = rectangular_readout(card.metric, info, reading, 0);
+    }
+    while size > 0 && renderer.measure_readout(size, &text) > cap as f32 {
+        size -= 1;
+    }
+    let used_only = card.metric == Metric::Memory && text != info.number;
+    (text, size, used_only)
+}
+
+fn non_radial_detail_rows(height: u32, show_details: bool) -> (Option<u32>, Option<u32>) {
+    if !show_details || height < 86 {
+        (None, None)
+    } else {
+        (
+            Some(if height >= 104 { 67 } else { 55 }),
+            (height >= 124).then_some(88),
+        )
+    }
+}
+
+fn title(metric: Metric, field: FanField) -> &'static str {
+    match (metric, field) {
+        (Metric::Fan, FanField::Duty) => "风扇 PWM 占空比",
+        (Metric::Fan, FanField::Temperature) => "风扇温度",
+        _ => metric.label(),
+    }
+}
+
+pub(super) fn draw(
+    renderer: &mut Renderer,
+    card: &Card,
+    meter: &Instrument,
+    b: Tile,
+    r: &Reading,
+    (ink, subtitle): (Ink, Ink),
+    frame_no: u64,
+) {
+    let info = data(card.metric, meter, r);
+    let accent = card.progress.unwrap_or(card.accent);
+    let title = if b.w < 125 && card.metric == Metric::Fan {
+        match meter.fan_field {
+            FanField::Duty => "风扇 PWM",
+            FanField::Temperature => "风扇温度",
+            FanField::Rpm => "风扇转速",
+        }
+    } else {
+        title(card.metric, meter.fan_field)
+    };
+    let subdued = if ink[0] > 128 {
+        [27, 42, 59, 228]
+    } else {
+        [236, 244, 252, 242]
+    };
+    let ring = if ink[0] > 128 {
+        [89, 118, 148, 132]
+    } else {
+        [113, 138, 166, 150]
+    };
+    let edge = card.border.unwrap_or([106, 138, 166, 180]);
+    let main = card.highlight.unwrap_or(ink);
+    match meter.shape {
+        InstrumentShape::Dial | InstrumentShape::Ring => {
+            let layout = dial_layout(b, detail_rows(card), meter.ticks);
+            let center = layout.center;
+            let radius = layout.radius;
+            if let Some(y) = layout.title {
+                renderer.draw_text((b.x + 8, y), 0, title, b.w - 16, subtitle, true);
+            }
+            circle(&mut renderer.frame, center, radius + 4., subdued);
+            stroke_arc(
+                &mut renderer.frame,
+                center,
+                radius + 3.,
+                (0., TAU),
+                edge,
+                1.4,
+            );
+            let arc = meter.arc.degrees() as f32 / 360. * TAU;
+            let start = if meter.arc == DialArc::Deg360 {
+                -FRAC_PI_2
+            } else {
+                FRAC_PI_2 + (TAU - arc) / 2.
+            };
+            let track = radius
+                - if meter.shape == InstrumentShape::Dial {
+                    12.
+                } else {
+                    6.
+                };
+            let gauge_width = (radius * 0.085).clamp(2.6, 9.);
+            stroke_arc(
+                &mut renderer.frame,
+                center,
+                track,
+                (start, arc),
+                ring,
+                gauge_width,
+            );
+            if let Some(progress) = info.progress {
+                stroke_arc(
+                    &mut renderer.frame,
+                    center,
+                    track,
+                    (start, arc * progress),
+                    accent,
+                    gauge_width,
+                );
+            }
+            if meter.ticks && radius >= 32. {
+                let count = if meter.arc == DialArc::Deg360 { 24 } else { 18 };
+                for i in 0..=count {
+                    let angle = start + arc * i as f32 / count as f32;
+                    let outer = track - gauge_width * 0.8 - 2.;
+                    let inner = outer - if i % 3 == 0 { 6. } else { 3. };
+                    line(
+                        &mut renderer.frame,
+                        point(center, inner, angle),
+                        point(center, outer, angle),
+                        meter.tick_color.unwrap_or(subtitle),
+                        if i % 3 == 0 { 1.55 } else { 1.0 },
+                    );
+                }
+                if let Some(y) = layout.scale
+                    && info.progress.is_some()
+                {
+                    renderer.draw_text(
+                        (b.x + 4, y),
+                        0,
+                        &format!("0  –  {}", info.scale),
+                        b.w - 8,
+                        subtitle,
+                        true,
+                    );
+                }
+            }
+            if meter.shape == InstrumentShape::Dial
+                && card.metric == Metric::Fan
+                && radius >= 38.
+                && let Some(progress) = info.progress
+            {
+                let theta = start + arc * progress;
+                line(
+                    &mut renderer.frame,
+                    point(center, radius * 0.51, theta),
+                    point(center, track - 7., theta),
+                    accent,
+                    2.2,
+                );
+            }
+            let has_icon = layout.icon_visible(meter);
+            if has_icon {
+                let phase = if requests_motion(card, meter, r) {
+                    (frame_no % 20) as f32 * TAU / 20.
+                } else {
+                    0.0
+                };
+                spin_icon(
+                    &mut renderer.frame,
+                    (center.0, center.1 - radius * 0.28 - 4.),
+                    phase,
+                    (radius * 0.22).max(8.),
+                    accent,
+                    card.metric,
+                );
+            }
+            let wide = radius >= 55. && b.w >= 150;
+            let unit = radial_unit(card.metric, info.unit, layout.detail.is_some(), b.w);
+            if let Some(unit) = unit
+                && b.w < 140
+            {
+                renderer.draw_text(
+                    (b.x + 6, (center.1 - 12.) as u32),
+                    0,
+                    &info.number,
+                    b.w - 12,
+                    main,
+                    true,
+                );
+                renderer.draw_text(
+                    (b.x + 6, (center.1 + 4.) as u32),
+                    0,
+                    unit,
+                    b.w - 12,
+                    subtitle,
+                    true,
+                );
+            } else {
+                let number = unit.map_or_else(
+                    || info.number.clone(),
+                    |unit| {
+                        if unit == "%" {
+                            format!("{}{unit}", info.number)
+                        } else {
+                            format!("{} {unit}", info.number)
+                        }
+                    },
+                );
+                let number_position = center.1 + if has_icon { 2. } else { -9. };
+                renderer.draw_text(
+                    (b.x + 8, number_position as u32),
+                    if wide { 2 } else { 1 },
+                    &number,
+                    b.w - 16,
+                    main,
+                    true,
+                );
+            }
+            if let Some(y) = layout.detail {
+                renderer.draw_text((b.x + 8, y), 0, &info.detail, b.w - 16, subtitle, true);
+            }
+            if let Some(y) = layout.detail_extra
+                && let Some(extra) = &info.detail_extra
+            {
+                renderer.draw_text((b.x + 8, y), 0, extra, b.w - 16, subtitle, true);
+            }
+        }
+        shape => {
+            if let Some(path) = body(b, shape) {
+                fill(&mut renderer.frame, &path, subdued);
+                stroke(&mut renderer.frame, &path, edge, 1.4);
+            }
+            let area = if shape == InstrumentShape::Asymmetric {
+                b.w * 55 / 100
+            } else {
+                b.w
+            };
+            let has_aux = card.metric == Metric::Gpu && b.w >= 210 && b.h >= 108;
+            let cap = area.saturating_sub(if has_aux { 86 } else { 23 });
+            let inset: u32 = if shape == InstrumentShape::Capsule {
+                24
+            } else {
+                12
+            };
+            let cap = cap.saturating_sub(inset.saturating_sub(12));
+            renderer.txt(b.x + inset, b.y + 10, 0, title, cap, subtitle);
+            let (number_y, number_width) =
+                non_radial_number_area(b, shape, card.metric, cap, inset);
+            let (number, size, used_only) =
+                fit_rectangular_readout(renderer, card, &info, r, b, number_width);
+            renderer.txt(
+                b.x + inset,
+                b.y + number_y,
+                size,
+                &number,
+                number_width,
+                main,
+            );
+            let (first, second) = non_radial_detail_rows(b.h, card.show_details);
+            let detail_width =
+                if shape == InstrumentShape::Asymmetric && card.metric == Metric::Memory {
+                    b.w.saturating_sub(inset + 12)
+                } else {
+                    cap
+                };
+            if let Some(y) = first {
+                let summary = if used_only {
+                    format!(
+                        "{} · {}",
+                        r.ram_total.map_or_else(
+                            || "-- GiB".into(),
+                            |n| format!("/ {:.1} GiB", super::bytes_to_gb(n))
+                        ),
+                        info.detail
+                    )
+                } else {
+                    info.detail
+                };
+                renderer.txt(b.x + inset, b.y + y, 0, &summary, detail_width, subtitle);
+            }
+            if let (Some(y), Some(text)) = (second, &info.detail_extra) {
+                renderer.txt(b.x + inset, b.y + y, 0, text, detail_width, subtitle);
+            }
+            if has_aux {
+                let center = ((b.x + b.w - 48) as f32, (b.y + b.h / 2) as f32);
+                stroke_arc(
+                    &mut renderer.frame,
+                    center,
+                    26.,
+                    (-FRAC_PI_2, TAU),
+                    ring,
+                    5.,
+                );
+                if let Some(pct) = ratio(r.vram_used, r.vram_total) {
+                    stroke_arc(
+                        &mut renderer.frame,
+                        center,
+                        26.,
+                        (-FRAC_PI_2, TAU * f32::from(pct) / 100.),
+                        accent,
+                        5.,
+                    );
+                }
+                renderer.draw_text(
+                    (b.x + b.w - 74, center.1 as u32 - 10),
+                    0,
+                    &r.vram_used.map_or_else(
+                        || "--".into(),
+                        |n| format!("{:.1}", n as f64 / 1_073_741_824.),
+                    ),
+                    52,
+                    main,
+                    true,
+                );
+                renderer.draw_text(
+                    (b.x + b.w - 74, center.1 as u32 + 6),
+                    0,
+                    &r.vram_total.map_or_else(
+                        || "GiB".into(),
+                        |n| {
+                            if n % (1 << 30) == 0 {
+                                format!("{}GiB", n >> 30)
+                            } else {
+                                format!("{:.1}GiB", super::bytes_to_gb(n))
+                            }
+                        },
+                    ),
+                    52,
+                    subtitle,
+                    true,
+                );
+            }
+            if matches!(
+                super::chart_history(card, b),
+                Some(super::ChartHistory::NetworkBoth)
+            ) {
+                let start = if b.h >= 104 { 90 } else { 70 };
+                render_network(
+                    &mut renderer.frame,
+                    Tile {
+                        x: b.x + 9,
+                        y: b.y + start,
+                        w: b.w - 18,
+                        h: b.h - start - 8,
+                    },
+                    r,
+                    accent,
+                );
+            } else if card.show_bar
+                && !has_aux
+                && let Some(progress) = info.progress
+            {
+                let y = (b.y + b.h - 12) as f32;
+                let from = ((b.x + inset) as f32, y);
+                let width = cap as f32;
+                if width >= 10. {
+                    line(&mut renderer.frame, from, (from.0 + width, y), ring, 4.);
+                    if progress > 0. {
+                        line(
+                            &mut renderer.frame,
+                            from,
+                            (from.0 + width * progress, y),
+                            accent,
+                            4.,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn network_scale(down: &Series, up: &Series) -> f32 {
+    down.iter()
+        .chain(up)
+        .flatten()
+        .copied()
+        .filter(|n| n.is_finite() && *n >= 0.)
+        .fold(1.0_f32, f32::max)
+}
+
+fn wave_path(b: Tile, values: &Series, max: f32) -> Option<Path> {
+    let mut p = PathBuilder::new();
+    let mut started = false;
+    let mut segments = 0;
+    for (i, n) in values.iter().enumerate() {
+        if let Some(n) = n.filter(|n| n.is_finite() && *n >= 0.) {
+            let x =
+                b.x as f32 + b.w as f32 * i as f32 / values.len().saturating_sub(1).max(1) as f32;
+            let y = b.y as f32 + b.h as f32 * (1.0 - (n / max).clamp(0., 1.));
+            if started {
+                p.line_to(x, y);
+                segments += 1;
+            } else {
+                p.move_to(x, y);
+                started = true;
+            }
+        } else {
+            started = false;
+        }
+    }
+    if segments == 0 { None } else { p.finish() }
+}
+
+fn render_network(frame: &mut Pixmap, b: Tile, r: &Reading, accent: Ink) {
+    let max = network_scale(&r.trends[3], &r.network_up_trend);
+    for (samples, color) in [
+        (&r.trends[3], accent),
+        (&r.network_up_trend, [87, 221, 190, 236]),
+    ] {
+        if let Some(path) = wave_path(b, samples, max) {
+            stroke(frame, &path, color, 1.9);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicitly_selected_fan_fields_and_new_upload_history_trigger_dirty_render() {
+        use super::super::visible_reading_changed;
+        let mut c = crate::config::Config::default();
+        let mut fan = Card::instrument(Metric::Fan, InstrumentShape::Dial);
+        let instrument = fan.instrument.as_mut().unwrap();
+        instrument.fan_id = Some("b:fan-2".into());
+        instrument.fan_field = FanField::Duty;
+        c.cards = vec![fan];
+        let original = Reading {
+            fans: vec![
+                FanReading {
+                    id: "b:fan-1".into(),
+                    rpm: Some(2_000),
+                    duty_pct: Some(30),
+                    ..Default::default()
+                },
+                FanReading {
+                    id: "b:fan-2".into(),
+                    rpm: Some(1_500),
+                    duty_pct: Some(70),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut next = original.clone();
+        next.fans[0].duty_pct = Some(32);
+        assert!(!visible_reading_changed(&c, &original, &next));
+        next.fans[1].duty_pct = Some(71);
+        assert!(visible_reading_changed(&c, &original, &next));
+        next.fans[1].duty_pct = Some(255);
+        let info = data(Metric::Fan, c.cards[0].instrument.as_ref().unwrap(), &next);
+        assert_eq!(info.number, "--");
+        assert_eq!(info.progress, None);
+
+        c.cards = vec![Card::instrument(
+            Metric::Network,
+            InstrumentShape::Asymmetric,
+        )];
+        next = original.clone();
+        next.network_up_trend.push_back(Some(57.));
+        assert!(visible_reading_changed(&c, &original, &next));
+    }
+
+    #[test]
+    fn every_shape_uses_its_real_tile_and_fan_rotation_requires_spinning_reading() {
+        use crate::config::{CardPlacement, Config, Effect, Preset};
+        let mut c = Config::default();
+        Preset::instrument_dashboard().apply(&mut c);
+        assert!(c.validate().is_ok());
+        c.background.effect = Effect::Off;
+        let mut renderer = Renderer::new();
+        let root = std::path::Path::new(".");
+        let mut r = Reading {
+            fans: vec![FanReading {
+                id: "fan-01".into(),
+                label: "Fan 01".into(),
+                rpm: Some(1900),
+                duty_pct: Some(46),
+                ..Default::default()
+            }],
+            gpu_pct: Some(40),
+            vram_used: Some(1 << 30),
+            vram_total: Some(4 << 30),
+            ..Default::default()
+        };
+        let missing = renderer.render(&c, &Reading::default(), root, 0).to_vec();
+        let populated = renderer.render(&c, &r, root, 0).to_vec();
+        assert_ne!(missing, populated);
+        assert_eq!(populated.len(), crate::RGBA_BYTES);
+        assert!(!super::super::has_animated_instruments(&c, &r));
+        c.cards[0].instrument.as_mut().unwrap().animate = true;
+        assert!(super::super::has_animated_instruments(&c, &r));
+        let spun = renderer.render(&c, &r, root, 1);
+        assert_ne!(populated.as_slice(), spun);
+        r.fans[0].rpm = Some(0);
+        assert!(!super::super::has_animated_instruments(&c, &r));
+        for shape in InstrumentShape::ALL {
+            c.cards = vec![Card::instrument(Metric::Fan, shape)];
+            c.cards[0].placement = Some(CardPlacement {
+                x: CardPlacement::RIGHT - CardPlacement::MIN_WIDTH,
+                y: CardPlacement::BOTTOM - CardPlacement::MIN_HEIGHT,
+                width: CardPlacement::MIN_WIDTH,
+                height: CardPlacement::MIN_HEIGHT,
+            });
+            for arc in DialArc::ALL {
+                c.cards[0].instrument.as_mut().unwrap().arc = arc;
+                assert!(c.validate().is_ok());
+                assert!(
+                    renderer
+                        .render(&c, &r, root, 0)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|rgba| rgba[3] == 255)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_instruments_do_not_paint_outside_their_tile_or_animate_unseen_icons() {
+        use crate::config::{CardPlacement, Config, Effect};
+        let mut cfg = Config::default();
+        cfg.background.effect = Effect::Off;
+        cfg.cards.clear();
+        let mut renderer = Renderer::new();
+        let root = std::path::Path::new(".");
+        let reading = Reading {
+            fans: vec![FanReading {
+                id: "sensor-1".into(),
+                label: "Very long motherboard label ".repeat(8),
+                rpm: Some(2150),
+                duty_pct: Some(65),
+                temperature_c: Some(42),
+            }],
+            ram_used: Some(9 << 30),
+            ram_total: Some(16 << 30),
+            ..Default::default()
+        };
+        let background = renderer.render(&cfg, &reading, root, 0).to_vec();
+        let mut fan = Card::instrument(Metric::Fan, InstrumentShape::Dial);
+        let meter = fan.instrument.as_mut().unwrap();
+        meter.animate = true;
+        let info = data(Metric::Fan, meter, &reading);
+        assert_eq!(info.number, "2150");
+        assert_eq!(info.unit, Some("RPM"));
+        assert!(info.detail.starts_with("65% PWM"));
+        assert_eq!(title(Metric::Fan, FanField::Duty), "风扇 PWM 占空比");
+        assert_eq!(title(Metric::Fan, FanField::Temperature), "风扇温度");
+
+        for height in [64u16, 86] {
+            let bound = CardPlacement {
+                x: 850,
+                y: CardPlacement::BOTTOM - height,
+                width: 96,
+                height,
+            };
+            fan.placement = Some(bound);
+            cfg.cards = vec![fan.clone()];
+            assert!(!super::super::has_animated_instruments(&cfg, &reading));
+            let rendered = renderer.render(&cfg, &reading, root, 0).to_vec();
+            assert_ne!(rendered, background, "instrument should draw");
+            for (i, (new, old)) in rendered
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(background.as_chunks::<4>().0)
+                .enumerate()
+            {
+                if new != old {
+                    let x = (i % crate::WIDTH) as u16;
+                    let y = (i / crate::WIDTH) as u16;
+                    assert!(
+                        x >= bound.x
+                            && x < bound.x + bound.width
+                            && y >= bound.y
+                            && y < bound.y + bound.height,
+                        "{x},{y}, height {height}"
+                    );
+                }
+            }
+            assert_eq!(
+                renderer.render(&cfg, &reading, root, 7),
+                rendered.as_slice()
+            );
+        }
+        fan.placement = Some(CardPlacement {
+            x: 18,
+            y: 32,
+            width: 235,
+            height: 288,
+        });
+        cfg.cards = vec![fan.clone()];
+        assert!(super::super::has_animated_instruments(&cfg, &reading));
+        fan.progress = Some([0, 0, 0, 0]);
+        cfg.cards[0] = fan;
+        assert!(!super::super::has_animated_instruments(&cfg, &reading));
+
+        let memory = Card::instrument(Metric::Memory, InstrumentShape::Ring);
+        let info = data(
+            Metric::Memory,
+            memory.instrument.as_ref().unwrap(),
+            &reading,
+        );
+        assert_eq!(info.number, "9.0");
+        assert!(info.detail.starts_with("/ 16.0 GiB"));
+        let tile = Tile {
+            x: 785,
+            y: 32,
+            w: 155,
+            h: 170,
+        };
+        let compact = dial_layout(tile, 2, true);
+        assert!(compact.scale.is_none());
+        assert!(compact.detail.is_some() && compact.detail_extra.is_some());
+        let large = dial_layout(Tile { h: 210, ..tile }, 2, true);
+        assert!(large.detail.unwrap() - large.scale.unwrap() >= 20);
+    }
+
+    #[test]
+    fn short_or_simplified_memory_keeps_units_and_tall_panels_can_show_both_detail_rows() {
+        let b = Tile {
+            x: 850,
+            y: 286,
+            w: 96,
+            h: 64,
+        };
+        assert_eq!(
+            radial_unit(
+                Metric::Memory,
+                None,
+                dial_layout(b, 2, false).detail.is_some(),
+                96
+            ),
+            Some("GiB")
+        );
+        let tall = Tile { h: 170, ..b };
+        assert_eq!(
+            radial_unit(
+                Metric::Memory,
+                None,
+                dial_layout(tall, 0, false).detail.is_some(),
+                164
+            ),
+            Some("GiB")
+        );
+        assert_eq!(
+            radial_unit(
+                Metric::Memory,
+                None,
+                dial_layout(tall, 2, false).detail.is_some(),
+                164
+            ),
+            None
+        );
+        assert_eq!(non_radial_detail_rows(86, true), (Some(55), None));
+        assert_eq!(non_radial_detail_rows(144, true), (Some(67), Some(88)));
+        assert_eq!(non_radial_detail_rows(144, false), (None, None));
+        let sample = Reading {
+            cpu_cores: Some(16),
+            cpu_mhz: Some(4100),
+            cpu_temp: Some(36),
+            cpu_watts: Some(45),
+            memory_kind: Some("DDR5".into()),
+            memory_clock_mhz: Some(2400),
+            ram_used: Some(9 << 30),
+            ram_total: Some(16 << 30),
+            ..Default::default()
+        };
+        let shape = Instrument {
+            shape: InstrumentShape::Capsule,
+            ..Default::default()
+        };
+        let cpu = data(Metric::Cpu, &shape, &sample);
+        let mem = data(Metric::Memory, &shape, &sample);
+        assert!(!cpu.detail.contains("45 W"));
+        assert!(cpu.detail_extra.unwrap().contains("45 W"));
+        assert_eq!(
+            rectangular_readout(Metric::Memory, &mem, &sample, 96),
+            "9.0 GiB"
+        );
+        assert!(rectangular_readout(Metric::Memory, &mem, &sample, 164).contains("/ 16.0 GiB"));
+        assert_eq!(radial_unit(Metric::Memory, None, true, 96), Some("GiB"));
+        assert!(mem.detail_extra.unwrap().contains("2400 MHz"));
+    }
+
+    #[test]
+    fn sample_and_repaint_only_histories_that_the_selected_shape_can_show() {
+        use super::super::{chart_history, tiles, visible_reading_changed};
+        let shows_history =
+            |c: &crate::config::Config| chart_history(&c.cards[0], tiles(c)[0]).is_some();
+        let mut cfg = crate::config::Config {
+            cards: vec![Card::instrument(Metric::Network, InstrumentShape::Ring)],
+            ..Default::default()
+        };
+        let a = Reading::default();
+        let mut b = a.clone();
+        b.network_up_trend.push_back(Some(22.));
+        assert!(!shows_history(&cfg));
+        assert!(!visible_reading_changed(&cfg, &a, &b));
+        cfg.cards[0].instrument.as_mut().unwrap().shape = InstrumentShape::Asymmetric;
+        assert!(shows_history(&cfg));
+        assert!(visible_reading_changed(&cfg, &a, &b));
+        cfg.cards[0].placement = Some(crate::config::CardPlacement {
+            x: 20,
+            y: 30,
+            width: 260,
+            height: 70,
+        });
+        assert!(!shows_history(&cfg));
+        assert!(!visible_reading_changed(&cfg, &a, &b));
+        cfg.cards[0].placement = None;
+        cfg.cards[0].instrument = None;
+        cfg.cards[0].style = crate::config::CardStyle::Trend;
+        assert!(shows_history(&cfg));
+        assert!(
+            !visible_reading_changed(&cfg, &a, &b),
+            "legacy chart draws download only"
+        );
+        b.trends[3].push_back(Some(8.));
+        assert!(visible_reading_changed(&cfg, &a, &b));
+    }
+
+    #[test]
+    fn real_font_fits_memory_units_below_the_notch_and_in_medium_rectangles() {
+        let sample = Reading {
+            ram_used: Some(9 << 30),
+            ram_total: Some(16 << 30),
+            ..Default::default()
+        };
+        let mut renderer = Renderer::new();
+        for (shape, width, height) in [
+            (InstrumentShape::Asymmetric, 96, 64),
+            (InstrumentShape::Asymmetric, 96, 127),
+            (InstrumentShape::Asymmetric, 96, 170),
+            (InstrumentShape::Rectangle, 164, 144),
+            (InstrumentShape::Capsule, 164, 144),
+        ] {
+            let card = Card::instrument(Metric::Memory, shape);
+            let tile = Tile {
+                x: 8,
+                y: 31,
+                w: width,
+                h: height,
+            };
+            let inset = if shape == InstrumentShape::Capsule {
+                24
+            } else {
+                12
+            };
+            let earlier_cap = (if shape == InstrumentShape::Asymmetric {
+                width * 55 / 100
+            } else {
+                width
+            }) - 23
+                - (inset - 12);
+            let (y, cap) = non_radial_number_area(tile, shape, card.metric, earlier_cap, inset);
+            let data = data(card.metric, card.instrument.as_ref().unwrap(), &sample);
+            let (value, size, shortens) =
+                fit_rectangular_readout(&mut renderer, &card, &data, &sample, tile, cap);
+            assert_eq!(value, "9.0 GiB");
+            assert!(shortens);
+            assert!(
+                renderer.measure_readout(size, &value) <= cap as f32,
+                "{shape:?} {width}x{height} cap {cap} '{value}'"
+            );
+            if shape == InstrumentShape::Asymmetric {
+                assert!(y as f32 > ((height - 2) as f32 * 0.20).min(45.));
+            }
+        }
+    }
+
+    #[test]
+    fn constant_bounded_network_history_does_not_appear_to_change() {
+        use super::super::{append_trends, visible_reading_changed};
+        let cfg = crate::config::Config {
+            cards: vec![Card::instrument(
+                Metric::Network,
+                InstrumentShape::Asymmetric,
+            )],
+            ..Default::default()
+        };
+        let old = Reading {
+            up: Some(150),
+            down: Some(300),
+            network_up_trend: (0..32).map(|_| Some(150.)).collect(),
+            trends: std::array::from_fn(|i| (0..32).map(|_| (i == 3).then_some(300.)).collect()),
+            ..Default::default()
+        };
+        let mut new = Reading {
+            up: old.up,
+            down: old.down,
+            ..Default::default()
+        };
+        append_trends(&mut new, &old);
+        assert_eq!(old.network_up_trend.len(), 32);
+        assert!(!visible_reading_changed(&cfg, &old, &new));
+        new.up = Some(151);
+        append_trends(&mut new, &old);
+        assert!(visible_reading_changed(&cfg, &old, &new));
+    }
+
+    #[test]
+    fn network_traces_use_the_same_scale_and_missing_samples_break_connections() {
+        let down = Series::from([Some(5.), Some(12.), None, Some(2.)]);
+        let up = Series::from([Some(23.), None, Some(5.), Some(8.)]);
+        let bounds = Tile {
+            x: 12,
+            y: 42,
+            w: 132,
+            h: 32,
+        };
+        assert_eq!(network_scale(&down, &up), 23.);
+        assert!(wave_path(bounds, &down, 23.).is_some());
+        assert!(wave_path(bounds, &up, 23.).is_some());
+        assert!(wave_path(bounds, &Series::from([Some(1.), None, Some(9.)]), 10.).is_none());
+    }
+}

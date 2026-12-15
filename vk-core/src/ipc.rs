@@ -53,12 +53,52 @@ pub enum Request {
     QuitMock {
         instance: String,
     },
+    MediaControl {
+        instance: String,
+        session: String,
+        action: MediaAction,
+    },
     Autostart {
         enable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<AutostartTarget>,
     },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaAction {
+    Previous,
+    TogglePlayPause,
+    Next,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaControlError {
+    SessionChanged,
+    Unsupported,
+    TimedOut,
+    NotConfirmed,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaControls {
+    pub session: String,
+    pub previous: bool,
+    pub toggle: bool,
+    pub next: bool,
+    pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<MediaControlError>,
+}
+impl MediaControls {
+    pub fn supports(&self, action: MediaAction) -> bool {
+        match action {
+            MediaAction::Previous => self.previous,
+            MediaAction::TogglePlayPause => self.toggle,
+            MediaAction::Next => self.next,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutostartTarget {
     pub instance: String,
@@ -260,6 +300,8 @@ pub struct State {
     pub autostart_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autostart_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_controls: Option<MediaControls>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensorPage {

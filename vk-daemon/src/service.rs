@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::desktop::is_fullscreen;
 use crate::{
     sensors::{Basic, HealthSampler},
     sink::Sink,
@@ -16,9 +18,11 @@ use std::{
 };
 use vk_core::{
     RGBA_BYTES,
-    config::{Config, Effect, Metric, Sensors, default_path, random_id},
+    config::{CardStyle, Config, Effect, Metric, Sensors, default_path, random_id},
     ipc::{Endpoint, FrameWriter, Request, Response, State},
-    monitor::{Reading, Renderer, visible_reading_changed},
+    monitor::{
+        Reading, Renderer, append_trends, has_animated_instruments, visible_reading_changed,
+    },
 };
 
 pub struct Options {
@@ -145,16 +149,97 @@ impl SamplingPlan {
         self.last_sample = Some(started);
         self.stale = false;
         next.clock = current.clock;
-        if cfg
-            .cards
-            .iter()
-            .any(|c| c.style == vk_core::config::CardStyle::Trend)
-        {
-            vk_core::monitor::append_trends(&mut next, current);
+        // Instrument shapes can change without changing the underlying network stream.
+        if cfg.cards.iter().any(|c| {
+            c.style == CardStyle::Trend || c.metric == Metric::Network && c.instrument.is_some()
+        }) {
+            append_trends(&mut next, current);
         }
         let redraw = visible_reading_changed(cfg, current, &next);
         *current = next;
         redraw
+    }
+}
+
+#[cfg(not(windows))]
+fn is_fullscreen() -> bool {
+    false
+}
+
+#[derive(Default)]
+struct FrameMotion {
+    background: bool,
+    instrument: bool,
+}
+impl FrameMotion {
+    fn current(
+        cfg: &Config,
+        reading: &Reading,
+        paused: bool,
+        black: bool,
+        fullscreen: impl FnOnce() -> bool,
+    ) -> Self {
+        if paused || black {
+            return Self::default();
+        }
+        let motion = Self {
+            background: cfg.background.effect != Effect::Off,
+            instrument: has_animated_instruments(cfg, reading),
+        };
+        if motion.active() && cfg.background.pause_fullscreen && fullscreen() {
+            return Self::default();
+        }
+        motion
+    }
+
+    fn active(&self) -> bool {
+        self.background || self.instrument
+    }
+
+    fn fps(&self, cfg: &Config) -> u8 {
+        // A spinning icon alone must not opt the display into the effect frame rate.
+        if self.background {
+            cfg.background.effect_fps
+        } else {
+            cfg.display.fps
+        }
+    }
+}
+
+struct FrameCadence {
+    due: Instant,
+    fps: u8,
+}
+impl FrameCadence {
+    fn new(now: Instant, fps: u8) -> Self {
+        Self { due: now, fps }
+    }
+
+    fn period(&self) -> Duration {
+        Duration::from_millis(1000 / u64::from(self.fps))
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.due
+    }
+
+    /// Returns whether to draw a scheduled tick or just an immediate control frame.
+    fn frame(
+        &mut self,
+        now: Instant,
+        fps: u8,
+        needs_frame: bool,
+        controls_changed: bool,
+    ) -> Option<bool> {
+        let due = self.is_due(now);
+        let draw = controls_changed || due && needs_frame;
+        // Rebase on a rate change, not a control redraw between ticks. Leave an
+        // idle deadline elapsed so the first changed reading can draw immediately.
+        if due && draw || fps != self.fps {
+            self.fps = fps;
+            self.due = now + self.period();
+        }
+        draw.then_some(due)
     }
 }
 
@@ -246,9 +331,12 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut published = 0;
     let mut sensor_due = Instant::now();
     let mut clock_due = Instant::now();
-    let mut render_due = Instant::now();
+    let mut cadence = FrameCadence::new(Instant::now(), cfg.display.fps);
     let mut controls_changed = true;
-    let mut animation_no = 0u64;
+    let mut motion = FrameMotion::default();
+    let mut fullscreen_retry = Instant::now();
+    let mut background_phase = 0u64;
+    let mut instrument_phase = 0u64;
     let mut rate_start = Instant::now();
     let mut health_due = rate_start + Duration::from_secs(1);
     let mut health_last = 0u64;
@@ -404,26 +492,33 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             save_due = None;
         }
-        let mut animated = cfg.background.effect != Effect::Off;
-        if animated && cfg.background.pause_fullscreen {
-            #[cfg(windows)]
-            {
-                animated = !crate::desktop::is_fullscreen();
-            }
-            #[cfg(not(windows))]
-            {
-                animated = true;
-            }
-        }
-        let f = if animated {
-            cfg.background.effect_fps
+        let next_frame = if controls_changed || cadence.is_due(now) {
+            motion = FrameMotion::current(&cfg, &reading, paused, black, || {
+                // Once fullscreen stops animation, don't query Windows on every idle loop.
+                if now < fullscreen_retry {
+                    true
+                } else if is_fullscreen() {
+                    fullscreen_retry = now + Duration::from_millis(100);
+                    true
+                } else {
+                    false
+                }
+            });
+            cadence.frame(
+                now,
+                motion.fps(&cfg),
+                motion.active() || updated || !cfg.display.dirty_check,
+                controls_changed,
+            )
         } else {
-            cfg.display.fps
+            None
         };
-        let due = now >= render_due;
-        if controls_changed || due && (animated || updated || !cfg.display.dirty_check) {
-            if animated {
-                animation_no = animation_no.wrapping_add(1);
+        if let Some(tick) = next_frame {
+            if tick && motion.background {
+                background_phase = background_phase.wrapping_add(1);
+            }
+            if tick && motion.instrument {
+                instrument_phase = instrument_phase.wrapping_add(1);
             }
             let out = if black {
                 frame.fill(0);
@@ -432,7 +527,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 &frame[..]
             } else {
-                frame.copy_from_slice(renderer.render(&cfg, &reading, profile_root, animation_no));
+                frame.copy_from_slice(renderer.render_with_instrument_phase(
+                    &cfg,
+                    &reading,
+                    profile_root,
+                    background_phase,
+                    instrument_phase,
+                ));
                 &frame[..]
             };
             let changed = frame_no == 0 || out != previous;
@@ -448,7 +549,6 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             } else if controls_changed && !paused && !black {
                 sink.latest(out);
             }
-            render_due = now + Duration::from_millis(1000 / u64::from(f));
             updated = false;
             controls_changed = false;
         }
@@ -666,6 +766,32 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     }
                 }
 
+                Request::MediaControl {
+                    instance: expected,
+                    session,
+                    action,
+                } => {
+                    if let Err(e) = media_request(
+                        &instance,
+                        &expected,
+                        &opts,
+                        sampling.music && !quit.load(Ordering::Relaxed),
+                        action,
+                        |action| {
+                            #[cfg(windows)]
+                            {
+                                media.control(session, action)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = (session, action);
+                                Err("媒体控制仅在 Windows 可用")
+                            }
+                        },
+                    ) {
+                        response = Response::err(e);
+                    }
+                }
                 Request::Autostart { enable, expected } => {
                     if !autostart_confirmed(
                         expected.as_ref(),
@@ -729,6 +855,14 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     #[cfg(not(windows))]
                     autostart_pending: false,
                     autostart_error: startup.error.map(str::to_owned),
+                    #[cfg(windows)]
+                    media_controls: if opts.demo || !sampling.music {
+                        None
+                    } else {
+                        media.controls()
+                    },
+                    #[cfg(not(windows))]
+                    media_controls: None,
                 });
             }
             if let Err(e) = ep.reply(&mut stream, &response)
@@ -742,14 +876,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         }
         #[cfg(windows)]
         startup.poll(Instant::now());
-        thread::sleep(Duration::from_millis(if map.is_some() || animated {
-            10
-        } else {
-            25
-        }));
+        let fast_poll = map.is_some() || motion.background;
+        thread::sleep(Duration::from_millis(if fast_poll { 10 } else { 25 }));
     }
     #[cfg(windows)]
     startup.cancel();
+    #[cfg(windows)]
+    media.request(false);
     let result = sink.shutdown(cfg.display.clear_on_exit);
     #[cfg(windows)]
     if let Some(ack) = session_ack {
@@ -772,6 +905,23 @@ fn refresh_wallpaper(cfg: &Config, renderer: &mut Renderer) -> bool {
     }
     renderer.reload_wallpaper();
     true
+}
+
+fn media_request(
+    instance: &str,
+    expected: &str,
+    opts: &Options,
+    selected: bool,
+    action: vk_core::ipc::MediaAction,
+    submit: impl FnOnce(vk_core::ipc::MediaAction) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if opts.demo || opts.boot_profile || !selected {
+        return Err("当前模式没有可控制的真实媒体会话");
+    }
+    if instance != expected {
+        return Err("后台已改变，请重新确认媒体会话");
+    }
+    submit(action)
 }
 
 fn autostart_confirmed(
@@ -975,6 +1125,172 @@ mod tests {
         assert!(live.music.is_none());
     }
     #[test]
+    fn every_network_shape_tracks_both_streams_and_settles_when_constant() {
+        use vk_core::config::{Card, InstrumentShape};
+        let sample = |up, down| Reading {
+            up: Some(up),
+            down: Some(down),
+            ..Reading::default()
+        };
+        for shape in InstrumentShape::ALL {
+            let cfg = Config {
+                cards: vec![Card::instrument(Metric::Network, shape)],
+                ..Config::default()
+            };
+            assert_eq!(cfg.cards[0].style, CardStyle::Classic);
+            let mut plan = SamplingPlan::new(&cfg);
+            let mut live = Reading::default();
+            let t = plan.waiting_since;
+            for i in 0..32 {
+                let now = t + Duration::from_secs(i);
+                plan.apply(plan.epoch, sample(4096, 8192), &mut live, &cfg, now, now);
+            }
+            assert_eq!(live.network_up_trend, [Some(4096.); 32]);
+            assert_eq!(live.trends[3], [Some(8192.); 32]);
+            let now = t + Duration::from_secs(32);
+            assert!(!plan.apply(plan.epoch, sample(4096, 8192), &mut live, &cfg, now, now));
+
+            // A one-byte change doesn't alter the rounded label. Only the wave can dirty it.
+            for (up, down) in [(4097, 8192), (4096, 8193)] {
+                let mut changed = live.clone();
+                let now = now + Duration::from_secs(1);
+                let redraw = plan.apply(plan.epoch, sample(up, down), &mut changed, &cfg, now, now);
+                if shape == InstrumentShape::Asymmetric {
+                    assert!(redraw);
+                }
+                assert_eq!(changed.network_up_trend[31], Some(up as f32));
+                assert_eq!(changed.trends[3][31], Some(down as f32));
+            }
+        }
+    }
+
+    #[test]
+    fn network_gaps_survive_shape_changes_but_not_an_expired_source() {
+        use vk_core::config::{Card, InstrumentShape};
+        let mut cfg = Config {
+            cards: vec![Card::instrument(Metric::Network, InstrumentShape::Dial)],
+            ..Config::default()
+        };
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut live = Reading::default();
+        let sample = Reading {
+            up: Some(120),
+            down: Some(0),
+            ..Reading::default()
+        };
+        let t = plan.waiting_since;
+        let old = plan.epoch;
+        assert!(plan.apply(old, sample.clone(), &mut live, &cfg, t, t));
+        cfg.cards[0] = Card::instrument(Metric::Network, InstrumentShape::Asymmetric);
+        assert!(!plan.sync(&cfg, &mut live));
+        let gap = t + Duration::from_secs(1);
+        assert!(plan.apply(old, Reading::default(), &mut live, &cfg, gap, gap));
+        let next = gap + Duration::from_secs(1);
+        assert!(plan.apply(old, sample.clone(), &mut live, &cfg, next, next));
+        assert_eq!(live.network_up_trend, [Some(120.), None, Some(120.)]);
+        assert_eq!(live.trends[3], [Some(0.), None, Some(0.)]);
+
+        let end = next + plan.timeout();
+        assert!(plan.expire(end, &mut live));
+        assert!(live.network_up_trend.is_empty() && live.trends[3].is_empty());
+        assert!(!plan.apply(old, sample.clone(), &mut live, &cfg, end, end));
+        assert!(plan.apply(plan.epoch, sample.clone(), &mut live, &cfg, end, end));
+        assert_eq!(live.network_up_trend, [Some(120.)]);
+        assert_eq!(live.trends[3], [Some(0.)]);
+
+        // Legacy cards still collect history only when their trend style requests it.
+        cfg.cards[0] = Card::metric(Metric::Network);
+        assert!(!plan.apply(plan.epoch, sample.clone(), &mut live, &cfg, end, end));
+        assert!(live.network_up_trend.is_empty() && live.trends[3].is_empty());
+        cfg.cards[0].style = CardStyle::Trend;
+        assert!(plan.apply(plan.epoch, sample, &mut live, &cfg, end, end));
+        assert_eq!(live.trends[3], [Some(0.)]);
+    }
+
+    #[test]
+    fn forced_control_frames_do_not_starve_animation_ticks() {
+        let t = Instant::now();
+        let mut cadence = FrameCadence::new(t, 3);
+        let mut ticks = Vec::new();
+        for ms in (0..=1500).step_by(25) {
+            let now = t + Duration::from_millis(ms);
+            let controls_changed = ms % 150 == 0;
+            match cadence.frame(now, 3, true, controls_changed) {
+                Some(true) => ticks.push(ms),
+                frame => assert_eq!(frame, controls_changed.then_some(false)),
+            }
+        }
+        assert_eq!(ticks, [0, 350, 700, 1050, 1400]);
+    }
+
+    #[test]
+    fn selecting_a_new_frame_rate_rebases_the_tick_without_catching_up() {
+        let t = Instant::now();
+        let mut cadence = FrameCadence::new(t, 3);
+        let at = |ms| t + Duration::from_millis(ms);
+        assert_eq!(cadence.frame(t, 3, true, false), Some(true));
+        // An edit picks background effects at 10 FPS before the 3 FPS tick is due.
+        assert_eq!(cadence.frame(at(100), 10, true, true), Some(false));
+        assert!(!cadence.is_due(at(199)));
+        assert_eq!(cadence.frame(at(200), 10, true, false), Some(true));
+
+        // Entering fullscreen/paused/black returns to the display rate.
+        assert_eq!(cadence.frame(at(250), 3, false, false), None);
+        assert!(!cadence.is_due(at(582)));
+        assert!(cadence.is_due(at(583)));
+        // An idle tick must not delay the next changed reading.
+        assert_eq!(cadence.frame(at(583), 3, false, false), None);
+        assert_eq!(cadence.frame(at(600), 3, true, false), Some(true));
+        // The next check can be late, but no accumulated frames should be emitted.
+        assert_eq!(cadence.frame(at(2000), 3, true, false), Some(true));
+        assert_eq!(cadence.frame(at(2000), 3, true, false), None);
+        assert!(!cadence.is_due(at(2332)));
+        assert!(cadence.is_due(at(2333)));
+    }
+
+    #[test]
+    fn spinning_fan_uses_display_cadence_without_bypassing_animation_guards() {
+        use vk_core::{config::Preset, monitor::FanReading};
+        let mut cfg = Config::default();
+        Preset::instrument_dashboard().apply(&mut cfg);
+        cfg.cards[0].instrument.as_mut().unwrap().animate = true;
+        cfg.display.fps = 3;
+        cfg.background.effect = Effect::Off;
+        cfg.background.effect_fps = 12;
+        let mut reading = Reading {
+            fans: vec![FanReading {
+                id: "board:fan1".into(),
+                rpm: Some(1200),
+                ..FanReading::default()
+            }],
+            ..Reading::default()
+        };
+        let motion = FrameMotion::current(&cfg, &reading, false, false, || false);
+        assert!(motion.instrument && !motion.background);
+        assert_eq!(motion.fps(&cfg), 3);
+        for effect in [Effect::Off, Effect::Grid] {
+            cfg.background.effect = effect;
+            assert!(!FrameMotion::current(&cfg, &reading, true, false, || false).active());
+            assert!(!FrameMotion::current(&cfg, &reading, false, true, || false).active());
+            assert!(!FrameMotion::current(&cfg, &reading, false, false, || true).active());
+        }
+        cfg.background.pause_fullscreen = false;
+        let resumed = FrameMotion::current(&cfg, &reading, false, false, || true);
+        assert!(resumed.instrument && resumed.background);
+        assert_eq!(resumed.fps(&cfg), 12);
+
+        reading.fans[0].rpm = Some(0);
+        let stopped = FrameMotion::current(&cfg, &reading, false, false, || false);
+        assert!(!stopped.instrument && stopped.background);
+        cfg.background.effect = Effect::Off;
+        for rpm in [Some(0), None, Some(1200)] {
+            reading.fans[0].rpm = rpm;
+            let motion = FrameMotion::current(&cfg, &reading, false, false, || false);
+            assert_eq!(motion.active(), rpm == Some(1200));
+        }
+    }
+
+    #[test]
     fn static_wallpaper_probe_recovers_a_replaced_file_and_its_frame() {
         let root = std::env::temp_dir().join(random_id().unwrap());
         std::fs::create_dir(&root).unwrap();
@@ -1007,6 +1323,46 @@ mod tests {
         assert_eq!(red, renderer.render(&cfg, &reading, &root, 0));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn media_actions_require_current_real_daemon_and_music_card() {
+        use vk_core::ipc::MediaAction::{Next, Previous, TogglePlayPause};
+        let normal = Options::default();
+        for action in [Previous, TogglePlayPause, Next] {
+            assert_eq!(
+                media_request("new", "new", &normal, true, action, |received| {
+                    assert_eq!(action, received);
+                    Ok(())
+                }),
+                Ok(())
+            );
+            assert!(
+                media_request("new", "old", &normal, true, action, |_| unreachable!()).is_err()
+            );
+            assert!(
+                media_request("new", "new", &normal, false, action, |_| unreachable!()).is_err()
+            );
+            let demo = Options {
+                demo: true,
+                ..Options::default()
+            };
+            let boot = Options {
+                boot_profile: true,
+                ..Options::default()
+            };
+            for mode in [&demo, &boot] {
+                assert!(
+                    media_request("new", "new", mode, true, action, |_| unreachable!()).is_err()
+                );
+            }
+            assert_eq!(
+                media_request("new", "new", &normal, true, action, |_| Err(
+                    "媒体会话已改变"
+                )),
+                Err("媒体会话已改变")
+            );
+        }
     }
 
     #[test]

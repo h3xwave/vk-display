@@ -1,39 +1,83 @@
-use std::{io::Cursor, sync::mpsc, thread};
-use vk_core::monitor::{Music, Reading};
+use std::{
+    io::Cursor,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use vk_core::{
+    config::random_id,
+    ipc::{MediaAction, MediaControlError as Failure, MediaControls},
+    monitor::{Music, Reading},
+};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::{
     Media::Control::{
+        GlobalSystemMediaTransportControlsSession as Session,
         GlobalSystemMediaTransportControlsSessionManager as Manager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback,
     },
     Storage::Streams::DataReader,
 };
+use windows_future::{AsyncStatus, IAsyncOperation};
 
-type MediaResult = Result<Option<Music>, String>;
-type MediaLink = (mpsc::SyncSender<()>, mpsc::Receiver<MediaResult>);
+const POLL_TIMEOUT: Duration = Duration::from_millis(1200);
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(1600);
+
+enum Job {
+    Poll(u64),
+    Control {
+        epoch: u64,
+        session: String,
+        action: MediaAction,
+        deadline: Instant,
+    },
+}
+struct Snapshot {
+    music: Option<Music>,
+    controls: Option<MediaControls>,
+}
+enum Event {
+    Sample(u64, Result<Option<Snapshot>, String>),
+    Control(u64, String, Result<(), Failure>),
+}
+type MediaLink = (mpsc::SyncSender<Job>, mpsc::Receiver<Event>);
 
 #[derive(Default)]
 pub struct Media {
     link: Option<MediaLink>,
     value: Option<Music>,
+    controls: Option<MediaControls>,
     status: String,
     enabled: bool,
+    epoch: Arc<AtomicU64>,
+    poll_pending: bool,
+    control_pending: bool,
 }
 impl Media {
     pub fn request(&mut self, on: bool) {
-        self.enabled = on;
+        if self.enabled != on {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            self.enabled = on;
+        }
         if !on {
             self.value = None;
+            self.controls = None;
             self.status = "已停用".into();
-            self.link = None;
+            // Keep one worker until the outstanding command confirms/cancels,
+            // so re-enabling cannot issue a second, overlapping media action.
             return;
         }
         if self.link.is_none() {
             let (tx, rx) = mpsc::sync_channel(1);
             let (out, read) = mpsc::sync_channel(1);
+            let epoch = self.epoch.clone();
             if thread::Builder::new()
                 .name("vk-media".into())
-                .spawn(move || worker(rx, out))
+                .spawn(move || worker(rx, out, epoch))
                 .is_err()
             {
                 self.status = "媒体线程无法启动".into();
@@ -41,28 +85,111 @@ impl Media {
             }
             self.link = Some((tx, read));
         }
-        if let Some((t, _)) = &self.link {
-            let _ = t.try_send(());
+        if !self.poll_pending
+            && !self.control_pending
+            && let Some((t, _)) = &self.link
+        {
+            self.poll_pending = t
+                .try_send(Job::Poll(self.epoch.load(Ordering::Acquire)))
+                .is_ok();
         }
     }
+
+    pub fn controls(&self) -> Option<MediaControls> {
+        let mut controls = self.controls.clone()?;
+        controls.pending = self.control_pending;
+        Some(controls)
+    }
+
+    pub fn control(&mut self, session: String, action: MediaAction) -> Result<(), &'static str> {
+        let caps = self
+            .controls
+            .as_mut()
+            .filter(|_| self.enabled)
+            .ok_or("当前无可控制的媒体会话")?;
+        if caps.session != session {
+            return Err("媒体会话已改变，请重新确认");
+        }
+        if !caps.supports(action) {
+            return Err("当前媒体会话不支持此操作");
+        }
+        if self.control_pending {
+            return Err("请等待上一项媒体操作完成");
+        }
+        let (tx, _) = self.link.as_ref().ok_or("媒体线程不可用")?;
+        tx.try_send(Job::Control {
+            epoch: self.epoch.load(Ordering::Acquire),
+            session,
+            action,
+            deadline: Instant::now() + COMMAND_TIMEOUT,
+        })
+        .map_err(|_| "媒体线程当前不可用，请稍后重试")?;
+        caps.error = None;
+        self.control_pending = true;
+        Ok(())
+    }
+
     pub fn pump(&mut self, r: &mut Reading) -> bool {
         if let Some((_, x)) = &self.link {
+            let epoch = self.epoch.load(Ordering::Acquire);
             match x.try_recv() {
-                Ok(Ok(v)) => {
-                    self.status = if v.is_some() {
-                        "GSMTC 就绪"
-                    } else {
-                        "无媒体会话"
+                Ok(Event::Sample(generation, result)) => {
+                    self.poll_pending = false;
+                    if generation == epoch && self.enabled {
+                        match result {
+                            Ok(Some(s)) => {
+                                self.status = "GSMTC 就绪".into();
+                                self.value = s.music;
+                                let old = self.controls.take();
+                                self.controls = s.controls.map(|mut caps| {
+                                    caps.error = old
+                                        .filter(|prev| prev.session == caps.session)
+                                        .and_then(|prev| prev.error)
+                                        .or(caps.error);
+                                    caps
+                                });
+                            }
+                            Ok(None) => {
+                                self.status = "无媒体会话".into();
+                                self.value = None;
+                                self.controls = None;
+                            }
+                            Err(e) => {
+                                self.status = e;
+                                self.value = None;
+                                self.controls = None;
+                            }
+                        }
                     }
-                    .into();
-                    self.value = v;
                 }
-                Ok(Err(e)) => {
-                    self.status = e;
-                    self.value = None;
+                Ok(Event::Control(generation, session, result)) => {
+                    self.control_pending = false;
+                    if generation == epoch
+                        && let Some(caps) = &mut self.controls
+                        && caps.session == session
+                    {
+                        caps.error = result.err();
+                        if matches!(
+                            caps.error,
+                            Some(Failure::SessionChanged | Failure::TimedOut)
+                        ) {
+                            // Disable stale/uncertain control capabilities until
+                            // the worker has polled the current session.
+                            caps.previous = false;
+                            caps.toggle = false;
+                            caps.next = false;
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.link = None;
+                    self.poll_pending = false;
+                    self.control_pending = false;
+                    if self.enabled {
+                        self.status = "媒体线程不可用".into();
+                        self.value = None;
+                        self.controls = None;
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -83,86 +210,287 @@ impl Media {
         }
     }
 }
-fn worker(rx: mpsc::Receiver<()>, out: mpsc::SyncSender<MediaResult>) {
-    let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-    if let Err(e) = init {
-        let _ = out.try_send(Err(format!("WinRT 初始化失败：{e}")));
+impl Drop for Media {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn bounded<T: windows::core::RuntimeType + 'static>(
+    operation: &IAsyncOperation<T>,
+    deadline: Instant,
+) -> Result<T, Failure> {
+    loop {
+        match operation.Status().map_err(|_| Failure::NotConfirmed)? {
+            AsyncStatus::Completed => {
+                return operation.GetResults().map_err(|_| Failure::NotConfirmed);
+            }
+            AsyncStatus::Started if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            AsyncStatus::Started => {
+                let _ = operation.Cancel();
+                return Err(Failure::TimedOut);
+            }
+            _ => return Err(Failure::NotConfirmed),
+        }
+    }
+}
+
+fn capabilities(s: &Session, token: String) -> Option<MediaControls> {
+    let ops = s.GetPlaybackInfo().ok()?.Controls().ok()?;
+    Some(MediaControls {
+        session: token,
+        previous: ops.IsPreviousEnabled().unwrap_or(false),
+        toggle: ops.IsPlayPauseToggleEnabled().unwrap_or(false),
+        next: ops.IsNextEnabled().unwrap_or(false),
+        pending: false,
+        error: None,
+    })
+}
+fn begin_action(
+    current: Option<(&str, &Session)>,
+    manager: Option<&Manager>,
+    session: &str,
+    action: MediaAction,
+    active: impl Fn() -> bool,
+    deadline: Instant,
+) -> Result<IAsyncOperation<bool>, Failure> {
+    let (token, prior) = current
+        .filter(|(token, _)| *token == session)
+        .ok_or(Failure::SessionChanged)?;
+    let m = manager.ok_or(Failure::SessionChanged)?;
+    let now = m.GetCurrentSession().map_err(|_| Failure::SessionChanged)?;
+    if &now != prior || !active() {
+        return Err(Failure::SessionChanged);
+    }
+    let caps = capabilities(&now, token.to_owned()).ok_or(Failure::Unsupported)?;
+    if !caps.supports(action) {
+        return Err(Failure::Unsupported);
+    }
+    // A click may sit behind artwork/metadata. Do not issue a late action.
+    if Instant::now() >= deadline {
+        return Err(Failure::TimedOut);
+    }
+    if !active() || m.GetCurrentSession().ok().as_ref() != Some(&now) {
+        return Err(Failure::SessionChanged);
+    }
+    if Instant::now() >= deadline {
+        return Err(Failure::TimedOut);
+    }
+    match action {
+        MediaAction::Previous => now.TrySkipPreviousAsync(),
+        MediaAction::TogglePlayPause => now.TryTogglePlayPauseAsync(),
+        MediaAction::Next => now.TrySkipNextAsync(),
+    }
+    .map_err(|_| Failure::NotConfirmed)
+}
+
+fn await_action(
+    operation: &IAsyncOperation<bool>,
+    deadline: Instant,
+    active: impl Fn() -> bool,
+) -> Result<(), Failure> {
+    loop {
+        match operation.Status() {
+            Ok(AsyncStatus::Completed) => {
+                return if operation.GetResults().unwrap_or(false) {
+                    Ok(())
+                } else {
+                    Err(Failure::NotConfirmed)
+                };
+            }
+            Ok(AsyncStatus::Started) if active() && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Ok(AsyncStatus::Started) => {
+                let _ = operation.Cancel();
+                return Err(if active() {
+                    Failure::TimedOut
+                } else {
+                    Failure::SessionChanged
+                });
+            }
+            Ok(_) | Err(_) => return Err(Failure::NotConfirmed),
+        }
+    }
+}
+
+fn terminal(operation: &IAsyncOperation<bool>) -> bool {
+    matches!(
+        operation.Status(),
+        Ok(AsyncStatus::Completed | AsyncStatus::Canceled | AsyncStatus::Error)
+    )
+}
+
+fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<AtomicU64>) {
+    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+        let _ = out.try_send(Event::Sample(
+            epoch.load(Ordering::Acquire),
+            Err("WinRT 无法初始化".into()),
+        ));
         return;
     }
     struct Uninit;
     impl Drop for Uninit {
         fn drop(&mut self) {
-            unsafe {
-                RoUninitialize();
-            }
+            unsafe { RoUninitialize() }
         }
     }
     let _guard = Uninit;
-    let mut manager = None;
+    let mut manager: Option<Manager> = None;
+    let mut current: Option<(String, Session)> = None;
     let mut old = String::new();
     let mut artwork = Vec::new();
-    while rx.recv().is_ok() {
-        let answer = (|| {
-            if manager.is_none() {
-                manager = Some(Manager::RequestAsync()?.get()?);
-            }
-            let m = manager.as_ref().unwrap();
-            let Ok(s) = m.GetCurrentSession() else {
-                old.clear();
-                artwork.clear();
-                return Ok(None);
-            };
-            let item = s.TryGetMediaPropertiesAsync()?.get()?;
-            let title = item
-                .Title()?
-                .to_string()
-                .chars()
-                .take(160)
-                .collect::<String>();
-            let artist = item
-                .Artist()?
-                .to_string()
-                .chars()
-                .take(120)
-                .collect::<String>();
-            let key = format!(
-                "{}|{title}|{artist}",
-                s.SourceAppUserModelId().unwrap_or_default()
-            );
-            if key != old {
-                artwork = cover(&item).unwrap_or_default();
-                old = key;
-            }
-            let playing = s
-                .GetPlaybackInfo()
-                .and_then(|x| x.PlaybackStatus())
-                .is_ok_and(|x| x == Playback::Playing);
-            Ok(Some(Music {
-                title,
-                artist,
-                playing,
-                cover: artwork.clone(),
-            }))
-        })()
-        .map_err(|e: windows::core::Error| format!("GSMTC：{e}"));
-        if answer.is_err() {
-            manager = None;
+    let mut last_epoch = None;
+    let mut unresolved = None;
+    while let Ok(job) = rx.recv() {
+        let generation = match &job {
+            Job::Poll(g) | Job::Control { epoch: g, .. } => *g,
+        };
+        let active = || generation == epoch.load(Ordering::Acquire);
+        if last_epoch != Some(generation) {
+            current = None;
+            old.clear();
+            artwork.clear();
+            last_epoch = Some(generation);
         }
-        if let Err(mpsc::TrySendError::Disconnected(_)) = out.try_send(answer) {
+        // Cancel is best effort. An operation already accepted by the OS can
+        // finish later: never overlap it with a retry while still unresolved.
+        if unresolved.as_ref().is_some_and(terminal) {
+            unresolved = None;
+        }
+        let event = match job {
+            Job::Control {
+                session,
+                action,
+                deadline,
+                ..
+            } => {
+                let result = if unresolved.is_some() {
+                    Err(Failure::TimedOut)
+                } else {
+                    begin_action(
+                        current.as_ref().map(|(t, s)| (t.as_str(), s)),
+                        manager.as_ref(),
+                        &session,
+                        action,
+                        active,
+                        deadline,
+                    )
+                    .and_then(|operation| {
+                        let result = await_action(&operation, deadline, active);
+                        if !terminal(&operation) {
+                            let _ = operation.Cancel();
+                            unresolved = Some(operation);
+                        }
+                        result
+                    })
+                };
+                if result == Err(Failure::SessionChanged)
+                    && current.as_ref().is_some_and(|(token, _)| token == &session)
+                {
+                    current = None;
+                }
+                Event::Control(generation, session, result)
+            }
+            Job::Poll(_) => {
+                let answer = (|| {
+                    if !active() {
+                        return Ok(None);
+                    }
+                    let deadline = Instant::now() + POLL_TIMEOUT;
+                    if manager.is_none() {
+                        let op = Manager::RequestAsync().map_err(|_| Failure::NotConfirmed)?;
+                        manager = Some(bounded(&op, deadline)?);
+                    }
+                    let m = manager.as_ref().unwrap();
+                    let Ok(s) = m.GetCurrentSession() else {
+                        current = None;
+                        old.clear();
+                        artwork.clear();
+                        return Ok(None);
+                    };
+                    if current.as_ref().is_none_or(|(_, prev)| prev != &s) {
+                        current = random_id().ok().map(|token| (token, s.clone()));
+                        old.clear();
+                        artwork.clear();
+                    }
+                    let mut controls = current
+                        .as_ref()
+                        .and_then(|(t, _)| capabilities(&s, t.clone()));
+                    if unresolved.is_some()
+                        && let Some(caps) = &mut controls
+                    {
+                        caps.previous = false;
+                        caps.toggle = false;
+                        caps.next = false;
+                        caps.error = Some(Failure::TimedOut);
+                    }
+                    let item = s
+                        .TryGetMediaPropertiesAsync()
+                        .ok()
+                        .and_then(|op| bounded(&op, deadline).ok());
+                    let music = item.and_then(|item| -> Option<Music> {
+                        let title = item
+                            .Title()
+                            .ok()?
+                            .to_string()
+                            .chars()
+                            .take(160)
+                            .collect::<String>();
+                        let artist = item
+                            .Artist()
+                            .ok()?
+                            .to_string()
+                            .chars()
+                            .take(120)
+                            .collect::<String>();
+                        let key = format!("{title}|{artist}");
+                        if key != old {
+                            artwork = cover(&item, deadline).unwrap_or_default();
+                            old = key;
+                        }
+                        let playing = s
+                            .GetPlaybackInfo()
+                            .and_then(|x| x.PlaybackStatus())
+                            .is_ok_and(|x| x == Playback::Playing);
+                        Some(Music {
+                            title,
+                            artist,
+                            playing,
+                            cover: artwork.clone(),
+                        })
+                    });
+                    Ok(Some(Snapshot { music, controls }))
+                })()
+                .map_err(|e| match e {
+                    Failure::TimedOut => "GSMTC 查询超时".to_owned(),
+                    _ => "GSMTC 查询失败".to_owned(),
+                });
+                if answer.is_err() {
+                    manager = None;
+                    current = None;
+                }
+                Event::Sample(generation, answer)
+            }
+        };
+        if out.send(event).is_err() {
             break;
         }
     }
 }
 fn cover(
     m: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+    deadline: Instant,
 ) -> Option<Vec<u8>> {
-    let s = m.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+    let s = bounded(&m.Thumbnail().ok()?.OpenReadAsync().ok()?, deadline).ok()?;
     let n = s.Size().ok()?;
     if n == 0 || n > 2 * 1024 * 1024 {
         return None;
     }
     let r = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
-    let n = r.LoadAsync(n as u32).ok()?.get().ok()?;
+    let n = bounded(&r.LoadAsync(n as u32).ok()?, deadline).ok()?;
     let mut buf = vec![0; n as usize];
     r.ReadBytes(&mut buf).ok()?;
     let mut reader = image::ImageReader::new(Cursor::new(buf))
@@ -187,4 +515,168 @@ fn cover(
         p[3] = 255;
     }
     Some(rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Harness {
+        media: Media,
+        work: mpsc::Receiver<Job>,
+        events: mpsc::SyncSender<Event>,
+    }
+
+    fn simulated_worker() -> Harness {
+        let (write, work) = mpsc::sync_channel(1);
+        let (events, read) = mpsc::sync_channel(1);
+        let media = Media {
+            enabled: true,
+            link: Some((write, read)),
+            controls: Some(MediaControls {
+                session: "fixture-token".into(),
+                previous: true,
+                toggle: true,
+                next: false,
+                pending: false,
+                error: None,
+            }),
+            value: None,
+            status: String::new(),
+            epoch: Arc::default(),
+            poll_pending: false,
+            control_pending: false,
+        };
+        Harness {
+            media,
+            work,
+            events,
+        }
+    }
+
+    #[test]
+    fn only_current_supported_actions_enter_the_bounded_media_queue() {
+        let Harness {
+            mut media,
+            work,
+            events,
+        } = simulated_worker();
+        let mut reading = Reading::default();
+        assert!(
+            media
+                .control("wrong-token".into(), MediaAction::Previous)
+                .is_err()
+        );
+        assert!(
+            media
+                .control("fixture-token".into(), MediaAction::Next)
+                .is_err()
+        );
+        assert!(work.try_recv().is_err());
+
+        for expected in [MediaAction::Previous, MediaAction::TogglePlayPause] {
+            media.control("fixture-token".into(), expected).unwrap();
+            assert!(media.controls().unwrap().pending);
+            assert!(media.control("fixture-token".into(), expected).is_err());
+            match work.try_recv().unwrap() {
+                Job::Control {
+                    epoch: 0,
+                    session,
+                    action,
+                    deadline,
+                } => {
+                    assert_eq!(session, "fixture-token");
+                    assert_eq!(action, expected);
+                    assert!(deadline > Instant::now());
+                }
+                _ => panic!("not the current simulated request"),
+            }
+            assert!(work.try_recv().is_err());
+            events
+                .send(Event::Control(
+                    0,
+                    "fixture-token".into(),
+                    Err(Failure::NotConfirmed),
+                ))
+                .unwrap();
+            media.pump(&mut reading);
+            let caps = media.controls().unwrap();
+            assert!(!caps.pending);
+            assert_eq!(caps.error, Some(Failure::NotConfirmed));
+        }
+    }
+
+    #[test]
+    fn previous_sessions_completion_does_not_clear_new_capabilities() {
+        let Harness {
+            mut media,
+            work,
+            events,
+        } = simulated_worker();
+        // Daemon still shows token A while the worker already read token B.
+        events
+            .send(Event::Sample(
+                0,
+                Ok(Some(Snapshot {
+                    music: None,
+                    controls: Some(MediaControls {
+                        session: "replacement-token".into(),
+                        previous: true,
+                        next: true,
+                        toggle: true,
+                        pending: false,
+                        error: None,
+                    }),
+                })),
+            ))
+            .unwrap();
+        media
+            .control("fixture-token".into(), MediaAction::TogglePlayPause)
+            .unwrap();
+        let Job::Control { epoch, session, .. } = work.try_recv().unwrap() else {
+            panic!("no queued action");
+        };
+        let mut reading = Reading::default();
+        media.pump(&mut reading); // New observation B arrives before the queued A reply.
+        assert!(media.controls().unwrap().pending);
+        events
+            .send(Event::Control(epoch, session, Err(Failure::SessionChanged)))
+            .unwrap();
+        media.pump(&mut reading);
+        let caps = media.controls().unwrap();
+        assert!(!caps.pending);
+        assert_eq!(caps.session, "replacement-token");
+        assert_eq!(caps.error, None);
+        assert!(caps.previous && caps.next && caps.toggle);
+        assert!(media.control(caps.session, MediaAction::Next).is_ok());
+    }
+
+    #[test]
+    fn disabling_invalidates_queued_actions_and_ignores_late_completion() {
+        let Harness {
+            mut media,
+            work,
+            events,
+        } = simulated_worker();
+        media
+            .control("fixture-token".into(), MediaAction::Previous)
+            .unwrap();
+        let Job::Control { epoch, .. } = work.try_recv().unwrap() else {
+            panic!("no action")
+        };
+        media.request(false);
+        assert_ne!(epoch, media.epoch.load(Ordering::Acquire));
+        assert!(media.controls().is_none());
+        assert!(
+            media
+                .control("fixture-token".into(), MediaAction::Next)
+                .is_err()
+        );
+        events
+            .send(Event::Control(epoch, "fixture-token".into(), Ok(())))
+            .unwrap();
+        media.pump(&mut Reading::default());
+        assert!(media.controls().is_none());
+        assert!(work.try_recv().is_err());
+    }
 }

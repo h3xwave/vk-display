@@ -10,6 +10,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+mod instruments;
 use tiny_skia::{Paint, Pixmap, Rect, Transform};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -34,6 +35,40 @@ pub struct SensorRow {
     pub value: String,
     pub unit: String,
 }
+/// Read-only telemetry for a single identified fan. Missing channels are None.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FanReading {
+    pub id: String,
+    pub label: String,
+    pub rpm: Option<u32>,
+    pub duty_pct: Option<u8>,
+    pub temperature_c: Option<i16>,
+}
+impl FanReading {
+    pub const MAX_CHANNELS: usize = 16;
+
+    pub fn duty_percent(&self) -> Option<u8> {
+        self.duty_pct.filter(|percent| *percent <= 100)
+    }
+
+    fn valid_id(&self) -> bool {
+        !self.id.is_empty() && self.id.len() <= 96 && !self.id.chars().any(char::is_control)
+    }
+
+    fn for_status(&self) -> Self {
+        Self {
+            label: self
+                .label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(60)
+                .collect(),
+            duty_pct: self.duty_percent(),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub cpu_name: String,
@@ -50,6 +85,20 @@ pub struct Reading {
     pub ram_total: Option<u64>,
     pub up: Option<u64>,
     pub down: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fans: Vec<FanReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_watts: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_clock_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_kind: Option<String>,
     pub music: Option<Music>,
     pub hwinfo: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -65,6 +114,8 @@ pub struct Reading {
     pub clock: Option<(u8, u8, u8)>,
     #[serde(skip)]
     pub trends: [std::collections::VecDeque<Option<f32>>; 4],
+    #[serde(skip)]
+    pub network_up_trend: std::collections::VecDeque<Option<f32>>,
     #[serde(skip)]
     pub sensor_rows: Vec<SensorRow>,
 }
@@ -87,6 +138,13 @@ impl Reading {
             ram_total: self.ram_total,
             up: self.up,
             down: self.down,
+            fans: self.fan_channels().map(FanReading::for_status).collect(),
+            system_watts: self.system_watts,
+            cpu_cores: self.cpu_cores,
+            cpu_mhz: self.cpu_mhz,
+            gpu_mhz: self.gpu_mhz,
+            memory_clock_mhz: self.memory_clock_mhz,
+            memory_kind: self.memory_kind.clone(),
             music: self.music.as_ref().map(|music| Music {
                 title: music.title.clone(),
                 artist: music.artist.clone(),
@@ -101,8 +159,28 @@ impl Reading {
             media: self.media.clone(),
             clock: None,
             trends: Default::default(),
+            network_up_trend: Default::default(),
             sensor_rows: Vec::new(),
         }
+    }
+
+    fn fan_channels(&self) -> impl Iterator<Item = &FanReading> {
+        self.fans
+            .iter()
+            .filter(|f| f.valid_id())
+            .take(FanReading::MAX_CHANNELS)
+    }
+
+    pub fn selected_fan(&self, id: Option<&str>) -> Option<&FanReading> {
+        let mut matches = self
+            .fan_channels()
+            .filter(|f| id.is_none_or(|id| f.id == id));
+        let fan = matches.next()?;
+        matches.next().is_none().then_some(fan)
+    }
+
+    fn sole_fan(&self) -> Option<&FanReading> {
+        self.selected_fan(None)
     }
 
     pub fn raw(
@@ -160,6 +238,15 @@ fn rate(x: Option<u64>) -> String {
 }
 fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
     match m {
+        Metric::Fan => {
+            let fan = r.sole_fan();
+            (
+                optional(fan.and_then(|f| f.rpm), " RPM"),
+                optional(fan.and_then(FanReading::duty_percent), "% PWM"),
+                fan.and_then(FanReading::duty_percent),
+            )
+        }
+        Metric::SystemPower => (optional(r.system_watts, " W"), "整机功耗".into(), None),
         Metric::Cpu => (
             optional(r.cpu_pct, "%"),
             format!("{}  |  {}", r.cpu_name, stats(r.cpu_temp, r.cpu_watts)),
@@ -223,8 +310,14 @@ pub fn trend_slot(metric: Metric) -> Option<usize> {
         _ => None,
     }
 }
-pub fn append_trends(next: &mut Reading, old: &mut Reading) {
-    next.trends = std::mem::take(&mut old.trends);
+pub fn append_trends(next: &mut Reading, old: &Reading) {
+    // Histories are bounded. Keep the previous series intact for dirty-frame comparison.
+    next.trends.clone_from(&old.trends);
+    next.network_up_trend.clone_from(&old.network_up_trend);
+    if next.network_up_trend.len() >= 32 {
+        next.network_up_trend.pop_front();
+    }
+    next.network_up_trend.push_back(next.up.map(|n| n as f32));
     let values = [
         next.cpu_pct.map(f32::from),
         next.gpu_pct.map(f32::from),
@@ -238,16 +331,65 @@ pub fn append_trends(next: &mut Reading, old: &mut Reading) {
         series.push_back(value);
     }
 }
+#[derive(Clone, Copy)]
+enum ChartHistory {
+    Single(usize),
+    NetworkBoth,
+}
+
+fn chart_history(card: &crate::config::Card, tile: Tile) -> Option<ChartHistory> {
+    use crate::config::InstrumentShape::{Dial, Ring};
+
+    if let Some(meter) = &card.instrument {
+        return (card.metric == Metric::Network
+            && !matches!(meter.shape, Dial | Ring)
+            && tile.h >= 94)
+            .then_some(ChartHistory::NetworkBoth);
+    }
+    if card.style == CardStyle::Trend && tile.h >= 105 {
+        trend_slot(card.metric).map(ChartHistory::Single)
+    } else {
+        None
+    }
+}
+
 /// Compare formatted card data instead of provider diagnostics and hidden metrics.
 pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
-    c.cards.iter().any(|card| {
+    c.cards.iter().zip(tiles(c)).any(|(card, tile)| {
+        let new_history = match chart_history(card, tile) {
+            Some(ChartHistory::Single(slot)) => a.trends[slot] != b.trends[slot],
+            Some(ChartHistory::NetworkBoth) => {
+                a.trends[3] != b.trends[3] || a.network_up_trend != b.network_up_trend
+            }
+            None => false,
+        };
+        if new_history {
+            return true;
+        }
         let metric = card.metric;
+        if let Some(instrument) = &card.instrument {
+            return instruments::visible_changed(metric, instrument, a, b);
+        }
         value(metric, a) != value(metric, b)
-            || card.style == CardStyle::Trend
-                && trend_slot(metric).is_some_and(|i| a.trends[i] != b.trends[i])
             || metric == Metric::Music
                 && a.music.as_ref().map(|m| m.cover.as_slice())
                     != b.music.as_ref().map(|m| m.cover.as_slice())
+    })
+}
+
+/// The fan icon is animated only when explicitly enabled and measured spinning.
+pub fn has_animated_instruments(config: &Config, reading: &Reading) -> bool {
+    if !config.cards.iter().any(|card| {
+        card.instrument
+            .as_ref()
+            .is_some_and(|meter| instruments::requests_motion(card, meter, reading))
+    }) {
+        return false;
+    }
+    config.cards.iter().zip(tiles(config)).any(|(card, tile)| {
+        card.instrument
+            .as_ref()
+            .is_some_and(|meter| instruments::animates(card, meter, reading, tile))
     })
 }
 
@@ -270,11 +412,23 @@ pub fn tiles(c: &Config) -> Vec<Tile> {
         (HEIGHT as u32 - 52 - u32::from(rows.saturating_sub(1)) * 10) / u32::from(rows.max(1));
     entries
         .into_iter()
-        .map(|(y, x, s)| Tile {
-            x: TILE_GUTTER + u32::from(x) * (TILE_COLUMN + TILE_GUTTER),
-            y: 39 + u32::from(y) * (row + 10),
-            w: u32::from(s) * TILE_COLUMN + u32::from(s - 1) * TILE_GUTTER,
-            h: row,
+        .zip(&c.cards)
+        .map(|((y, x, s), card)| {
+            if let Some(p) = card.placement.filter(|p| p.valid()) {
+                Tile {
+                    x: p.x.into(),
+                    y: p.y.into(),
+                    w: p.width.into(),
+                    h: p.height.into(),
+                }
+            } else {
+                Tile {
+                    x: TILE_GUTTER + u32::from(x) * (TILE_COLUMN + TILE_GUTTER),
+                    y: 39 + u32::from(y) * (row + 10),
+                    w: u32::from(s) * TILE_COLUMN + u32::from(s - 1) * TILE_GUTTER,
+                    h: row,
+                }
+            }
         })
         .collect()
 }
@@ -369,6 +523,17 @@ impl Renderer {
     }
 
     pub fn render(&mut self, c: &Config, r: &Reading, root: &Path, frame_no: u64) -> &[u8] {
+        self.render_with_instrument_phase(c, r, root, frame_no, frame_no)
+    }
+
+    pub fn render_with_instrument_phase(
+        &mut self,
+        c: &Config,
+        r: &Reading,
+        root: &Path,
+        frame_no: u64,
+        instrument_phase: u64,
+    ) -> &[u8] {
         self.update_wallpaper(&c.background, root);
         if let Some(b) = &self.wallpaper {
             self.frame.data_mut().copy_from_slice(b.data());
@@ -414,6 +579,18 @@ impl Renderer {
         self.txt(15, 9, 0, "VK / DISPLAY", 500, main_ink);
         self.txt(790, 9, 0, "SYSTEM MONITOR", 155, sub_ink);
         for (card, b) in c.cards.iter().zip(tiles(c)) {
+            if let Some(instrument) = &card.instrument {
+                instruments::draw(
+                    self,
+                    card,
+                    instrument,
+                    b,
+                    r,
+                    (main_ink, sub_ink),
+                    instrument_phase,
+                );
+                continue;
+            }
             let style = if card.style.supports(card.metric) {
                 card.style
             } else {
@@ -523,10 +700,7 @@ impl Renderer {
                     card.progress.unwrap_or(card.accent),
                 );
             }
-            if style == CardStyle::Trend
-                && let Some(slot) = trend_slot(t)
-                && b.h >= 105
-            {
+            if let Some(ChartHistory::Single(slot)) = chart_history(card, b) {
                 draw_trend(
                     &mut self.frame,
                     b,
@@ -599,7 +773,38 @@ impl Renderer {
         self.frame.data()
     }
 
+    fn measure_readout(&mut self, style: u8, text: &str) -> f32 {
+        let buffer = match style {
+            1 => &mut self.medium,
+            2 => &mut self.big,
+            _ => &mut self.small,
+        };
+        let attr = Attrs::new()
+            .family(Family::SansSerif)
+            .weight(if style == 2 {
+                Weight::BOLD
+            } else {
+                Weight::NORMAL
+            });
+        buffer.set_wrap(&mut self.font, Wrap::None);
+        buffer.set_size(&mut self.font, None, None);
+        buffer.set_text(&mut self.font, text, &attr, Shaping::Advanced);
+        buffer.layout_runs().next().map_or(0., |r| r.line_w)
+    }
+
     fn txt(&mut self, x: u32, y: u32, s: u8, text: &str, max: u32, rgba: [u8; 4]) {
+        self.draw_text((x, y), s, text, max, rgba, false);
+    }
+
+    fn draw_text(
+        &mut self,
+        (x, y): (u32, u32),
+        s: u8,
+        text: &str,
+        max: u32,
+        rgba: [u8; 4],
+        center: bool,
+    ) {
         if rgba[3] == 0 {
             return;
         }
@@ -640,6 +845,14 @@ impl Renderer {
             }
             measured(buffer, f, &format!("{}…", &cleaned[..ends[lo]]));
         }
+        let x = if center {
+            x + buffer
+                .layout_runs()
+                .next()
+                .map_or(0, |run| ((max as f32 - run.line_w).max(0.) / 2.) as u32)
+        } else {
+            x
+        };
         let data = self.frame.data_mut();
         buffer.draw(
             f,
@@ -899,7 +1112,7 @@ mod tests {
                 cpu_pct: Some(i),
                 ..Default::default()
             };
-            append_trends(&mut next, &mut a);
+            append_trends(&mut next, &a);
             a = next;
         }
         assert_eq!(
@@ -1104,5 +1317,115 @@ mod tests {
         let a = renderer.render(&c, &r, Path::new("."), 0).to_vec();
         assert!(renderer.wallpaper_warning.is_some());
         assert_ne!(a, renderer.render(&c, &r, Path::new("."), 7));
+    }
+}
+
+#[cfg(test)]
+mod instrument_data_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_unambiguous_fan_matches_and_ipc_does_not_carry_history() {
+        let first = FanReading {
+            id: "board:fan1".into(),
+            label: "Chassis".into(),
+            rpm: Some(0),
+            ..Default::default()
+        };
+        let second = FanReading {
+            id: "board:fan2".into(),
+            label: "CPU cooler".into(),
+            duty_pct: Some(32),
+            ..Default::default()
+        };
+        let mut sample = Reading {
+            fans: vec![first.clone()],
+            up: Some(4096),
+            ..Default::default()
+        };
+        let old_json = serde_json::to_value(Reading::default()).unwrap();
+        assert!(!old_json.as_object().unwrap().contains_key("fans"));
+        assert!(
+            serde_json::from_value::<Reading>(old_json)
+                .unwrap()
+                .fans
+                .is_empty()
+        );
+        assert_eq!(sample.selected_fan(None), Some(&first));
+        sample.fans.push(second.clone());
+        assert!(sample.selected_fan(None).is_none());
+        assert_eq!(sample.selected_fan(Some("board:fan2")), Some(&second));
+        sample.fans.push(second);
+        assert!(sample.selected_fan(Some("board:fan2")).is_none());
+        append_trends(&mut sample, &Reading::default());
+        assert_eq!(
+            sample.network_up_trend.front().copied().flatten(),
+            Some(4096.)
+        );
+        assert!(sample.for_status().network_up_trend.is_empty());
+        assert_eq!(sample.for_status().fans, sample.fans);
+    }
+
+    #[test]
+    fn fan_duty_and_status_reject_invalid_values_instead_of_inventing_full_speed() {
+        for (value, expected) in [(0, Some(0)), (100, Some(100)), (101, None), (255, None)] {
+            let fan = FanReading {
+                id: "fan_1".into(),
+                label: "Fan\n".repeat(40),
+                duty_pct: Some(value),
+                ..Default::default()
+            };
+            let mut r = Reading {
+                fans: vec![fan.clone()],
+                ..Default::default()
+            };
+            assert_eq!(
+                r.selected_fan(None).and_then(FanReading::duty_percent),
+                expected
+            );
+            assert_eq!(super::value(Metric::Fan, &r).2, expected);
+            assert_eq!(r.for_status().fans[0].duty_pct, expected);
+            assert!(r.for_status().fans[0].label.chars().count() <= 60);
+            r.fans.insert(
+                0,
+                FanReading {
+                    id: "invalid\n".into(),
+                    ..Default::default()
+                },
+            );
+            assert!(r.selected_fan(None).is_some());
+            for i in 0..32 {
+                let mut fan = fan.clone();
+                fan.id = format!("fan_{i}_new");
+                r.fans.push(fan);
+            }
+            assert_eq!(r.for_status().fans.len(), FanReading::MAX_CHANNELS);
+            assert!(r.selected_fan(Some("fan_31_new")).is_none());
+        }
+    }
+
+    #[test]
+    fn absolute_cards_do_not_take_an_automatic_grid_cell() {
+        let mut c = Config::default();
+        let future_first = tiles(&c)[0];
+        c.cards[0].placement = Some(crate::config::CardPlacement {
+            x: 200,
+            y: 33,
+            width: 200,
+            height: 200,
+        });
+        assert!(c.validate().is_ok());
+        let after = tiles(&c);
+        assert_eq!(
+            after[0],
+            Tile {
+                x: 200,
+                y: 33,
+                w: 200,
+                h: 200
+            }
+        );
+        assert_eq!(after[1].x, future_first.x);
+        assert_eq!(after[1].y, future_first.y);
     }
 }

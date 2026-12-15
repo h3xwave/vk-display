@@ -1,4 +1,5 @@
 use super::*;
+use vk_core::config::{CardStyle, FanField, InstrumentShape};
 
 impl App {
     pub(super) fn step_history(&mut self, redo: bool) {
@@ -28,124 +29,176 @@ impl App {
         }
     }
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        ui.add_space(4.);
-        ui.label(eyebrow("工作区", paint));
+        workspace::rail_surface(ui, paint);
+        let footer_height = if self.online { 101. } else { 78. };
         let width = ui.available_width();
+        let height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y).max(0.);
+        ui.allocate_ui(egui::vec2(width, height), |u| {
+            egui::ScrollArea::vertical()
+                .id_salt("prototype-rail")
+                .auto_shrink([false, false])
+                .max_height(height)
+                .min_scrolled_height(0.)
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    drag: false,
+                    ..Default::default()
+                })
+                .show(u, |u| self.sidebar_content(u, paint));
+        });
+        self.sidebar_device_card(ui, paint);
+    }
+
+    fn sidebar_content(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.spacing_mut().item_spacing.y = 4.;
+        ui.add_space(3.);
+        ui.label(
+            RichText::new("工作区")
+                .color(paint.secondary)
+                .size(13.)
+                .strong(),
+        );
+        ui.add_space(3.);
+        let width = ui.available_width();
         for view in View::ALL {
             if workspace::nav(ui, view, self.view == view, width, paint).clicked() {
                 self.view = view;
             }
         }
-        ui.add_space(10.);
-        ui.separator();
         if self.view == View::Canvas && self.online {
+            ui.add_space(10.);
+            ui.separator();
+            ui.add_space(9.);
             ui.horizontal(|u| {
-                u.label(eyebrow("组件图层", paint));
+                u.label(
+                    RichText::new("组件图层")
+                        .color(paint.secondary)
+                        .size(13.)
+                        .strong(),
+                );
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    u.small(format!("{}/9", self.draft.cards.len()));
+                    paint
+                        .panel(paint.inspector, 0)
+                        .inner_margin(egui::Margin::symmetric(6, 0))
+                        .corner_radius(8)
+                        .stroke(egui::Stroke::new(1.0_f32, paint.line))
+                        .show(u, |u| {
+                            u.label(eyebrow(&format!("{} / 9", self.draft.cards.len()), paint));
+                        });
                 });
             });
+            ui.add_space(3.);
             let mut moved = None;
-            egui::ScrollArea::vertical()
-                .id_salt("layers_scroll")
-                .max_height((ui.available_height() - 135.).max(50.))
-                .show(ui, |ui| {
-                    for (i, card) in self.draft.cards.iter().enumerate() {
-                        let label = format!("{} · {} 栏", card.metric.label(), card.span);
-                        let (area, row) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 36.),
-                            egui::Sense::click_and_drag(),
-                        );
-                        row.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::SelectableLabel,
-                                true,
-                                self.active == i,
-                                &label,
-                            )
-                        });
-                        let painter = ui.painter_at(area);
-                        if self.active == i || row.hovered() {
-                            painter.rect_filled(
-                                area,
-                                8,
-                                if self.active == i {
-                                    paint.tint(paint.card)
-                                } else {
-                                    paint.control
-                                },
-                            );
-                        }
-                        if self.active == i {
-                            painter.rect_stroke(
-                                area,
-                                8,
-                                egui::Stroke::new(1.0_f32, paint.line),
-                                egui::StrokeKind::Inside,
-                            );
-                            workspace::selection_mark(&painter, area, paint);
-                        }
-                        workspace::focus_ring(ui, &row, paint, 8);
-                        let [r, g, b, _] = card.border.unwrap_or(card.accent);
-                        painter.rect_filled(
-                            egui::Rect::from_center_size(
-                                egui::pos2(area.left() + 17., area.center().y),
-                                egui::vec2(8., 8.),
-                            ),
-                            2.,
-                            Color32::from_rgb(r, g, b),
-                        );
-                        painter.text(
-                            egui::pos2(area.left() + 29., area.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            card.metric.label(),
-                            egui::FontId::proportional(14.),
-                            paint.ink,
-                        );
-                        painter.text(
-                            egui::pos2(area.right() - 9., area.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            format!("{} 栏", card.span),
-                            egui::FontId::monospace(12.),
-                            paint.muted,
-                        );
-                        if row.drag_started_by(egui::PointerButton::Primary) {
-                            egui::DragAndDrop::set_payload(
-                                ui.ctx(),
-                                CardDrag {
-                                    from: i,
-                                    cards: self.draft.cards.clone(),
-                                },
-                            );
-                            self.active = i;
-                            self.inspector = Inspector::Card;
-                        }
-                        if row.clicked() {
-                            self.active = i;
-                            self.inspector = Inspector::Card;
-                        }
-                        if let Some(payload) = row
-                            .dnd_hover_payload::<CardDrag>()
-                            .filter(|p| p.from != i && p.cards == self.draft.cards)
-                        {
-                            let color = if reordered(&self.draft.cards, payload.from, i).is_some() {
-                                paint.success
-                            } else {
-                                paint.error
-                            };
-                            ui.painter().rect_stroke(
-                                row.rect,
-                                7.,
-                                egui::Stroke::new(1.5_f32, color),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if let Some(payload) = row.dnd_release_payload::<CardDrag>() {
-                            moved = Some((payload, i));
-                        }
-                    }
+            for (i, card) in self.draft.cards.iter().enumerate() {
+                let title = layer_title(card);
+                let measure = card
+                    .placement
+                    .as_ref()
+                    .map_or_else(|| format!("{} 栏", card.span), |_| "自由".to_owned());
+                let label = format!("{title} · {measure}");
+                let (area, row) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 36.),
+                    egui::Sense::click_and_drag(),
+                );
+                row.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        self.active == i,
+                        &label,
+                    )
                 });
+                let painter = ui.painter_at(area);
+                if self.active == i || row.hovered() {
+                    let selected = self.active == i;
+                    let alpha = if selected { 30 } else { 17 };
+                    let fill = if ui.visuals().dark_mode {
+                        Color32::from_white_alpha(alpha)
+                    } else {
+                        Color32::from_black_alpha(alpha)
+                    };
+                    painter.rect_filled(area, 8, fill);
+                    if selected {
+                        workspace::selection_mark(&painter, area, paint);
+                    }
+                }
+                workspace::focus_ring(ui, &row, paint, 8);
+                for y in [-4., 0., 4.] {
+                    painter.hline(
+                        (area.left() + 12.)..=(area.left() + 20.),
+                        area.center().y + y,
+                        egui::Stroke::new(1.0_f32, paint.muted),
+                    );
+                }
+                let [r, g, b, _] = card.border.unwrap_or(card.accent);
+                painter.circle_filled(
+                    egui::pos2(area.left() + 32., area.center().y),
+                    3.6,
+                    Color32::from_rgb(r, g, b),
+                );
+                let shape_pos = egui::pos2(area.left() + 48., area.center().y);
+                if let Some(instrument) = &card.instrument {
+                    shape_glyph(&painter, shape_pos, instrument.shape, paint.blue);
+                } else {
+                    metric_glyph(&painter, shape_pos, card.metric, paint.secondary);
+                }
+                let left = area.left() + 60.;
+                let right = area.right() - 39.;
+                if right > left {
+                    let title = egui::WidgetText::from(title.as_str()).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        right - left,
+                        egui::FontId::proportional(13.),
+                    );
+                    painter.galley(
+                        egui::pos2(left, area.center().y - title.size().y / 2.),
+                        title,
+                        paint.ink,
+                    );
+                }
+                painter.text(
+                    egui::pos2(area.right() - 8., area.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    measure,
+                    egui::FontId::proportional(12.),
+                    paint.muted,
+                );
+                let row = row.on_hover_text(label);
+                if row.drag_started_by(egui::PointerButton::Primary) {
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        CardDrag {
+                            from: i,
+                            cards: self.draft.cards.clone(),
+                        },
+                    );
+                    self.active = i;
+                    self.inspector = Inspector::Card;
+                }
+                if row.clicked() {
+                    self.active = i;
+                    self.inspector = Inspector::Card;
+                }
+                if let Some(payload) = row
+                    .dnd_hover_payload::<CardDrag>()
+                    .filter(|p| p.from != i && p.cards == self.draft.cards)
+                {
+                    let color = if reordered(&self.draft.cards, payload.from, i).is_some() {
+                        paint.success
+                    } else {
+                        paint.error
+                    };
+                    ui.painter().rect_stroke(
+                        row.rect,
+                        7.,
+                        egui::Stroke::new(1.5_f32, color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(payload) = row.dnd_release_payload::<CardDrag>() {
+                    moved = Some((payload, i));
+                }
+            }
             if let Some((payload, to)) = moved
                 && move_card(&mut self.draft.cards, &payload, to)
             {
@@ -154,24 +207,41 @@ impl App {
             }
             ui.label(eyebrow("点选图层 · 拖动调整顺序", paint));
         }
+    }
+
+    fn sidebar_device_card(&mut self, ui: &mut egui::Ui, paint: Paint) {
         let w = ui.available_width();
-        let footer_height = if self.online { 116. } else { 88. };
-        ui.add_space((ui.available_height() - footer_height).max(0.));
-        paint.group(10).show(ui, |ui| {
-            ui.set_width((w - 22.).max(1.));
-            if ui.button("VK03M  /  MS9132").clicked() {
-                self.view = View::Device;
-            }
+        paint.group(9).show(ui, |u| {
+            u.set_width((w - 20.).max(1.));
+            u.spacing_mut().item_spacing.y = 4.;
             let (label, color) = self.connection(paint);
-            ui.horizontal(|u| {
+            u.horizontal(|u| {
+                let button = u.add(
+                    egui::Button::new(RichText::new("VK03M / MS9132").size(14.).strong())
+                        .frame_when_inactive(false),
+                );
+                workspace::focus_ring(u, &button, paint, 7);
+                if button.on_hover_text("打开设备与自检").clicked() {
+                    self.view = View::Device;
+                }
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    dot(u, color)
+                });
+            });
+            u.horizontal(|u| {
                 dot(u, color);
-                u.label(RichText::new(label).size(12.));
+                u.label(RichText::new(label).size(13.).strong());
             });
             if let Some(s) = self.state.as_ref().filter(|_| self.online) {
-                ui.label(eyebrow(&daemon_cpu_label(s.cpu), paint));
-                ui.label(s.working_set.map_or("工作集 --".into(), |n| {
-                    format!("工作集  {:.1} MiB", n as f64 / 1_048_576.0)
-                }));
+                u.horizontal_wrapped(|u| {
+                    u.label(eyebrow(&daemon_cpu_label(s.cpu), paint));
+                    u.label(eyebrow(
+                        &s.working_set.map_or("工作集 --".into(), |n| {
+                            format!("工作集 {:.1} MiB", n as f64 / 1_048_576.0)
+                        }),
+                        paint,
+                    ));
+                });
             }
         });
     }
@@ -185,7 +255,7 @@ impl App {
                 let save = u.add_enabled(
                     self.online && !self.draft_conflicted() && self.draft_error.is_none(),
                     egui::Button::new(RichText::new("保存").strong())
-                        .fill(paint.tint(paint.card))
+                        .fill(paint.tint(paint.control))
                         .stroke(egui::Stroke::new(1.0_f32, paint.blue)),
                 );
                 workspace::focus_ring(u, &save, paint, 7);
@@ -235,28 +305,26 @@ impl App {
         });
     }
     pub(super) fn canvas_top(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        ui.horizontal(|u| {
-            u.label(eyebrow("当前布局", paint));
-            let current = self.draft.presets.iter().find(|p| {
+        let reference = Preset::reference_themes();
+        let name = self
+            .draft
+            .presets
+            .iter()
+            .chain(reference.iter())
+            .find(|p| {
                 p.cards == self.draft.cards
                     && p.visual.as_ref().is_none_or(|v| {
                         v.background == self.draft.background && v.flip == self.draft.display.flip
                     })
-            });
-            let ref_preset = Preset::midnight_aurora();
-            let reference = ref_preset.cards == self.draft.cards
-                && ref_preset.visual.as_ref().is_some_and(|v| {
-                    v.background == self.draft.background && v.flip == self.draft.display.flip
-                });
-            let name = if reference {
-                ref_preset.name.as_str()
-            } else {
-                current.map_or("当前工作布局", |p| p.name.as_str())
-            };
-            u.add(egui::Label::new(RichText::new(name).strong()).truncate());
+            })
+            .map_or("当前工作布局", |p| p.name.as_str());
+        ui.horizontal(|u| {
+            // Lay out commands first, so an unusually long theme name cannot
+            // hide zoom or the way out of the clean view.
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                u.toggle_value(&mut self.clean, "纯净预览")
-                    .on_hover_text("隐藏辅助线与编辑面板，不改变输出");
+                let clean = u.toggle_value(&mut self.clean, "纯净预览");
+                workspace::focus_ring(u, &clean, paint, 7);
+                clean.on_hover_text("隐藏辅助线与编辑面板，不改变输出");
                 egui::ComboBox::from_id_salt("canvas_zoom")
                     .selected_text(self.zoom.label())
                     .width(94.)
@@ -265,89 +333,86 @@ impl App {
                             u.selectable_value(&mut self.zoom, zoom, zoom.label());
                         }
                     });
+                let width = u.available_width();
+                u.allocate_ui_with_layout(
+                    egui::vec2(width, 28.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |u| {
+                        if width > 154. {
+                            u.label(eyebrow("当前布局", paint));
+                        }
+                        u.add(egui::Label::new(RichText::new(name).strong()).truncate())
+                            .on_hover_text(name);
+                    },
+                );
             });
         });
     }
+
     pub(super) fn canvas_dock(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal(|u| {
             u.label(RichText::new("添加组件").strong());
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                 u.label(eyebrow(
-                    &format!(
-                        "{} / 4 行 · {} / 9 个组件",
-                        layout(&self.draft.cards).1,
-                        self.draft.cards.len()
-                    ),
+                    &format!("{} / 9 个组件", self.draft.cards.len()),
                     paint,
                 ));
             });
         });
-        let cols = if ui.available_width() < 430. { 3 } else { 4 };
-        let w =
-            (ui.available_width() - ui.spacing().item_spacing.x * (cols - 1) as f32) / cols as f32;
-        for row in Metric::ALL.chunks(cols) {
+        let available = ui.available_width();
+        let columns = canvas_dock_columns(available);
+        let gap = ui.spacing().item_spacing.x;
+        let width = (available - gap * (columns - 1) as f32) / columns as f32;
+        for row in DOCK_ENTRIES.chunks(columns) {
             ui.horizontal(|u| {
-                for &metric in row {
-                    let existing = self.draft.cards.iter().position(|c| c.metric == metric);
-                    let mut next = self.draft.cards.clone();
-                    next.push(Card::metric(metric));
-                    let can_add = self.online
-                        && (existing.is_some() || (next.len() <= 9 && layout(&next).1 <= 4));
-                    let name = match metric {
-                        Metric::Cpu => "CPU",
-                        Metric::Gpu => "GPU",
-                        Metric::Memory => "内存",
-                        Metric::Network => "网络",
-                        Metric::Music => "音乐",
-                        Metric::Clock => "时钟",
-                    };
-                    let response = u
-                        .add_enabled_ui(can_add, |u| {
-                            u.add_sized(
-                                [w.max(1.), 42.],
-                                egui::Button::new(name)
-                                    .fill(if existing.is_some() {
-                                        paint.tint(paint.card)
-                                    } else {
-                                        paint.card
-                                    })
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        if existing.is_some() {
-                                            paint.blue
-                                        } else {
-                                            paint.line
-                                        },
-                                    )),
-                            )
-                        })
+                for entry in row {
+                    let choice = entry.offer(&self.draft.cards);
+                    let enabled = self.online && choice.is_some();
+                    let existing = matches!(choice, Some(DockChoice::Select(_)));
+                    let resp = u
+                        .add_enabled_ui(enabled, |u| dock_button(u, *entry, width, existing, paint))
                         .inner;
-                    if response
-                        .on_hover_text(if existing.is_some() {
-                            "选择画布中的组件；仍可从属性区添加同类卡片"
+                    let hint = match (existing, entry.shape) {
+                        (true, _) => "定位已有组件；可在属性检查器中复制".into(),
+                        (false, Some(shape)) => format!(
+                            "添加{}的{}；可在属性检查器中调整",
+                            entry.metric.label(),
+                            shape.label(),
+                        ),
+                        (false, None) => "添加组件到画布".into(),
+                    };
+                    let resp = resp
+                        .on_hover_text(hint)
+                        .on_disabled_hover_text(if self.online {
+                            "组件或行数已达上限"
                         } else {
-                            "添加组件到画布"
-                        })
-                        .clicked()
+                            "需要连接后台"
+                        });
+                    if resp.clicked()
+                        && let Some(choice) = choice
                     {
                         self.inspector = Inspector::Card;
-                        if let Some(idx) = existing {
-                            self.active = idx;
-                        } else {
-                            self.active = self.draft.cards.len();
-                            self.draft.cards = next;
+                        match choice {
+                            DockChoice::Select(index) => self.active = index,
+                            DockChoice::Add(card) => {
+                                self.active = self.draft.cards.len();
+                                self.draft.cards.push(card);
+                            }
                         }
                     }
                 }
             });
         }
-        if self.online && !self.draft.cards.iter().any(|c| c.metric == Metric::Music) {
+        if let Some(state) = self.state.as_ref().filter(|_| self.online)
+            && let Some((text, ready)) = fan_monitoring_status(&self.draft.cards, state)
+        {
             ui.horizontal(|u| {
-                dot(u, paint.success);
-                u.label(eyebrow("未使用音乐组件 · GSMTC 休眠", paint));
+                dot(u, if ready { paint.success } else { paint.warning });
+                u.label(eyebrow(&text, paint));
             });
         }
     }
+
     pub(super) fn themes(&mut self, ui: &mut egui::Ui, paint: Paint) {
         if !self.online {
             ui.label("连接后台后即可查看或保存此配置的视觉预设。");
@@ -755,43 +820,319 @@ impl App {
         });
     }
     pub(super) fn output_bar(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        ui.horizontal(|u| {
-            let (label, color) = self.connection(paint);
-            dot(u, color);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
             let paused = self.state.as_ref().is_some_and(|s| s.paused || s.black);
             let mock = self.state.as_ref().is_some_and(|s| s.mock);
-            u.label(
-                RichText::new(if self.online && mock && !paused && color != paint.error {
-                    "模拟推流"
-                } else {
-                    label
-                })
-                .size(11.)
-                .strong(),
-            );
-            if u.available_width() > 440.
-                && let Some(state) = self.state.as_ref().filter(|_| self.online)
-            {
-                u.label(eyebrow(&frame_rates(state), paint));
-            }
-            u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                u.add_enabled_ui(self.online, |u| {
-                    if u.button(RichText::new("清黑屏").color(paint.error))
-                        .clicked()
-                    {
-                        self.send(Request::Black);
-                    }
-                    u.toggle_value(&mut self.draft.display.flip, "180° 翻转");
-                    if u.button(if paused { "恢复" } else { "暂停" }).clicked() {
-                        self.send(if paused {
-                            Request::Resume
-                        } else {
-                            Request::Pause
-                        });
-                    }
-                });
+            // Keep real output and edit controls visible before allocating the status label.
+            u.add_enabled_ui(self.online, |u| {
+                let snap = u.toggle_value(&mut self.draft.display.grid_snap, "网格吸附");
+                workspace::focus_ring(u, &snap, paint, 7);
+                snap.on_hover_text("开启后，自由放置的组件在松开鼠标时贴齐网格；不改已放置组件");
+                if u.button(RichText::new("清黑屏").color(paint.error))
+                    .clicked()
+                {
+                    self.send(Request::Black);
+                }
+                u.toggle_value(&mut self.draft.display.flip, "180° 翻转");
+                if u.button(if paused { "恢复" } else { "暂停" }).clicked() {
+                    self.send(if paused {
+                        Request::Resume
+                    } else {
+                        Request::Pause
+                    });
+                }
             });
+            let (label, color) = self.connection(paint);
+            let label = if self.online && mock && !paused && color != paint.error {
+                "模拟推流"
+            } else {
+                label
+            };
+            let width = u.available_width();
+            u.allocate_ui_with_layout(
+                egui::vec2(width, 28.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |u| {
+                    dot(u, color);
+                    u.add(egui::Label::new(RichText::new(label).size(11.).strong()).truncate());
+                    if u.available_width() > 125.
+                        && let Some(state) = self.state.as_ref().filter(|_| self.online)
+                    {
+                        u.add(egui::Label::new(eyebrow(&frame_rates(state), paint)).truncate());
+                    }
+                },
+            );
         });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DockEntry {
+    metric: Metric,
+    shape: Option<InstrumentShape>,
+    title: &'static str,
+}
+
+enum DockChoice {
+    Select(usize),
+    Add(Card),
+}
+
+const DOCK_ENTRIES: [DockEntry; 12] = [
+    DockEntry::metric(Metric::Fan, "风扇转速"),
+    DockEntry::metric(Metric::Cpu, "CPU 处理器"),
+    DockEntry::metric(Metric::Gpu, "GPU 显卡"),
+    DockEntry::metric(Metric::Memory, "内存占用"),
+    DockEntry::metric(Metric::Network, "网络流量"),
+    DockEntry::metric(Metric::SystemPower, "系统功耗"),
+    DockEntry::metric(Metric::Clock, "时钟"),
+    DockEntry::metric(Metric::Music, "音乐控制"),
+    DockEntry::instrument(Metric::Fan, InstrumentShape::Dial, "圆形表盘"),
+    DockEntry::instrument(Metric::Gpu, InstrumentShape::Capsule, "胶囊卡片"),
+    DockEntry::instrument(Metric::Memory, InstrumentShape::Ring, "环形进度"),
+    DockEntry::instrument(Metric::Network, InstrumentShape::Asymmetric, "自定义异形"),
+];
+
+impl DockEntry {
+    const fn metric(metric: Metric, title: &'static str) -> Self {
+        Self {
+            metric,
+            title,
+            shape: None,
+        }
+    }
+    const fn instrument(metric: Metric, shape: InstrumentShape, title: &'static str) -> Self {
+        Self {
+            metric,
+            title,
+            shape: Some(shape),
+        }
+    }
+    fn offer(self, cards: &[Card]) -> Option<DockChoice> {
+        if let Some(index) = cards.iter().position(|card| {
+            card.metric == self.metric
+                && self
+                    .shape
+                    .is_none_or(|shape| card.instrument.as_ref().is_some_and(|i| i.shape == shape))
+        }) {
+            return Some(DockChoice::Select(index));
+        }
+        if cards.len() >= 9 {
+            return None;
+        }
+        let mut candidate = if let Some(shape) = self
+            .shape
+            .or((self.metric == Metric::Fan).then_some(InstrumentShape::Dial))
+        {
+            Card::instrument(self.metric, shape)
+        } else {
+            Card::metric(self.metric)
+        };
+        if self.shape == Some(InstrumentShape::Asymmetric) {
+            // The shortcut starts in free placement; changing back to automatic
+            // later leaves the shape in place without implicit conversion.
+            candidate.placement = Some(vk_core::config::CardPlacement {
+                x: 504,
+                y: 194,
+                width: 412,
+                height: 140,
+            });
+        }
+        let mut next = Vec::from(cards);
+        next.push(candidate);
+        if layout(&next).1 > 4 {
+            return None;
+        }
+        next.pop().map(DockChoice::Add)
+    }
+}
+
+pub(super) fn canvas_dock_columns(available: f32) -> usize {
+    if available >= 548. {
+        4
+    } else if available >= 365. {
+        3
+    } else {
+        2
+    }
+}
+
+fn layer_title(card: &Card) -> String {
+    let metric = card.metric.label();
+    if let Some(instrument) = &card.instrument {
+        format!("{metric} · {}", instrument.shape.label())
+    } else if card.style != CardStyle::Classic {
+        format!("{metric} · {}", card.style.label())
+    } else {
+        metric.to_owned()
+    }
+}
+
+fn fan_monitoring_status(cards: &[Card], state: &State) -> Option<(String, bool)> {
+    let fans = cards.iter().filter(|card| card.metric == Metric::Fan);
+    let mut total = 0;
+    let mut reporting = 0;
+    for card in fans {
+        total += 1;
+        let instrument = card.instrument.as_ref();
+        let id = instrument.and_then(|i| i.fan_id.as_deref());
+        let field = instrument.map_or(FanField::Rpm, |i| i.fan_field);
+        let fresh = !state.sample_stale
+            && state
+                .reading
+                .selected_fan(id)
+                .is_some_and(|fan| match field {
+                    FanField::Rpm => fan.rpm.is_some(),
+                    FanField::Duty => fan.duty_pct.is_some(),
+                    FanField::Temperature => fan.temperature_c.is_some(),
+                });
+        reporting += usize::from(fresh);
+    }
+    (total > 0).then(|| {
+        if state.sample_stale {
+            ("风扇采样已过期".into(), false)
+        } else {
+            let name = if state.demo {
+                "样例风扇读数"
+            } else {
+                "风扇读数"
+            };
+            (
+                format!("{name} · {reporting}/{total} 个组件可用"),
+                reporting == total,
+            )
+        }
+    })
+}
+
+fn dock_button(
+    ui: &mut egui::Ui,
+    entry: DockEntry,
+    width: f32,
+    existing: bool,
+    paint: Paint,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(1.), 34.), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), entry.title)
+    });
+    let painter = ui.painter_at(rect);
+    let fill = if response.hovered() {
+        paint.hover
+    } else if existing {
+        paint.tint(paint.control)
+    } else {
+        paint.card
+    };
+    let stroke = if existing && ui.is_enabled() {
+        paint.blue
+    } else {
+        paint.strong
+    };
+    painter.rect_filled(rect, 8, fill);
+    painter.rect_stroke(
+        rect,
+        8,
+        egui::Stroke::new(1.0_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let ink = if ui.is_enabled() {
+        paint.ink
+    } else {
+        paint.muted
+    };
+    let label = egui::WidgetText::from(entry.title).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (width - 36.).max(1.),
+        egui::FontId::proportional(14.),
+    );
+    let x = rect.center().x - (label.size().x + 22.) / 2.;
+    let icon = egui::pos2(x + 7., rect.center().y);
+    if let Some(shape) = entry.shape {
+        shape_glyph(&painter, icon, shape, ink);
+    } else {
+        metric_glyph(&painter, icon, entry.metric, ink);
+    }
+    painter.galley(
+        egui::pos2(x + 22., rect.center().y - label.size().y / 2.),
+        label,
+        ink,
+    );
+    workspace::focus_ring(ui, &response, paint, 8);
+    response
+}
+
+fn metric_glyph(p: &egui::Painter, c: egui::Pos2, metric: Metric, ink: Color32) {
+    let stroke = egui::Stroke::new(1.2_f32, ink);
+    match metric {
+        Metric::Fan => {
+            p.circle_stroke(c, 7., stroke);
+            p.circle_filled(c, 1.25, ink);
+            for direction in [
+                egui::vec2(0., -1.),
+                egui::vec2(-0.87, 0.5),
+                egui::vec2(0.87, 0.5),
+            ] {
+                p.circle_stroke(c + direction * 3.6, 1.5, stroke);
+            }
+        }
+        Metric::SystemPower => {
+            let point = |x, y| c + egui::vec2(x, y);
+            p.add(egui::Shape::line(
+                vec![
+                    point(2., -7.),
+                    point(-4., 1.),
+                    point(1., 1.),
+                    point(-2., 7.),
+                    point(4., -1.),
+                ],
+                stroke,
+            ));
+        }
+        _ => super::canvas_stage::component_icon(p, c, metric, ink),
+    }
+}
+
+fn shape_glyph(p: &egui::Painter, c: egui::Pos2, shape: InstrumentShape, ink: Color32) {
+    let stroke = egui::Stroke::new(1.15_f32, ink);
+    let point = |x, y| c + egui::vec2(x, y);
+    match shape {
+        InstrumentShape::Dial | InstrumentShape::Ring => {
+            p.circle_stroke(c, 7., stroke);
+            if shape == InstrumentShape::Dial {
+                p.line_segment([c, point(3., -4.)], stroke);
+                p.circle_filled(c, 1.3, ink);
+            } else {
+                p.circle_stroke(c, 4.7, stroke);
+            }
+        }
+        InstrumentShape::Capsule | InstrumentShape::Rectangle => {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c, egui::vec2(15., 9.)),
+                if shape == InstrumentShape::Capsule {
+                    5
+                } else {
+                    1
+                },
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        InstrumentShape::Asymmetric => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    point(-7., -5.),
+                    point(1., -5.),
+                    point(4., -1.),
+                    point(7., -1.),
+                    point(7., 5.),
+                    point(-7., 5.),
+                ],
+                stroke,
+            ));
+        }
     }
 }
 
@@ -823,6 +1164,234 @@ fn frame_rates(state: &State) -> String {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+    fn find_painted_label(output: &egui::FullOutput, label: &str) -> egui::Rect {
+        fn in_shape(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| in_shape(shape, text)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let label_rect = in_shape(&shape.shape, label)?;
+                assert!(
+                    shape.clip_rect.expand(0.5).contains_rect(label_rect),
+                    "{label} clipped"
+                );
+                Some(label_rect)
+            })
+            .unwrap_or_else(|| panic!("{label} not drawn"))
+    }
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn component_dock_exposes_twelve_actions_and_routes_each_click_to_the_draft_only() {
+        use vk_core::config::Metric;
+        for width in [430., 720.] {
+            for (n, entry) in DOCK_ENTRIES.iter().enumerate() {
+                let ctx = egui::Context::default();
+                let paint = Paint::from(true, 0);
+                paint.apply(&ctx, true);
+                let mut fonts_with_cjk = FontDefinitions::default();
+                if let Some(font) = fonts().into_iter().find_map(|p| std::fs::read(p).ok()) {
+                    fonts_with_cjk
+                        .font_data
+                        .insert("dock-cjk".into(), FontData::from_owned(font).into());
+                    fonts_with_cjk
+                        .families
+                        .entry(FontFamily::Proportional)
+                        .or_default()
+                        .push("dock-cjk".into());
+                }
+                ctx.set_fonts(fonts_with_cjk);
+                let (tx, rx) = mpsc::sync_channel(2);
+                let (_, read) = mpsc::sync_channel(1);
+                let mut app = App::new(tx, read, Default::default(), PathBuf::new(), None);
+                let mut state = super::super::tests::state("mock-dock", 1);
+                state.mock = true;
+                state.config.cards = vec![Card::metric(if entry.metric == Metric::Cpu {
+                    Metric::Gpu
+                } else {
+                    Metric::Cpu
+                })];
+                app.apply_status(state);
+                let frame = |app: &mut App, events| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 280.),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |u| app.canvas_dock(u, paint));
+                        },
+                    )
+                };
+                let scene = frame(&mut app, vec![]);
+                if n == 0 {
+                    let labels: Vec<_> = DOCK_ENTRIES
+                        .iter()
+                        .map(|item| find_painted_label(&scene, item.title))
+                        .collect();
+                    let columns = if width >= 600. { 4 } else { 3 };
+                    for (i, row) in labels.chunks(columns).enumerate() {
+                        assert!(row.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+                        if i > 0 {
+                            assert!(row[0].top() > labels[(i - 1) * columns].bottom());
+                        }
+                    }
+                }
+                let target = find_painted_label(&scene, entry.title).center();
+                let _ = frame(&mut app, click(target));
+                assert_eq!(
+                    app.draft.cards.len(),
+                    2,
+                    "{} did not add a card",
+                    entry.title
+                );
+                let card = &app.draft.cards[app.active];
+                let expected_shape = entry.shape.or_else(|| {
+                    Card::metric(entry.metric)
+                        .instrument
+                        .map(|meter| meter.shape)
+                });
+                assert_eq!(card.metric, entry.metric);
+                assert_eq!(card.instrument.as_ref().map(|i| i.shape), expected_shape);
+                assert!(matches!(app.inspector, Inspector::Card));
+                assert!(app.draft.validate().is_ok());
+                let scene = frame(&mut app, vec![]);
+                let _ = frame(
+                    &mut app,
+                    click(find_painted_label(&scene, entry.title).center()),
+                );
+                assert_eq!(
+                    app.draft.cards.len(),
+                    2,
+                    "repeat must focus the matching card"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "component editing must not issue any device command"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dock_preserves_existing_reachability_and_obeys_core_placement_limits() {
+        let gauge = DOCK_ENTRIES[8];
+        let mut cards = vec![Card::metric(Metric::Cpu); 9];
+        assert!(gauge.offer(&cards).is_none());
+        cards[4] = Card::instrument(Metric::Fan, InstrumentShape::Dial);
+        assert!(matches!(gauge.offer(&cards), Some(DockChoice::Select(4))));
+        cards = vec![
+            Card {
+                span: 3,
+                ..Card::metric(Metric::Cpu)
+            };
+            4
+        ];
+        // A real free-position card does not consume an automatic grid row.
+        assert!(gauge.offer(&cards).is_none());
+        cards[3].placement = Some(vk_core::config::CardPlacement {
+            x: 12,
+            y: 48,
+            width: 120,
+            height: 90,
+        });
+        assert!(matches!(gauge.offer(&cards), Some(DockChoice::Add(_))));
+    }
+
+    #[test]
+    fn fan_badge_distinguishes_absent_and_stale_live_or_demo_values() {
+        let card = Card::instrument(Metric::Fan, InstrumentShape::Dial);
+        let mut state = super::super::tests::state("sample", 1);
+        let report = |state: &State| fan_monitoring_status(std::slice::from_ref(&card), state);
+        assert_eq!(
+            report(&state),
+            Some(("风扇读数 · 0/1 个组件可用".into(), false))
+        );
+        state.demo = true;
+        state.reading.fans.push(vk_core::monitor::FanReading {
+            id: "mock-0".into(),
+            rpm: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            report(&state),
+            Some(("样例风扇读数 · 1/1 个组件可用".into(), true))
+        );
+        state.sample_stale = true;
+        assert_eq!(report(&state), Some(("风扇采样已过期".into(), false)));
+    }
+
+    #[test]
+    fn grid_snap_toggle_is_reversible_and_sends_no_device_command() {
+        for width in [415., 700.] {
+            let ctx = egui::Context::default();
+            let paint = Paint::from(true, 0);
+            paint.apply(&ctx, true);
+            let (tx, rx) = mpsc::sync_channel(2);
+            let (_, read) = mpsc::sync_channel(1);
+            let mut app = App::new(tx, read, Default::default(), PathBuf::new(), None);
+            let mut state = super::super::tests::state("mock-grid", 1);
+            state.mock = true;
+            app.apply_status(state);
+            let frame = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 90.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |u| app.output_bar(u, paint));
+                    },
+                )
+            };
+            let before = Visual::of(&app.draft);
+            let out = frame(&mut app, vec![]);
+            let snap = find_painted_label(&out, "网格吸附").center();
+            assert!(!app.draft.display.grid_snap);
+            let _ = frame(&mut app, click(snap));
+            assert!(app.draft.display.grid_snap);
+            app.history
+                .record(before, &app.draft, false, Instant::now());
+            assert!(app.history.step(&mut app.draft, false));
+            assert!(!app.draft.display.grid_snap);
+            assert!(app.history.step(&mut app.draft, true));
+            assert!(app.draft.display.grid_snap);
+            let out = frame(&mut app, vec![]);
+            let _ = frame(
+                &mut app,
+                click(find_painted_label(&out, "网格吸附").center()),
+            );
+            assert!(!app.draft.display.grid_snap);
+            assert!(
+                rx.try_recv().is_err(),
+                "the local grid control must not submit device commands"
+            );
+        }
+    }
+
     #[test]
     fn workspace_toolbar_keeps_title_and_blocked_action_in_the_clip() {
         fn text_rects(

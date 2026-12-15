@@ -31,6 +31,7 @@ struct Sample {
     gpu_pct: Option<u32>,
     temperature: Option<u32>,
     power_mw: Option<u32>,
+    clock_mhz: Option<u32>,
     memory: Option<(u64, u64)>, // used, total
 }
 impl Sample {
@@ -46,6 +47,7 @@ impl Sample {
             .filter(|v| *v <= 2_000_000)
             .map(|v| ((v + 500) / 1000) as u16);
         let memory = self.memory.filter(|(u, t)| *t > 0 && u <= t);
+        let clock = self.clock_mhz.filter(|v| (1..=20_000).contains(v));
         if usage.is_none() && temp.is_none() && watts.is_none() && memory.is_none() {
             return false;
         }
@@ -53,6 +55,7 @@ impl Sample {
             ("使用率", self.gpu_pct.map(u64::from), "%"),
             ("温度", self.temperature.map(u64::from), "°C"),
             ("功耗", self.power_mw.map(u64::from), "mW"),
+            ("图形核心频率", self.clock_mhz.map(u64::from), "MHz"),
             ("已用显存", self.memory.map(|(n, _)| n), "B"),
             ("总显存", self.memory.map(|(_, n)| n), "B"),
         ] {
@@ -64,6 +67,7 @@ impl Sample {
         r.gpu_pct = usage;
         r.gpu_temp = temp;
         r.gpu_watts = watts;
+        r.gpu_mhz = clock;
         if let Some((u, t)) = memory {
             r.vram_used = Some(u);
             r.vram_total = Some(t);
@@ -100,6 +104,8 @@ mod win {
     type Name = unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int;
     type Gpu = unsafe extern "C" fn(Device, *mut Util) -> c_int;
     type Temp = unsafe extern "C" fn(Device, c_uint, *mut c_uint) -> c_int;
+    // nvmlDeviceGetClockInfo uses NVML_CLOCK_GRAPHICS = 0 (current MHz).
+    type Clock = unsafe extern "C" fn(Device, c_uint, *mut c_uint) -> c_int;
     type Power = unsafe extern "C" fn(Device, *mut c_uint) -> c_int;
     type Vram = unsafe extern "C" fn(Device, *mut Mem) -> c_int;
     #[repr(C)]
@@ -134,6 +140,7 @@ mod win {
         gpu: Option<Gpu>,
         temp: Option<Temp>,
         power: Option<Power>,
+        clock: Option<Clock>,
         vram: Option<Vram>,
     }
     impl Drop for Nvml {
@@ -222,6 +229,7 @@ mod win {
                 gpu: symbol!(c"nvmlDeviceGetUtilizationRates", Gpu),
                 temp: symbol!(c"nvmlDeviceGetTemperature", Temp),
                 power: symbol!(c"nvmlDeviceGetPowerUsage", Power),
+                clock: symbol!(c"nvmlDeviceGetClockInfo", Clock),
                 vram: symbol!(c"nvmlDeviceGetMemoryInfo", Vram),
             })
         }
@@ -282,6 +290,7 @@ mod win {
             let mut util = Util::default();
             let mut temperature = 0;
             let mut power_mw = 0;
+            let mut clock_mhz = 0;
             let mut mem = Mem::default();
             Sample {
                 name,
@@ -297,6 +306,10 @@ mod win {
                     .power
                     .filter(|f| unsafe { f(dev, &mut power_mw) } == 0)
                     .map(|_| power_mw),
+                clock_mhz: self
+                    .clock
+                    .filter(|f| unsafe { f(dev, 0, &mut clock_mhz) } == 0)
+                    .map(|_| clock_mhz),
                 memory: self
                     .vram
                     .filter(|f| unsafe { f(dev, &mut mem) } == 0)
@@ -357,10 +370,12 @@ mod tests {
                 gpu_pct: Some(134),
                 temperature: Some(48),
                 power_mw: Some(125_800),
-                memory: Some((8, 16))
+                memory: Some((8, 16)),
+                clock_mhz: Some(1750),
             }
             .apply(&mut r)
         );
+        assert_eq!(r.gpu_mhz, Some(1750));
         assert!(r.gpu_pct.is_none());
         assert_eq!(
             (r.gpu_temp, r.gpu_watts, r.vram_used, r.vram_total),
@@ -372,12 +387,14 @@ mod tests {
         let mut r = Reading::default();
         assert!(
             !Sample {
-                name: "present without metrics".into(),
+                name: "clock without qualifying metrics".into(),
+                clock_mhz: Some(1700),
                 ..Default::default()
             }
             .apply(&mut r)
         );
         assert!(r.gpu_name.is_empty());
+        assert_eq!(r.gpu_mhz, None);
     }
 
     #[test]

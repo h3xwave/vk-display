@@ -1,10 +1,14 @@
+use crate::sensors::{MULTI_PSU_NOTE, fan_label, unique};
 use serde_json::Value;
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
     time::{Duration, Instant},
 };
-use vk_core::{config::lhm_id_valid, monitor::Reading};
+use vk_core::{
+    config::lhm_id_valid,
+    monitor::{FanReading, Reading},
+};
 
 const HEADER_LIMIT: usize = 12 * 1024;
 const BODY_LIMIT: usize = 512 * 1024;
@@ -108,6 +112,7 @@ struct Gpu {
     name: String,
     load: Option<u8>,
     temperature: Option<i16>,
+    clock_mhz: Option<u32>,
     power: Option<(u8, u16)>,
     used: Option<u64>,
     total: Option<u64>,
@@ -126,6 +131,9 @@ impl Gpu {
             }
             ("Temperature", "GPU Core") if (-80.0..=160.0).contains(&v) => {
                 self.temperature.get_or_insert(v.round() as i16);
+            }
+            ("Clock", "GPU Core") if (1. ..=20_000.).contains(&v) => {
+                self.clock_mhz.get_or_insert(v.round() as u32);
             }
             ("Power", _) if (0.0..=3000.0).contains(&v) => {
                 let priority = match name {
@@ -165,6 +173,7 @@ impl Gpu {
         reading.gpu_name = self.name;
         reading.gpu_pct = self.load;
         reading.gpu_temp = self.temperature;
+        reading.gpu_mhz = self.clock_mhz;
         reading.gpu_watts = self.power.map(|(_, value)| value);
         reading.vram_used = used;
         reading.vram_total = self.total;
@@ -182,7 +191,7 @@ fn belongs_to(sensor: &Value, id: &str) -> bool {
         .is_some_and(|s| s.strip_prefix(id).is_some_and(|tail| tail.starts_with('/')))
 }
 
-fn for_sensors(node: &Value, id: &str, mut visit: impl FnMut(&Value)) {
+fn for_sensors<'a>(node: &'a Value, id: &str, mut visit: impl FnMut(&'a Value)) {
     let mut stack: Vec<_> = children(node).collect();
     while let Some(sensor) = stack.pop() {
         if sensor.get("HardwareId").is_some() {
@@ -230,6 +239,8 @@ fn write_raw(reading: &mut Reading, id: &str, node: &Value) {
             "Power" => "W",
             "Load" => "%",
             "Fan" => "RPM",
+            "Control" => "%",
+            "Clock" => "MHz",
             _ => kind,
         };
         reading.raw(
@@ -347,10 +358,126 @@ fn apply_gpu(tree: &Value, wanted: &str, reading: &mut Reading) -> String {
     }
 }
 
-fn apply_body_with_gpu(
+fn lhm_number(sensor: &Value, metric: &str, min: f64, max: f64) -> Option<f64> {
+    (sensor["Type"].as_str()? == metric)
+        .then(|| sensor["RawValue"].as_f64())
+        .flatten()
+        .filter(|v| (min..=max).contains(v))
+}
+
+fn psu_input(sensor: &Value) -> Option<f64> {
+    // "Total watts"/rail sums can be DC output, not metered PSU input.
+    (sensor["Text"].as_str()? == "Total Input Power")
+        .then(|| lhm_number(sensor, "Power", 0., 6000.))
+        .flatten()
+}
+
+fn read_aux(tree: &Value, allow_power: bool, reading: &mut Reading) -> bool {
+    let mut hardware = vec![tree];
+    let mut groups = Vec::new();
+    while let Some(node) = hardware.pop() {
+        hardware.extend(children(node));
+        if let Some(id) = node["HardwareId"].as_str() {
+            groups.push((id, node));
+        }
+    }
+    let psus = groups
+        .iter()
+        .copied()
+        .filter(|(id, _)| id.starts_with("/psu/"));
+    let mut ids = psus.clone().map(|(id, _)| id);
+    let multiple_psus = ids.next().is_some_and(|first| ids.any(|id| id != first));
+    if multiple_psus {
+        reading.system_watts = None;
+    }
+    if multiple_psus || !allow_power {
+        // A single input meter isn't a system total. Its raw reading remains useful.
+        for (id, node) in psus {
+            for_sensors(node, id, |sensor| {
+                if psu_input(sensor).is_some() {
+                    write_raw(reading, id, sensor);
+                }
+            });
+        }
+    } else if reading.system_watts.is_none()
+        && let Some((id, node)) = unique(psus)
+    {
+        let mut meters = Vec::new();
+        for_sensors(node, id, |v| meters.extend(psu_input(v)));
+        if let Some(w) = unique(meters.into_iter()) {
+            reading.system_watts = Some(w.round() as u16);
+            reading.raw("LHM 电源实测", id, "电源输入功耗", w, "W");
+        }
+    }
+    if !reading.fans.is_empty() {
+        return multiple_psus;
+    }
+
+    let mut candidates = std::collections::BTreeMap::new();
+    for (id, node) in &groups {
+        for_sensors(node, id, |v| {
+            if let Some(sensor) = v["SensorId"].as_str().filter(|s| {
+                // Full selected ID, including 'lhm:', must fit the core 96-byte limit.
+                s.len() + "lhm:".len() <= 96
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"/_-".contains(&c))
+            }) && let Some(rpm) = lhm_number(v, "Fan", 0., 65_535.)
+                && let Some(label) = v["Text"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                candidates
+                    .entry(sensor)
+                    .and_modify(|item| *item = None)
+                    .or_insert(Some((*id, *node, label, rpm)));
+            }
+        });
+    }
+    for (sensor, entry) in candidates
+        .into_iter()
+        .filter_map(|(id, v)| v.map(|v| (id, v)))
+        .take(16)
+    {
+        let (id, node, label, rpm) = entry;
+        let mut matching_fans = 0;
+        let mut pwm = Vec::new();
+        let mut temp = Vec::new();
+        let explicit_temp = format!("{label} Temperature");
+        for_sensors(node, id, |v| {
+            let name = v["Text"].as_str();
+            if name == Some(label) {
+                matching_fans += usize::from(lhm_number(v, "Fan", 0., 65_535.).is_some());
+                pwm.extend(lhm_number(v, "Control", 0., 100.));
+            }
+            if name == Some(explicit_temp.as_str()) {
+                temp.extend(lhm_number(v, "Temperature", -30., 150.));
+            }
+        });
+        let sensor_id = format!("lhm:{sensor}");
+        let device = node["Text"]
+            .as_str()
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or(id);
+        reading.fans.push(FanReading {
+            label: fan_label("LHM", device, label, &sensor_id),
+            id: sensor_id,
+            rpm: Some(rpm.round() as u32),
+            duty_pct: (matching_fans == 1)
+                .then(|| unique(pwm.into_iter()))
+                .flatten()
+                .map(|n| n.round() as u8),
+            temperature_c: (matching_fans == 1)
+                .then(|| unique(temp.into_iter()))
+                .flatten()
+                .map(|n| n.round() as i16),
+        });
+    }
+    multiple_psus
+}
+
+pub(crate) fn apply_body_with_sources(
     body: &[u8],
     wanted: &str,
     allow_gpu: bool,
+    allow_power: bool,
     reading: &mut Reading,
 ) -> String {
     if body.len() > BODY_LIMIT {
@@ -358,6 +485,11 @@ fn apply_body_with_gpu(
     }
     let Ok(tree) = serde_json::from_slice::<Value>(body) else {
         return "LHM JSON 无效".into();
+    };
+    let power = if read_aux(&tree, allow_power, reading) {
+        MULTI_PSU_NOTE
+    } else {
+        ""
     };
     let cpu = if needs_cpu(reading) {
         apply_cpu(&tree, reading)
@@ -371,16 +503,25 @@ fn apply_body_with_gpu(
     } else {
         "GPU 保留高优先级来源".into()
     };
-    format!("{cpu}；{gpu}")
+    format!("{cpu}；{gpu}{power}")
 }
 
 #[cfg(test)]
 fn apply_body(body: &[u8], wanted: &str, reading: &mut Reading) -> String {
-    apply_body_with_gpu(body, wanted, true, reading)
+    apply_body_with_sources(body, wanted, true, true, reading)
 }
 
-pub fn fetch_into(port: u16, wanted: &str, allow_gpu: bool, reading: &mut Reading) -> String {
-    if !needs_cpu(reading) {
+pub fn fetch_into(
+    port: u16,
+    wanted: &str,
+    allow_gpu: bool,
+    allow_power: bool,
+    reading: &mut Reading,
+) -> String {
+    if !needs_cpu(reading)
+        && (((!allow_power || reading.system_watts.is_some()) && !reading.fans.is_empty())
+            || port == 0)
+    {
         if !allow_gpu {
             return "CPU 保留高优先级来源；GPU 归属不明确，未切换到 LHM".into();
         }
@@ -389,7 +530,7 @@ pub fn fetch_into(port: u16, wanted: &str, allow_gpu: bool, reading: &mut Readin
         }
     }
     match fetch(port) {
-        Ok(body) => apply_body_with_gpu(&body, wanted, allow_gpu, reading),
+        Ok(body) => apply_body_with_sources(&body, wanted, allow_gpu, allow_power, reading),
         Err(e) => format!("LHM 本机读取失败：{e}"),
     }
 }
@@ -416,6 +557,7 @@ mod tests {
             {"HardwareId":"/gpu-amd/0","Text":"AMD fixture","Children":[{"Children":[
                 sensor("/gpu-amd/0/load/0", "Load", "GPU Core", json!(52.0)),
                 sensor("/gpu-amd/0/temperature/0", "Temperature", "GPU Core", json!(63.0)),
+                sensor("/gpu-amd/0/clock/0", "Clock", "GPU Core", json!(1712.0)),
                 sensor("/gpu-amd/0/power/0", "Power", "GPU Package", json!(110.0)),
                 sensor("/gpu-amd/0/power/1", "Power", "GPU Board Power", json!(148.0)),
                 sensor("/gpu-amd/0/data/0", "Data", "GPU Memory Used", json!(3u64 << 30)),
@@ -433,9 +575,112 @@ mod tests {
     }
 
     #[test]
+    fn selected_fan_is_read_only_and_only_direct_power_is_used() {
+        let tree = json!({"Children": [
+            {"HardwareId":"/cooler/a/0","Children":[
+                sensor("/cooler/a/0/fan/0", "Fan", "Fan #1", json!(1234)),
+                sensor("/cooler/a/0/control/0", "Control", "Fan #1", json!(52)),
+                sensor("/cooler/a/0/temp/0", "Temperature", "Board temp", json!(88)),
+                sensor("/cooler/a/0/temp/1", "Temperature", "Fan #1 Temperature", json!(42))
+            ]},
+            {"HardwareId":"/cooler/a/1","Children":[
+                sensor("/cooler/a/1/control/0", "Control", "Fan #1", json!(99))
+            ]},
+            {"HardwareId":"/psu/corsair/0","Children":[
+                sensor("/psu/corsair/0/power/0", "Power", "Total Output", json!(350)),
+                sensor("/psu/corsair/0/power/1", "Power", "Total Input Power", json!(145.5))
+            ]}
+        ]});
+        let mut reading = Reading::default();
+        apply_body_with_sources(
+            &serde_json::to_vec(&tree).unwrap(),
+            "",
+            true,
+            true,
+            &mut reading,
+        );
+        assert_eq!(reading.fans.len(), 1);
+        let fan = &reading.fans[0];
+        assert_eq!(fan.id, "lhm:/cooler/a/0/fan/0");
+        assert_eq!(
+            (fan.rpm, fan.duty_pct, fan.temperature_c),
+            (Some(1234), Some(52), Some(42))
+        );
+        assert_eq!(reading.system_watts, Some(146));
+
+        let without_direct = json!({"HardwareId":"/psu/corsair/0","Children":[
+            sensor("/psu/corsair/0/power/0", "Power", "Total Output", json!(350)),
+            sensor("/psu/corsair/0/power/1", "Power", "Total watts", json!(145.5))
+        ]});
+        let mut reading = Reading {
+            cpu_watts: Some(80),
+            gpu_watts: Some(145),
+            ..Reading::default()
+        };
+        read_aux(&without_direct, true, &mut reading);
+        assert!(reading.system_watts.is_none());
+    }
+
+    #[test]
+    fn repeated_psu_id_is_not_evidence_of_a_second_unit() {
+        let tree = json!({"Children":[
+            {"HardwareId":"/psu/example/0"},
+            {"HardwareId":"/psu/example/0"}
+        ]});
+        let mut reading = Reading {
+            system_watts: Some(130),
+            ..Reading::default()
+        };
+        let status = apply_body(&serde_json::to_vec(&tree).unwrap(), "", &mut reading);
+        assert!(!status.contains(MULTI_PSU_NOTE));
+        assert_eq!(reading.system_watts, Some(130));
+    }
+
+    #[test]
+    fn fan_ids_fit_saved_configuration_and_same_names_stay_distinct() {
+        let tail = "/fan/0";
+        let at_limit = format!("/{}{}", "x".repeat(91 - tail.len()), tail);
+        let above_limit = format!("/y{}", &at_limit[1..]);
+        assert_eq!(at_limit.len(), 92);
+        let device_a = at_limit.strip_suffix(tail).unwrap();
+        let device_b = above_limit.strip_suffix(tail).unwrap();
+        let tree = json!({"Children":[
+            {"HardwareId":device_a,"Text":"Duplicate mainboard","Children":[
+                sensor(&at_limit, "Fan", "Fan #1", json!(42))
+            ]},
+            {"HardwareId":device_b,"Text":"Duplicate mainboard","Children":[
+                sensor(&above_limit, "Fan", "Fan #1", json!(55))
+            ]},
+            {"HardwareId":"/board/2","Text":"Duplicate mainboard","Children":[
+                sensor("/board/2/fan/0", "Fan", "Fan #1", json!(61))
+            ]}
+        ]});
+        let mut r = Reading::default();
+        read_aux(&tree, true, &mut r);
+        assert_eq!(r.fans.len(), 2);
+        assert!(r.fans.iter().any(|fan| fan.id.len() == 96));
+        assert!(r.fans.iter().all(|fan| fan.id.len() <= 96
+            && fan.label.chars().count() <= 60
+            && fan.label.contains("LHM")
+            && fan.label.contains("Fan #1")));
+        assert_ne!(r.fans[0].label, r.fans[1].label);
+        let preferred = FanReading {
+            id: "hwinfo:one".into(),
+            ..Default::default()
+        };
+        r.fans = vec![preferred.clone()];
+        read_aux(&tree, true, &mut r);
+        assert_eq!(
+            r.fans,
+            vec![preferred],
+            "do not silently replace the higher-priority list"
+        );
+    }
+
+    #[test]
     fn ambiguous_gpu_cannot_be_replaced_by_lhm_while_cpu_can_be_sampled() {
         let mut r = Reading::default();
-        let status = apply_body_with_gpu(&fixture(), "/gpu-amd/0", false, &mut r);
+        let status = apply_body_with_sources(&fixture(), "/gpu-amd/0", false, true, &mut r);
         assert!(status.contains("GPU 归属不明确"));
         assert!(r.gpu_name.is_empty());
         assert_eq!(r.cpu_temp, Some(61));
@@ -453,6 +698,7 @@ mod tests {
             (Some(52), Some(63), Some(148))
         );
         assert_eq!((r.vram_used, r.vram_total), (Some(3 << 30), Some(12 << 30)));
+        assert_eq!(r.gpu_mhz, Some(1712));
         let mut r = Reading::default();
         assert!(apply_body(&body, "/gpu-nvidia/0", &mut r).contains("LHM GPU"));
         assert_eq!((r.gpu_pct, r.gpu_temp, r.gpu_watts), (Some(16), None, None));
@@ -542,11 +788,11 @@ mod tests {
             stream.write_all(&body).unwrap();
         });
         let mut reading = Reading::default();
-        assert!(fetch_into(port, "/gpu-amd/0", true, &mut reading).contains("LHM GPU"));
+        assert!(fetch_into(port, "/gpu-amd/0", true, true, &mut reading).contains("LHM GPU"));
         assert_eq!(reading.gpu_temp, Some(63));
         assert_eq!((reading.cpu_temp, reading.cpu_watts), (Some(61), Some(82)));
         server.join().unwrap();
-        assert!(fetch_into(0, "/gpu-nvidia/0", true, &mut reading).contains("更高优先级"));
+        assert!(fetch_into(0, "/gpu-nvidia/0", true, true, &mut reading).contains("更高优先级"));
         assert_eq!(reading.gpu_name, "AMD fixture");
         assert_eq!(reading.gpu_temp, Some(63));
     }
