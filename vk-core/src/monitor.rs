@@ -482,6 +482,7 @@ pub struct Renderer {
     small: Buffer,
     medium: Buffer,
     big: Buffer,
+    readout_digit_step: [Option<f32>; 3],
     pub wallpaper_warning: Option<String>,
 }
 impl Renderer {
@@ -497,6 +498,7 @@ impl Renderer {
             small: Buffer::new(&mut font, Metrics::new(14., 19.)),
             medium: Buffer::new(&mut font, Metrics::new(19., 24.)),
             big: Buffer::new(&mut font, Metrics::new(32., 40.)),
+            readout_digit_step: [None; 3],
             font,
             wallpaper_warning: None,
         }
@@ -917,34 +919,42 @@ impl Renderer {
         } else {
             x
         };
-        let data = self.frame.data_mut();
         buffer.draw(
             f,
             &mut self.swash,
             Color::rgb(rgba[0], rgba[1], rgba[2]),
-            |px, py, w, h, color| {
-                for dy in 0..h as i32 {
-                    for dx in 0..w as i32 {
-                        let (sx, sy) = (px + dx, py + dy);
-                        if sx < 0 || sy < 0 || sx >= max as i32 {
-                            continue;
-                        }
-                        let (a, b) = (x + sx as u32, y + sy as u32);
-                        if a < WIDTH as u32 && b < HEIGHT as u32 {
-                            let i = (b as usize * WIDTH + a as usize) * 4;
-                            let aa = u16::from(color.a()) * u16::from(rgba[3]) / 255;
-                            for (p, c) in
-                                data[i..i + 3]
-                                    .iter_mut()
-                                    .zip([color.r(), color.g(), color.b()])
-                            {
-                                *p = ((u16::from(c) * aa + u16::from(*p) * (255 - aa)) / 255) as u8;
-                            }
-                        }
+            text_pixels(&mut self.frame, (x, y), max, rgba),
+        );
+    }
+}
+
+fn text_pixels(
+    frame: &mut Pixmap,
+    (x, y): (u32, u32),
+    max: u32,
+    rgba: [u8; 4],
+) -> impl FnMut(i32, i32, u32, u32, Color) + '_ {
+    let data = frame.data_mut();
+    move |px, py, w, h, color| {
+        for dy in 0..h as i32 {
+            for dx in 0..w as i32 {
+                let (sx, sy) = (px + dx, py + dy);
+                if sx < 0 || sy < 0 || sx >= max as i32 {
+                    continue;
+                }
+                let (a, b) = (x + sx as u32, y + sy as u32);
+                if a < WIDTH as u32 && b < HEIGHT as u32 {
+                    let i = (b as usize * WIDTH + a as usize) * 4;
+                    let aa = u16::from(color.a()) * u16::from(rgba[3]) / 255;
+                    for (p, c) in data[i..i + 3]
+                        .iter_mut()
+                        .zip([color.r(), color.g(), color.b()])
+                    {
+                        *p = ((u16::from(c) * aa + u16::from(*p) * (255 - aa)) / 255) as u8;
                     }
                 }
-            },
-        );
+            }
+        }
     }
 }
 impl Default for Renderer {

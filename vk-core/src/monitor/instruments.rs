@@ -1,9 +1,12 @@
+mod tabular;
+
 use super::{FanReading, Reading, Renderer, Tile, optional, ratio, stats, value};
 use crate::config::{Card, DialArc, FanField, Instrument, InstrumentShape, Metric};
 use std::{
     collections::VecDeque,
     f32::consts::{FRAC_PI_2, TAU},
 };
+use tabular::Readout;
 use tiny_skia::{FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 type Ink = [u8; 4];
@@ -433,19 +436,55 @@ fn rectangular_readout(metric: Metric, info: &ViewData, r: &Reading, width: u32)
     }
 }
 
+fn beneath_shoulder(b: Tile) -> u32 {
+    28.max((((b.h - 2) as f32 * 0.20).min(45.)).ceil() as u32 + 5)
+}
+
+fn asymmetric_network_readout(
+    renderer: &mut Renderer,
+    b: Tile,
+    bytes: Option<u64>,
+    legacy: &str,
+    shoulder: (u32, u32),
+) -> ((u32, u32, u32), Readout) {
+    let (inset, cap) = shoulder;
+    // Respect the shoulder when the full legacy reading fits. If that
+    // column is too narrow, put the compact reading in the body instead.
+    // Width, not a different card-size cutoff, decides whether units fit.
+    let size = if b.h >= 104 { 2 } else { 1 };
+    let line =
+        Readout::new(renderer, Metric::Network, size, legacy.to_owned()).fit(renderer, cap, false);
+    if line.width <= cap as f32 {
+        return ((inset, 28, cap), line);
+    }
+    let pad = 5;
+    let full = b.w - 2 * pad;
+    let line = Readout::compact_network(renderer, bytes, full);
+    ((pad, beneath_shoulder(b), full), line)
+}
+
 fn non_radial_number_area(
     b: Tile,
     shape: InstrumentShape,
     metric: Metric,
     cap: u32,
     inset: u32,
-) -> (u32, u32) {
-    if shape == InstrumentShape::Asymmetric && metric == Metric::Memory && b.w < 140 {
-        // A narrow memory readout can use the full body width just below the notch.
-        let shoulder_bottom = (((b.h - 2) as f32 * 0.20).min(45.)).ceil() as u32 + 5;
-        (28.max(shoulder_bottom), b.w.saturating_sub(inset + 12))
+) -> (u32, u32, u32) {
+    // Main values in narrow cards can use the body below the shoulder. In
+    // particular a 96 px capsule needs more than the title's inset for RPM.
+    if b.w < 140 && !matches!(metric, Metric::Music | Metric::Clock) {
+        let top = if shape == InstrumentShape::Asymmetric {
+            beneath_shoulder(b)
+        } else {
+            28
+        };
+        let pad = match metric {
+            Metric::Network | Metric::Fan => 5,
+            _ => 12,
+        };
+        (pad, top, b.w - 2 * pad)
     } else {
-        (28, cap)
+        (inset, 28, cap)
     }
 }
 
@@ -456,23 +495,33 @@ fn fit_rectangular_readout(
     reading: &Reading,
     b: Tile,
     cap: u32,
-) -> (String, u8, bool) {
-    let mut size = if b.w < 140 {
+) -> (Readout, bool) {
+    if card.metric == Metric::Network && b.w < 140 {
+        return (Readout::compact_network(renderer, reading.down, cap), false);
+    }
+    let size = if b.w < 140 {
         0
     } else if b.h >= 104 {
         2
     } else {
         1
     };
-    let mut text = rectangular_readout(card.metric, info, reading, b.w);
-    if card.metric == Metric::Memory && renderer.measure_readout(size, &text) > cap as f32 {
-        text = rectangular_readout(card.metric, info, reading, 0);
+    let mut line = Readout::new(
+        renderer,
+        card.metric,
+        size,
+        rectangular_readout(card.metric, info, reading, b.w),
+    );
+    if card.metric == Metric::Memory && b.w >= 140 && line.width > cap as f32 {
+        line = Readout::new(
+            renderer,
+            card.metric,
+            size,
+            rectangular_readout(card.metric, info, reading, 0),
+        );
     }
-    while size > 0 && renderer.measure_readout(size, &text) > cap as f32 {
-        size -= 1;
-    }
-    let used_only = card.metric == Metric::Memory && text != info.number;
-    (text, size, used_only)
+    let used_only = card.metric == Metric::Memory && line.text != info.number;
+    (line, used_only)
 }
 
 fn non_radial_detail_rows(height: u32, show_details: bool) -> (Option<u32>, Option<u32>) {
@@ -643,10 +692,9 @@ pub(super) fn draw(
             if let Some(unit) = unit
                 && b.w < 140
             {
-                renderer.draw_text(
+                Readout::new(renderer, card.metric, 0, info.number).draw(
+                    renderer,
                     (b.x + 6, (center.1 - 12.) as u32),
-                    0,
-                    &info.number,
                     b.w - 12,
                     main,
                     true,
@@ -671,21 +719,35 @@ pub(super) fn draw(
                     },
                 );
                 let number_position = center.1 + if has_icon { 2. } else { -9. };
-                let width = b.w - 16;
-                let size = if wide { 2 } else { 1 };
-                let size = if clock {
-                    renderer.clock_text_size(&number, width, size)
+                if clock {
+                    let width = b.w - 16;
+                    let size = if wide { 2 } else { 1 };
+                    let size = renderer.clock_text_size(&number, width, size);
+                    renderer.draw_text(
+                        (b.x + 8, number_position as u32),
+                        size,
+                        &number,
+                        width,
+                        main,
+                        true,
+                    );
                 } else {
-                    size
-                };
-                renderer.draw_text(
-                    (b.x + 8, number_position as u32),
-                    size,
-                    &number,
-                    width,
-                    main,
-                    true,
-                );
+                    let (inset, line) = if card.metric == Metric::Network && b.w < 140 {
+                        (5, Readout::compact_network(renderer, r.down, b.w - 10))
+                    } else {
+                        (
+                            8,
+                            Readout::new(renderer, card.metric, if wide { 2 } else { 1 }, number),
+                        )
+                    };
+                    line.draw(
+                        renderer,
+                        (b.x + inset, number_position as u32),
+                        b.w - 2 * inset,
+                        main,
+                        true,
+                    );
+                }
             }
             if let Some(y) = layout.detail {
                 let width = b.w - 16;
@@ -743,17 +805,22 @@ pub(super) fn draw(
                 }
                 return;
             }
-            let (number_y, number_width) =
-                non_radial_number_area(b, shape, card.metric, cap, inset);
-            let (number, size, used_only) =
-                fit_rectangular_readout(renderer, card, &info, r, b, number_width);
-            renderer.txt(
-                b.x + inset,
-                b.y + number_y,
-                size,
-                &number,
+            let ((number_x, number_y, number_width), (number, used_only)) =
+                if shape == InstrumentShape::Asymmetric && card.metric == Metric::Network {
+                    let (area, line) =
+                        asymmetric_network_readout(renderer, b, r.down, &info.number, (inset, cap));
+                    (area, (line, false))
+                } else {
+                    let area = non_radial_number_area(b, shape, card.metric, cap, inset);
+                    let line = fit_rectangular_readout(renderer, card, &info, r, b, area.2);
+                    (area, line)
+                };
+            number.draw(
+                renderer,
+                (b.x + number_x, b.y + number_y),
                 number_width,
                 main,
+                false,
             );
             let (first, second) = non_radial_detail_rows(b.h, card.show_details);
             let detail_width =
@@ -1255,18 +1322,110 @@ mod tests {
                 width
             }) - 23
                 - (inset - 12);
-            let (y, cap) = non_radial_number_area(tile, shape, card.metric, earlier_cap, inset);
+            let (_, y, cap) = non_radial_number_area(tile, shape, card.metric, earlier_cap, inset);
             let data = data(card.metric, card.instrument.as_ref().unwrap(), &sample);
-            let (value, size, shortens) =
+            let (value, shortens) =
                 fit_rectangular_readout(&mut renderer, &card, &data, &sample, tile, cap);
-            assert_eq!(value, "9.0 GiB");
+            let value = value.fit(&mut renderer, cap, false);
+            assert_eq!(value.text, "9.0 GiB");
             assert!(shortens);
             assert!(
-                renderer.measure_readout(size, &value) <= cap as f32,
-                "{shape:?} {width}x{height} cap {cap} '{value}'"
+                value.width > 0. && value.width <= cap as f32,
+                "{shape:?} {width}x{height} cap {cap} '{}'",
+                value.text
             );
             if shape == InstrumentShape::Asymmetric {
                 assert!(y as f32 > ((height - 2) as f32 * 0.20).min(45.));
+            }
+        }
+    }
+
+    #[test]
+    fn widening_asymmetric_network_keeps_its_unit_and_the_original_style_when_it_fits() {
+        use crate::config::{CardPlacement, Config, Effect};
+        use std::path::Path;
+
+        let root = Path::new(".");
+        let ink = [221, 36, 84, 241];
+        let mut renderer = Renderer::new();
+        let mut c = Config::default();
+        c.background.effect = Effect::Off;
+        c.cards = vec![Card::instrument(
+            Metric::Network,
+            InstrumentShape::Asymmetric,
+        )];
+        for light in [false, true] {
+            c.background.light_lcd = light;
+            for (down, compact_suffix) in [
+                (125_000_000, "MiB/s"),
+                (1_250_000_000, "GiB/s"),
+                (3_125_000_000, "GiB/s"),
+            ] {
+                let r = Reading {
+                    down: Some(down),
+                    up: Some(1_750_000),
+                    ..Default::default()
+                };
+                let legacy = value(Metric::Network, &r).0;
+                for height in [105, 260] {
+                    for width in [139, 140, 170, 192, 239, 444] {
+                        c.cards[0].placement = Some(CardPlacement {
+                            x: 20,
+                            y: 35,
+                            width,
+                            height,
+                        });
+                        let b = Tile {
+                            x: 20,
+                            y: 35,
+                            w: width.into(),
+                            h: height.into(),
+                        };
+                        let shoulder = b.w * 55 / 100 - 23;
+                        let ((x, y, cap), line) = asymmetric_network_readout(
+                            &mut renderer,
+                            b,
+                            r.down,
+                            &legacy,
+                            (12, shoulder),
+                        );
+                        assert!(
+                            line.width > 0. && line.width <= cap as f32,
+                            "{width}×{height} @ {down}: '{}' is {}px in {cap}px",
+                            line.text,
+                            line.width,
+                        );
+                        assert!(line.text.starts_with("↓"));
+                        if x == 12 {
+                            assert_eq!((y, cap), (28, shoulder));
+                            assert_eq!(line.text.replace(' ', ""), legacy.replace(' ', ""));
+                        } else {
+                            assert_eq!((x, y, cap), (5, beneath_shoulder(b), b.w - 10));
+                            assert!(line.text.ends_with(compact_suffix), "{}", line.text);
+                            assert!(
+                                width < 444,
+                                "the known wide card must keep its normal formatting"
+                            );
+                        }
+                        if height > 105 {
+                            // Check the deeper notch without duplicating every
+                            // foreground composite covered by the short cards.
+                            continue;
+                        }
+                        c.cards[0].highlight = Some(ink);
+                        let frame = renderer.render(&c, &r, root, 0).to_vec();
+                        c.cards[0].highlight = Some([0; 4]);
+                        renderer.render(&c, &r, root, 0);
+                        assert!(renderer.frame.data() != frame);
+                        // Compare the renderer's real clipped composite with
+                        // the chosen line redrawn with full body space.
+                        line.draw(&mut renderer, (b.x + x, b.y + y), b.w - x, ink, false);
+                        assert!(
+                            renderer.frame.data() == frame,
+                            "{width}×{height} @ {down}: device-size frame clipped a unit",
+                        );
+                    }
+                }
             }
         }
     }
