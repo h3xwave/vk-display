@@ -18,6 +18,7 @@ pub fn valid_build_commit(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|v| v.is_ascii_hexdigit())
 }
 
+pub mod background_gradient;
 pub mod countdown;
 pub mod touch_sim;
 
