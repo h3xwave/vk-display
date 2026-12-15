@@ -13,6 +13,7 @@ struct Canvas {
     ctx: Context,
     app: App,
     jobs: mpsc::Receiver<Job>,
+    backend: mpsc::SyncSender<Output>,
     window: Vec2,
     screen: Rect,
     clip: Rect,
@@ -21,7 +22,7 @@ struct Canvas {
 impl Canvas {
     fn new(zoom: Zoom, flip: bool, snap: bool, neighbor: bool, window: Vec2) -> Self {
         let (tx, jobs) = mpsc::sync_channel(4);
-        let (_, read) = mpsc::sync_channel(1);
+        let (backend, read) = mpsc::sync_channel(1);
         let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
         let mut state = tests::state("placement", 3);
         state.config.display.grid_snap = snap;
@@ -47,6 +48,7 @@ impl Canvas {
             ctx,
             app,
             jobs,
+            backend,
             window,
             screen: Rect::NOTHING,
             clip: Rect::NOTHING,
@@ -498,5 +500,368 @@ fn placement_surface_ignores_subpoint_rounding_but_not_zoom_or_host_changes() {
         },
     ] {
         assert!(!view.same_surface(altered));
+    }
+}
+
+fn focus_free_card(c: &mut Canvas) -> Pos2 {
+    focus_free_card_at(c, c.app.draft.cards.len() - 1)
+}
+
+fn focus_free_card_at(c: &mut Canvas, index: usize) -> Pos2 {
+    let q = card_tile_rect(
+        c.screen,
+        tiles(&c.app.draft)[index],
+        c.scale(),
+        c.app.draft.display.flip,
+    );
+    let p = q.intersect(c.clip).center();
+    c.frame(vec![Event::PointerMoved(p), button(p, true)]);
+    let out = c.frame(vec![button(p, false)]);
+    assert!(
+        c.app.placement_has_focus(&c.ctx),
+        "a live pointer click must explicitly focus the card at {p:?}; popup={}, egui focus={:?}",
+        egui::Popup::is_any_open(&c.ctx),
+        c.ctx.memory(|m| m.focused()),
+    );
+    assert!(
+        out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r) if (r.rect.min - q.min).length() < 0.125
+                && (r.rect.max - q.max).length() < 0.125 && r.stroke.width == 2.)
+        }),
+        "focused card needs a visible outline"
+    );
+    assert_eq!(c.app.active, index);
+    p
+}
+
+#[test]
+fn arrow_keys_nudge_one_native_pixel_in_view_direction_and_undo_while_focused() {
+    for (zoom, size) in [
+        (Zoom::Fit, vec2(467., 360.)),
+        (Zoom::Native, vec2(1700., 980.)),
+    ] {
+        for flipped in [false, true] {
+            let mut c = Canvas::new(zoom, flipped, true, false, size);
+            c.frame(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+            c.assert_unedited();
+            focus_free_card(&mut c);
+            let sign = if flipped { -1 } else { 1 };
+            for (arrow, dx, dy) in [
+                (Key::ArrowLeft, -1, 0),
+                (Key::ArrowUp, 0, -1),
+                (Key::ArrowRight, 1, 0),
+                (Key::ArrowDown, 0, 1),
+            ] {
+                let expected = CardPlacement {
+                    x: ORIGINAL.x.checked_add_signed(dx * sign).unwrap(),
+                    y: ORIGINAL.y.checked_add_signed(dy * sign).unwrap(),
+                    ..ORIGINAL
+                };
+                c.frame(vec![key(arrow, Modifiers::NONE)]);
+                assert_eq!(
+                    c.app.draft.cards[0].placement,
+                    Some(expected),
+                    "{flipped}, {arrow:?}"
+                );
+                assert!(
+                    c.app.draft.display.grid_snap,
+                    "turning on snap cannot change the 1px key step"
+                );
+                assert!(c.app.placement_has_focus(&c.ctx));
+                c.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+                assert_eq!(c.app.draft.cards[0].placement, Some(ORIGINAL));
+                assert!(
+                    !c.app.history.available(false),
+                    "one nudge means one undo step"
+                );
+            }
+            c.frame(vec![key(Key::Y, Modifiers::COMMAND)]);
+            assert_eq!(
+                c.app.draft.cards[0].placement.unwrap().y,
+                ORIGINAL.y.checked_add_signed(sign).unwrap()
+            );
+            assert!(c.app.placement_has_focus(&c.ctx));
+            c.frame(vec![Event::Key {
+                key: Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert_eq!(
+                c.app.draft.cards[0].placement.unwrap().x,
+                ORIGINAL.x.checked_add_signed(sign).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn arrow_nudge_respects_native_limits_and_lets_tab_and_escape_exit_focus() {
+    let mut c = Canvas::new(Zoom::Half, false, true, false, vec2(1220., 780.));
+    let at_border = CardPlacement {
+        x: CardPlacement::LEFT,
+        y: CardPlacement::TOP,
+        ..ORIGINAL
+    };
+    c.app.draft.cards[0].placement = Some(at_border);
+    c.frame(vec![]);
+    focus_free_card(&mut c);
+    c.frame(vec![
+        key(Key::ArrowUp, Modifiers::NONE),
+        key(Key::ArrowLeft, Modifiers::NONE),
+    ]);
+    c.frame(vec![
+        key(Key::ArrowRight, Modifiers::SHIFT),
+        key(Key::ArrowDown, Modifiers::ALT),
+    ]);
+    assert_eq!(c.app.draft.cards[0].placement, Some(at_border));
+    assert!(!c.app.history.available(false));
+    assert!(c.app.pending_since.is_none());
+    assert!(c.jobs.try_recv().is_err());
+
+    for leave in [Key::Tab, Key::Escape] {
+        c.frame(vec![key(leave, Modifiers::NONE)]);
+        assert!(
+            !c.app.placement_has_focus(&c.ctx),
+            "{leave:?} must leave the canvas focus"
+        );
+        c.frame(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+        assert_eq!(c.app.draft.cards[0].placement, Some(at_border));
+        focus_free_card(&mut c);
+    }
+    c.frame(vec![key(Key::Escape, Modifiers::NONE)]);
+    let at_other_border = CardPlacement {
+        x: CardPlacement::RIGHT - ORIGINAL.width,
+        y: CardPlacement::BOTTOM - ORIGINAL.height,
+        ..ORIGINAL
+    };
+    c.app.draft.cards[0].placement = Some(at_other_border);
+    c.frame(vec![]);
+    focus_free_card(&mut c);
+    c.frame(vec![
+        key(Key::ArrowRight, Modifiers::NONE),
+        key(Key::ArrowDown, Modifiers::NONE),
+    ]);
+    assert_eq!(c.app.draft.cards[0].placement, Some(at_other_border));
+    assert!(!c.app.history.available(false));
+    assert!(c.app.pending_since.is_none());
+}
+
+#[test]
+fn arrow_nudge_does_not_take_input_from_text_or_a_real_card_menu() {
+    let mut c = Canvas::new(Zoom::Half, false, true, false, vec2(1220., 780.));
+    let p = focus_free_card(&mut c);
+    let secondary = |pressed| Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    c.frame(vec![Event::PointerMoved(p), secondary(true)]);
+    c.frame(vec![secondary(false)]);
+    assert!(egui::Popup::is_any_open(&c.ctx));
+    c.frame(vec![key(Key::ArrowUp, Modifiers::NONE)]);
+    c.assert_unedited();
+    c.frame(vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(!egui::Popup::is_any_open(&c.ctx));
+    c.frame(vec![]); // draw without the closed popup before the next click
+
+    focus_free_card(&mut c);
+    let mut text = String::from("abc");
+    let mut input_pos = Pos2::ZERO;
+    let mut frame = |c: &mut Canvas, events| {
+        let _ = c.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, c.window)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                c.app.draw_workspace(ctx);
+                egui::Window::new("本地文本")
+                    .fixed_pos(egui::pos2(940., 600.))
+                    .show(ctx, |u| {
+                        input_pos = u.text_edit_singleline(&mut text).rect.center()
+                    });
+            },
+        );
+        input_pos
+    };
+    frame(&mut c, vec![]);
+    let p = frame(&mut c, vec![]);
+    frame(&mut c, vec![Event::PointerMoved(p), button(p, true)]);
+    frame(&mut c, vec![button(p, false)]);
+    frame(&mut c, vec![key(Key::End, Modifiers::NONE)]);
+    frame(
+        &mut c,
+        vec![
+            key(Key::ArrowLeft, Modifiers::NONE),
+            Event::Text("!".into()),
+        ],
+    );
+    assert_eq!(
+        text, "ab!c",
+        "the cursor in the focused text editor got its arrow"
+    );
+    c.assert_unedited();
+}
+
+#[test]
+fn arrow_nudge_stays_off_in_other_modes_and_while_a_drag_or_dialog_owns_input() {
+    for guard in [
+        "clean",
+        "monitor",
+        "conflict",
+        "error",
+        "dialog",
+        "offline",
+        "drag",
+        "automatic",
+    ] {
+        let mut c = Canvas::new(
+            Zoom::Half,
+            false,
+            false,
+            guard == "automatic",
+            vec2(1220., 780.),
+        );
+        let p = focus_free_card(&mut c);
+        match guard {
+            "clean" => c.app.clean = true,
+            "monitor" => c.app.monitor = true,
+            "conflict" => {
+                c.app.draft_base = Some(DraftBase::Known {
+                    instance: "old".into(),
+                    revision: 1,
+                })
+            }
+            "error" => c.app.draft_error = Some("cannot commit".into()),
+            "dialog" => c.app.confirm_restart = Some(("placement".into(), false)),
+            "offline" => c.app.online = false,
+            "drag" => {
+                c.frame(vec![button(p, true)]);
+                c.frame(vec![Event::PointerMoved(p + vec2(22., 12.))]);
+                assert!(egui::DragAndDrop::has_payload_of_type::<PlacementDrag>(
+                    &c.ctx
+                ));
+            }
+            "automatic" => {
+                let q = c.point(30., 80.);
+                c.frame(vec![Event::PointerMoved(q), button(q, true)]);
+                c.frame(vec![button(q, false)]);
+                assert_eq!(c.app.active, 0);
+            }
+            _ => unreachable!(),
+        }
+        let before = c.app.draft.clone();
+        c.frame(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+        assert_eq!(c.app.draft, before, "{guard}");
+        assert!(!c.app.history.available(false), "{guard}");
+        assert!(c.app.pending_since.is_none(), "{guard}");
+        assert!(
+            c.jobs.try_iter().all(|job| matches!(job, Job::WakePreview)),
+            "{guard}"
+        );
+    }
+}
+
+#[test]
+fn keyboard_nudge_reflows_with_alert_without_using_the_changed_pixel_scale() {
+    use vk_core::theme_file::AlertRule;
+    let mut c = Canvas::new(Zoom::Fit, false, true, false, vec2(1220., 780.));
+    c.app.preferences.alerts.cpu = AlertRule {
+        enabled: true,
+        threshold: 85,
+        seconds: 1,
+    };
+    let now = Instant::now();
+    hot_status(&mut c.app, 100, now - Duration::from_millis(2120));
+    hot_status(&mut c.app, 101, now - Duration::from_millis(1060));
+    focus_free_card(&mut c);
+    hot_status(&mut c.app, 102, now);
+    let output = c.frame(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+    assert!(alert_visible(&output));
+    assert_ne!(screen_of(&c, &output).0, c.screen);
+    assert_eq!(
+        c.app.draft.cards[0].placement,
+        Some(CardPlacement {
+            x: ORIGINAL.x + 1,
+            ..ORIGINAL
+        })
+    );
+    c.app.pending_since = Some(Instant::now() - Duration::from_millis(100));
+    c.app.poll(&c.ctx);
+    assert!(
+        matches!(c.jobs.try_recv(), Ok(Job::DraftUpdate(Request::Update {config, base: 3, ..})) if *config == c.app.draft)
+    );
+    assert!(c.jobs.try_recv().is_err());
+}
+
+#[test]
+fn changed_backend_layout_releases_the_old_canvas_focus_instead_of_nudging_replaced_cards() {
+    let mut c = Canvas::new(Zoom::Half, false, false, false, vec2(1220., 780.));
+    focus_free_card(&mut c);
+    let old_focus = c.app.placement_focus.unwrap();
+    let mut state = c.app.state.clone().unwrap();
+    state.revision += 1;
+    state.config.cards[0].placement = Some(CardPlacement { x: 320, ..ORIGINAL });
+    state.config.cards[0].metric = Metric::Gpu;
+    c.backend
+        .send(Output::Status {
+            requested: Instant::now(),
+            state: Box::new(state.clone()),
+            stream: c.app.preview_stream,
+        })
+        .ok()
+        .unwrap();
+    c.frame(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+    assert_eq!(c.app.draft, state.config);
+    assert!(!c.ctx.memory(|m| m.has_focus(old_focus)));
+    assert!(!c.app.history.available(false));
+    assert!(c.app.pending_since.is_none());
+    assert!(c.jobs.try_recv().is_err());
+}
+
+#[test]
+fn undoing_a_real_reorder_releases_the_old_card_focus() {
+    for second in [Metric::Gpu, Metric::Cpu] {
+        let mut c = Canvas::new(Zoom::Half, false, false, false, vec2(1400., 990.));
+        let other = CardPlacement { x: 435, ..ORIGINAL };
+        c.app.draft.cards.push(Card {
+            placement: Some(other),
+            ..Card::metric(second)
+        });
+        let before = c.app.draft.clone();
+        c.app.state.as_mut().unwrap().config.clone_from(&before);
+        let out = c.frame(vec![]);
+        let order_button = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "后移" => {
+                    let center = t.pos + t.galley.size() / 2.;
+                    s.clip_rect.contains(center).then_some(center)
+                }
+                _ => None,
+            })
+            .expect("visible inspector reordering button");
+        c.frame(vec![
+            Event::PointerMoved(order_button),
+            button(order_button, true),
+        ]);
+        let out = c.frame(vec![button(order_button, false)]);
+        (c.screen, c.clip) = screen_of(&c, &out);
+        assert_eq!(c.app.draft.cards[0].placement, Some(other));
+        let swapped = c.app.draft.clone();
+        for (undo, expected) in [(Key::Z, &before), (Key::Y, &swapped)] {
+            focus_free_card_at(&mut c, 0);
+            c.frame(vec![key(undo, Modifiers::COMMAND)]);
+            assert_eq!(&c.app.draft, expected);
+            let released = !c.app.placement_has_focus(&c.ctx);
+            c.frame(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+            assert_eq!(&c.app.draft, expected, "don't move the replacement card");
+            assert!(released, "{undo:?} changed which card owns slot zero");
+        }
     }
 }

@@ -4,6 +4,7 @@ mod inspector;
 mod panels;
 #[cfg(test)]
 mod placement_input_tests;
+mod placement_keys;
 mod preview_mailbox;
 mod resize;
 mod runtime;
@@ -222,6 +223,7 @@ struct App {
     preview_stream: u64,
     placement_view: Option<PlacementView>,
     placement_press: Option<PlacementView>,
+    placement_focus: Option<egui::Id>,
     path: PathBuf,
     state: Option<State>,
     draft: Config,
@@ -290,6 +292,7 @@ impl App {
             preview_stream: 0,
             placement_view: None,
             placement_press: None,
+            placement_focus: None,
             path: cfg,
             state: None,
             draft: Config::default(),
@@ -385,6 +388,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        let canvas_focus = self.placement_focus;
         while let Ok(r) = self.read.try_recv() {
             match r {
                 Output::Sensors(v) => {
@@ -434,6 +438,11 @@ impl App {
                     self.media_error = None;
                 }
             }
+        }
+        if let Some(id) = canvas_focus
+            && self.placement_focus.is_none()
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
         }
         self.alerts.expire(ctx);
         // An already-published frame for a not-yet-drained status stays pending.
@@ -525,6 +534,7 @@ impl App {
             {
                 self.history = History::default();
                 self.selected_theme = None;
+                self.placement_focus = None;
             }
             self.draft = s.config.clone();
         }
@@ -566,6 +576,7 @@ impl App {
             self.draft = s.config.clone();
             self.history = History::default();
             self.selected_theme = None;
+            self.placement_focus = None;
             self.active = self.active.min(self.draft.cards.len().saturating_sub(1));
             self.draft_base = None;
             self.draft_error = None;
@@ -582,6 +593,7 @@ impl App {
     fn reset_placement_gesture(&mut self, ctx: &egui::Context) {
         self.placement_view = None;
         self.placement_press = None;
+        self.release_placement_focus(ctx);
         if egui::DragAndDrop::has_payload_of_type::<PlacementDrag>(ctx) {
             egui::DragAndDrop::take_payload::<PlacementDrag>(ctx);
         }
@@ -679,6 +691,8 @@ impl App {
                 }
                 self.placement_press = self.placement_press.filter(|old| old.same_surface(view));
                 let mut dropped = None;
+                let mut keep_focus = false;
+                let mut nudged = None;
                 let bounds = tiles(&self.draft);
                 for (i, b) in bounds.iter().copied().enumerate() {
                     let q = card_tile_rect(r, b, size, flipped);
@@ -698,7 +712,7 @@ impl App {
                     };
                     let tile = if self.smoke.is_none() {
                         tile.on_hover_text(if placement.is_some() {
-                            "拖动四角缩放，拖动中间移动；Esc 取消，右键恢复自动布局"
+                            "点选后用方向键微调 1 副屏像素。拖四角缩放、拖中间移动；Esc 取消，右键恢复自动布局。"
                         } else {
                             "拖到另一张卡片调整顺序；右键可自由放置"
                         })
@@ -787,6 +801,42 @@ impl App {
                         self.active = i;
                         self.inspector = Inspector::Card;
                     }
+                    if let Some(placement) = placement
+                        && i == self.active
+                        && q.intersect(visible).is_positive()
+                        && self.placement_keys_available(ui.ctx())
+                    {
+                        if tile.clicked_by(egui::PointerButton::Primary)
+                            && tile
+                                .interact_pointer_pos()
+                                .is_some_and(|p| q.intersect(visible).contains(p))
+                            && (self.placement_focus != Some(tile.id) || !tile.has_focus())
+                        {
+                            tile.request_focus();
+                            self.placement_focus = Some(tile.id);
+                            // egui installs the arrow filter only after this
+                            // widget had focus in the preceding pass.
+                            ui.ctx().request_discard("Activate canvas arrow focus");
+                        }
+                        if self.placement_focus == Some(tile.id) && tile.has_focus() {
+                            keep_focus = true;
+                            ui.memory_mut(|memory| {
+                                memory.set_focus_lock_filter(
+                                    tile.id,
+                                    egui::EventFilter {
+                                        horizontal_arrows: true,
+                                        vertical_arrows: true,
+                                        ..Default::default()
+                                    },
+                                )
+                            });
+                            workspace::focus_ring(ui, &tile, paint, 3);
+                            if !dragging && !self.history_step {
+                                nudged = placement_keys::nudge(ui.ctx(), placement, flipped)
+                                    .map(|next| (i, next));
+                            }
+                        }
+                    }
                     let item = if released
                         && egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
                     {
@@ -797,6 +847,12 @@ impl App {
                     if let Some(item) = item {
                         dropped = Some((item, i));
                     }
+                }
+                if !keep_focus {
+                    self.release_placement_focus(ui.ctx());
+                }
+                if let Some((i, to)) = nudged {
+                    self.draft.cards[i].placement = Some(to);
                 }
                 if let Some(to) = dropped.and_then(|(item, to)| {
                     move_card(&mut self.draft.cards, &item, to).then_some(to)
@@ -1512,7 +1568,11 @@ impl App {
             paint.apply(ctx, dark);
         }
         self.history_step = false;
-        if self.online && !ctx.wants_keyboard_input() && !self.theme_preview.is_open() {
+        if self.online
+            && (!ctx.wants_keyboard_input()
+                || self.placement_has_focus(ctx) && self.placement_keys_available(ctx))
+            && !self.theme_preview.is_open()
+        {
             let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
             let redo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
             let redo_alt = egui::KeyboardShortcut::new(
@@ -1740,6 +1800,12 @@ impl App {
             .exact_height(62.)
             .frame(paint.panel(paint.inspector, 11))
             .show(ctx, |u| self.workspace_header(u, paint));
+        if self.history_step
+            && self.placement_focus.is_some()
+            && !placement_keys::same_history_owner(&before.cards, &self.draft.cards, self.active)
+        {
+            self.release_placement_focus(ctx);
+        }
         if self.view == View::Canvas && !compact && !self.clean {
             egui::SidePanel::right("studio-inspector")
                 .resizable(false)
