@@ -1,5 +1,6 @@
 mod alerts;
 mod canvas_stage;
+mod diagnostic_export;
 mod inspector;
 mod panels;
 #[cfg(test)]
@@ -252,6 +253,7 @@ struct App {
     preferences: vk_core::theme_file::Preferences,
     thumbs: Vec<(Preset, TextureHandle)>,
     theme_preview: theme_preview::Preview,
+    diagnostic_preview: Option<diagnostic_export::Preview>,
     safe_canvas: safe_canvas::Preview,
     history: History,
     history_step: bool,
@@ -329,6 +331,7 @@ impl App {
             preferences,
             thumbs: Vec::new(),
             theme_preview: theme_preview::Preview::default(),
+            diagnostic_preview: None,
             safe_canvas: safe_canvas::Preview::default(),
             history: History::default(),
             history_step: false,
@@ -1575,6 +1578,7 @@ impl App {
             && (!ctx.wants_keyboard_input()
                 || self.placement_has_focus(ctx) && self.placement_keys_available(ctx))
             && !self.theme_preview.is_open()
+            && self.diagnostic_preview.is_none()
             && !self.safe_canvas.is_open()
         {
             let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
@@ -1955,6 +1959,7 @@ impl App {
                 });
         }
         self.restart_dialog(ctx);
+        self.show_diagnostic_preview(ctx, paint);
         self.safe_canvas.show(ctx, paint, self.view == View::Device);
         if self.view != View::Canvas {
             self.reset_placement_gesture(ctx);

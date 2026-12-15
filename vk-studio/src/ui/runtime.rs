@@ -105,6 +105,13 @@ impl App {
                     &report,
                 ));
             }
+            if u.button(super::diagnostic_export::OPEN).clicked() {
+                match super::diagnostic_export::Preview::capture(self.online, state) {
+                    Some(preview) => self.diagnostic_preview = Some(preview),
+                    None => self.error = Some("无法生成脱敏诊断预览。".into()),
+                }
+                u.close();
+            }
             if let Some((instance, demo)) = &repairable {
                 if u.button("重启模拟后台…").clicked() {
                     self.confirm_restart = Some((instance.clone(), *demo));

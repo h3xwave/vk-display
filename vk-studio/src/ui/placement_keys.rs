@@ -16,6 +16,7 @@ impl App {
             && self.draft_error.is_none()
             && self.confirm_restart.is_none()
             && !self.theme_preview.is_open()
+            && self.diagnostic_preview.is_none()
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())
     }
