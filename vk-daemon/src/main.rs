@@ -12,6 +12,8 @@ mod adlx;
 #[cfg(windows)]
 mod desktop;
 #[cfg(any(windows, test))]
+pub mod disk_io;
+#[cfg(any(windows, test))]
 mod lhm;
 #[cfg(windows)]
 mod media;
