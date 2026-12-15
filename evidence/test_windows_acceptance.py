@@ -1,0 +1,173 @@
+"""Offline fixtures only. Nothing here exercises a Windows service or hardware."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import windows_acceptance as wa
+
+
+def fixture():
+    form = wa.template("W11-fixture", "test-only")
+    form["environment"].update(
+        date="2026-02-11", windows="Windows 11 x64", os_build="26100.1",
+        driver="libusb0 1.2.6.0", panel="MCVKC03 360x960",
+        daemon_version="0.1.1-test", studio_version="0.1.1-test",
+    )
+    for i, row in enumerate(form["cases"].values()):
+        row.update(status=wa.PASSED, source=wa.MANUAL, observation="仅测试表单格式的夹具",
+                   evidence=f"FIXTURE-{i}")
+    for name, ms in (("cooldown", 2500), ("wake", 10000), ("studio_close", 3000), ("login", 15000)):
+        form["cases"][name]["observed_ms"] = ms
+    return form
+
+
+class WorksheetTests(unittest.TestCase):
+    def test_required_hardware_cases_are_distinct_and_start_untested(self):
+        form = wa.template("W10-A", "test-only")
+        gaps, status = wa.inspect(form)
+        self.assertEqual(set(gaps), set(wa.ENVIRONMENT))
+        required = {
+            "identity", "orientation", "black", "exit_black", "shutdown", "owner", "hotplug",
+            "cooldown", "wake", "conflict", "fan", "fan_missing", "psu", "psu_missing",
+            "login_guard", "login", "login_restore", "media_previous", "media_toggle",
+            "media_next", "media_guard", "tray_dpi", "tray_mixed",
+        }
+        self.assertTrue(required.issubset(status[wa.UNTESTED]))
+        self.assertEqual(len(status[wa.UNTESTED]), len(wa.CASES))
+        self.assertFalse(status[wa.PASSED] or status[wa.FAILED])
+
+    def test_preflight_and_mock_cannot_claim_a_real_result(self):
+        for source in ("", "只读预检", "模拟"):
+            form = fixture()
+            row = form["cases"]["identity"]
+            for status in (wa.PASSED, wa.FAILED):
+                with self.subTest(source=source, status=status):
+                    row.update(source=source, status=status)
+                    with self.assertRaisesRegex(ValueError, "identity.*source"):
+                        wa.inspect(form)
+            row["status"] = wa.UNTESTED
+            self.assertEqual(wa.inspect(form)[1][wa.UNTESTED], ["identity"])
+
+    def test_nonempty_observations_and_local_ids_required_for_both_outcomes(self):
+        for status in (wa.PASSED, wa.FAILED):
+            for field, value in (("observation", " \t"), ("observation", None), ("evidence", ""),
+                                 ("observation", "未测试"), ("evidence", "TBD"),
+                                 ("evidence", "../private.json"), ("evidence", "https://example.invalid"),
+                                 ("evidence", r"C:\Users\somebody\local.txt")):
+                with self.subTest(status=status, field=field, value=value):
+                    form = fixture()
+                    form["cases"]["fan"].update({"status": status, field: value})
+                    with self.assertRaisesRegex(ValueError, "fan.*(observation|evidence)"):
+                        wa.inspect(form)
+
+    def test_missing_or_unsupported_environment_blocks_even_complete_rows(self):
+        for field, value in (("windows", "Windows 11 ARM64"), ("driver", "other 1.2"),
+                             ("driver", "libusb0"), ("panel", "VID_345F&PID_9132"),
+                             ("studio_version", " "), ("daemon_version", "unknown"),
+                             ("os_build", ""), ("date", "")):
+            with self.subTest(field=field, value=value):
+                form = fixture()
+                form["environment"][field] = value
+                self.assertEqual(wa.inspect(form)[0], [field])
+        form = fixture()
+        form["environment"]["windows"] = "Windows 10 x64"
+        self.assertEqual(wa.inspect(form)[0], [])
+        form["environment"]["date"] = "2026-02-29"
+        with self.assertRaisesRegex(ValueError, "date"):
+            wa.inspect(form)
+
+    def test_timing_limits_are_inclusive_and_failures_can_record_timeouts(self):
+        self.assertEqual(len(wa.inspect(fixture())[1][wa.PASSED]), len(wa.CASES))
+        for key, ms in (("cooldown", 2499), ("wake", 10001), ("studio_close", 3001), ("login", 15001)):
+            for value in (ms, 0, None, True, float("inf"), float("nan"), "5"):
+                with self.subTest(key=key, value=value):
+                    form = fixture()
+                    form["cases"][key]["observed_ms"] = value
+                    with self.assertRaisesRegex(ValueError, "observed_ms"):
+                        wa.inspect(form)
+            form["cases"][key].update(status=wa.FAILED, observed_ms=None)
+            self.assertEqual(wa.inspect(form)[1][wa.FAILED], [key])
+            form["cases"][key].update(status=wa.UNTESTED, observed_ms=100)
+            with self.assertRaisesRegex(ValueError, "untested"):
+                wa.inspect(form)
+
+    def test_windows_file_names_checked_without_opening_devices_or_shares(self):
+        self.assertTrue(wa.local_json(Path(r"C:\records\A-01.json")))
+        for name in (r"\\server\share\record.json", "COM1.json", "NUL.json",
+                     "record.json:extra.json", "https://example.invalid/a.json"):
+            with self.subTest(name=name):
+                self.assertFalse(wa.local_json(Path(name)))
+
+    def test_removed_renamed_extra_or_malformed_rows_rejected(self):
+        form = fixture()
+        cases = form["cases"]
+        for change in ({"cases": []}, {"cases": {**cases, "extra": {}}},
+                       {"cases": {k: v for k, v in cases.items() if k != "login"}},
+                       {"cases": {**cases, "media_next": cases["media_previous"]}},
+                       {"cases": {**cases, "fan": {**cases["fan"], "status": "OK"}}},
+                       {"schema": "old"}, {"bench": ""}, {"build": "path/to/build"}):
+            with self.assertRaises(ValueError):
+                wa.inspect({**form, **change})
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.file = self.root / "本地记录.json"
+
+    def run_tool(self, *args, code=0):
+        tool = Path(__file__).with_name("windows_acceptance.py").resolve()
+        run = subprocess.run([sys.executable, "-B", str(tool), *args], cwd=self.root,
+                             capture_output=True, encoding="cp1252",
+                             env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        return run.stdout + run.stderr
+
+    def test_init_no_overwrite_then_read_only_check(self):
+        args = ("init", self.file.name, "--bench", "W11-A", "--build", "test-only")
+        self.run_tool(*args)
+        original = self.file.read_bytes()
+        self.assertIn("already exists", self.run_tool(*args, code=2))
+        result = self.run_tool("check", self.file.name, code=1)
+        self.assertIn("BLOCKED", result)
+        self.assertIn("Untested: identity", result)
+        self.assertEqual(self.file.read_bytes(), original)
+        self.assertEqual(list(self.root.iterdir()), [self.file])
+
+    def test_bom_complete_failed_and_unsupported_are_not_conflated(self):
+        form = fixture()
+        self.file.write_text(json.dumps(form, ensure_ascii=False), encoding="utf-8-sig")
+        result = self.run_tool("check", self.file.name)
+        self.assertIn("reported passed by the operator", result)
+        self.assertIn("No hardware", result)
+        self.assertNotIn("FIXTURE-0", result)
+        form["environment"]["panel"] = "unverified"
+        self.file.write_text(json.dumps(form), encoding="utf-8")
+        self.assertIn("environment: panel", self.run_tool("check", self.file.name, code=1))
+        form["cases"]["owner"]["status"] = wa.FAILED
+        self.file.write_text(json.dumps(form), encoding="utf-8")
+        self.assertIn("Failed: owner", self.run_tool("check", self.file.name, code=1))
+
+    def test_invalid_json_duplicate_result_and_incomplete_claim(self):
+        raw = json.dumps(fixture())
+        for data, diagnostic in (("{", "line 1"), (raw.replace('"status":', '"status":"", "status":', 1), "duplicate"),
+                                 (raw.replace('"FIXTURE-0"', '""'), "identity")):
+            self.file.write_text(data, encoding="utf-8")
+            self.assertIn(diagnostic, self.run_tool("check", self.file.name, code=2))
+
+    def test_invalid_arguments_never_create_output(self):
+        for name in ("report.txt", "report.json:extra.json"):
+            self.run_tool("init", name, "--bench", "W11-A", "--build", "test-only", code=2)
+        self.run_tool("init", self.file.name, "--bench", "bad/path", "--build", "test-only", code=2)
+        self.assertFalse(list(self.root.iterdir()))
+
+
+if __name__ == "__main__":
+    unittest.main()
