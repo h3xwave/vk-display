@@ -1,6 +1,9 @@
 use crate::{HEIGHT, RGBA_BYTES, WIDTH};
 use std::io::{self, Write};
 
+mod safe_canvas;
+pub use safe_canvas::render_safe_canvas;
+
 /// Asymmetric landmarks reveal reversed rotation. Diagnostic pattern, not a UI mock.
 pub fn test_chart(out: &mut [u8]) -> Result<(), &'static str> {
     if out.len() != RGBA_BYTES {

@@ -8,6 +8,7 @@ mod placement_keys;
 mod preview_mailbox;
 mod resize;
 mod runtime;
+mod safe_canvas;
 mod theme_preview;
 mod wallpaper;
 #[cfg(windows)]
@@ -251,6 +252,7 @@ struct App {
     preferences: vk_core::theme_file::Preferences,
     thumbs: Vec<(Preset, TextureHandle)>,
     theme_preview: theme_preview::Preview,
+    safe_canvas: safe_canvas::Preview,
     history: History,
     history_step: bool,
     active: usize,
@@ -327,6 +329,7 @@ impl App {
             preferences,
             thumbs: Vec::new(),
             theme_preview: theme_preview::Preview::default(),
+            safe_canvas: safe_canvas::Preview::default(),
             history: History::default(),
             history_step: false,
             active: 0,
@@ -1572,6 +1575,7 @@ impl App {
             && (!ctx.wants_keyboard_input()
                 || self.placement_has_focus(ctx) && self.placement_keys_available(ctx))
             && !self.theme_preview.is_open()
+            && !self.safe_canvas.is_open()
         {
             let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
             let redo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
@@ -1903,8 +1907,10 @@ impl App {
                                     View::Themes => self.themes(ui, paint),
                                     View::Device => {
                                         self.device_overview(ui, paint);
+                                        self.safe_canvas.entry(ui, paint);
                                         self.alert_controls(ui, paint);
-                                        if self.online {
+                                        // Do not issue live sensor-page requests behind this local preview.
+                                        if self.online && !self.safe_canvas.is_open() {
                                             self.device(ui, paint);
                                         }
                                     }
@@ -1949,6 +1955,7 @@ impl App {
                 });
         }
         self.restart_dialog(ctx);
+        self.safe_canvas.show(ctx, paint, self.view == View::Device);
         if self.view != View::Canvas {
             self.reset_placement_gesture(ctx);
         }
