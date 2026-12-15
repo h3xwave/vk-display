@@ -65,8 +65,8 @@ jobs:
         timeout-minutes: 2
         run: python evidence/mock_e2e.py --bin "${{ env.VK_TEST_BIN }}" --portable
 
-      - name: Verify preview calculations and evidence comparison
-        run: python -B -m unittest discover -s evidence -p 'test_*preview.py'
+      - name: Verify evidence tools and preview calculations
+        run: python -B -m unittest discover -s evidence -p 'test_*.py'
 
       - name: Sample Windows mock daemon and framebuffer latency
         if: runner.os == 'Windows'
