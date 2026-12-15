@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod config;
+pub mod icons;
 pub mod ipc;
 pub mod monitor;
 pub mod panel;
