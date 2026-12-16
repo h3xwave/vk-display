@@ -403,7 +403,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         })?;
     let mut reading = Reading::default();
     let mut local_json = crate::local_json::Source::load(&p, !opts.boot_profile && !opts.demo);
-    let mut json_layout_changed = true;
+    local_json.bind_output(&cfg, false, &mut reading);
     let mut sampling = SamplingPlan::new(&cfg);
     let mut rotation = Rotation::default();
     rotation.configure(&cfg);
@@ -479,7 +479,6 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Event::Pause => {
                     paused = !paused && !black;
-                    json_layout_changed = true;
                     if paused {
                         image_clock.stop(Instant::now());
                     }
@@ -490,6 +489,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     if !paused {
                         black = false;
                     }
+                    local_json.bind_output(rotation.output(&cfg), paused || black, &mut reading);
                     if let Err(e) = sink.control(|q| {
                         q.pause = paused;
                         q.black = black;
@@ -513,7 +513,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             Ok(_) => {
                                 cfg = next;
                                 rotation.configure(&cfg);
-                                json_layout_changed = true;
+                                local_json.bind_output(&cfg, paused || black, &mut reading);
                                 version.number += 1;
                                 version.dirty = true;
                                 save_due = Some(now + Duration::from_millis(300));
@@ -535,11 +535,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         let page_changed = rotation.advance(&cfg, now, paused || black);
         controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
-        if std::mem::take(&mut json_layout_changed) || page_changed {
-            updated |= local_json.bind(
-                crate::local_json::output_cards(output_cfg, paused || black),
-                &mut reading,
-            );
+        if page_changed {
+            updated |= local_json.bind_output(output_cfg, paused || black, &mut reading);
         }
         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
             #[cfg(windows)]
@@ -918,7 +915,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     } else {
                         cfg = *config;
                         rotation.configure(&cfg);
-                        json_layout_changed = true;
+                        local_json.bind_output(&cfg, paused || black, &mut reading);
                         #[cfg(windows)]
                         desktop.presets.publish(&cfg.presets);
                         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
@@ -944,10 +941,9 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         response = Response::err("后台或配置已变更，请重新确认轮播");
                     } else if !cfg.page_rotation.enabled {
                         response = Response::err("画布页轮播未启用");
-                    } else {
-                        let page_changed = rotation.set_hold(hold);
-                        controls_changed |= page_changed;
-                        json_layout_changed |= page_changed;
+                    } else if rotation.set_hold(hold) {
+                        controls_changed = true;
+                        local_json.bind_output(&cfg, paused || black, &mut reading);
                     }
                 }
                 Request::Save => match cfg.save(&p) {
@@ -965,7 +961,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         frozen_map = None;
                     }
                     paused = true;
-                    json_layout_changed = true;
+                    updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
                     if let Err(e) = sink.control(|q| q.pause = true) {
@@ -974,13 +970,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Request::Resume => {
                     paused = false;
-                    json_layout_changed = true;
                     rotation.restart_wait();
                     frozen = None;
                     frozen_page = None;
                     frozen_map = None;
                     frozen_seen = None;
                     black = false;
+                    local_json.bind_output(rotation.output(&cfg), false, &mut reading);
                     if let Err(e) = sink.control(|q| {
                         q.pause = false;
                         q.black = false;
@@ -991,7 +987,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Request::Black => {
                     black = true;
-                    json_layout_changed = true;
+                    local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
                     if let Err(e) = sink.control(|q| q.black = true) {

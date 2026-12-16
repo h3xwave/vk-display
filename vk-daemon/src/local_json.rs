@@ -3,7 +3,11 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -66,12 +70,35 @@ pub(crate) fn output_cards(config: &Config, stopped: bool) -> &[Card] {
 }
 
 #[derive(Default)]
+struct Authorization(AtomicU64);
+
+impl Authorization {
+    fn current(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn revoke(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    // The atomic check is the worker's admission boundary, immediately before
+    // touching the file. Revoked queued work never reaches `read`; if admission
+    // wins first, the operation is in flight and its late result is discarded.
+    fn read_if_current<T>(&self, expected: u64, read: impl FnOnce() -> Option<T>) -> Option<T> {
+        self.0
+            .compare_exchange(expected, expected, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        read()
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Source {
     store: Option<ProfileStore>,
     settings: Option<Settings>,
     input: Option<Arc<AnchoredFile>>,
     active_keys: Vec<String>,
-    generation: u64,
+    authorization: Arc<Authorization>,
     expires: Option<Instant>,
     worker: Option<Worker>,
 }
@@ -117,13 +144,15 @@ impl Source {
             self.input = Some(input);
             self.settings = setting;
         } else {
-            let cleared = store.clear().is_ok();
-            // Stop reading even if persisting the off state is temporarily blocked.
+            // Revoke queued reads before attempting any persisted sidecar I/O.
+            // A failed clear still disables this running source immediately.
+            self.authorization.revoke();
             self.settings = None;
             self.input = None;
             self.active_keys.clear();
-            self.invalidate(reading);
-            if !cleared {
+            self.expires = None;
+            reading.local_json.clear();
+            if store.clear().is_err() {
                 return Err("已停止读取，但无法保存关闭状态");
             }
             return Ok(());
@@ -153,12 +182,21 @@ impl Source {
     }
 
     fn invalidate(&mut self, reading: &mut Reading) {
-        self.generation = self.generation.wrapping_add(1);
+        self.authorization.revoke();
         self.expires = None;
         reading.local_json.clear();
     }
 
-    pub(crate) fn bind(&mut self, cards: &[Card], reading: &mut Reading) -> bool {
+    pub(crate) fn bind_output(
+        &mut self,
+        output: &Config,
+        stopped: bool,
+        reading: &mut Reading,
+    ) -> bool {
+        self.bind(output_cards(output, stopped), reading)
+    }
+
+    fn bind(&mut self, cards: &[Card], reading: &mut Reading) -> bool {
         let keys = self.bindings(cards);
         if keys == self.active_keys {
             return false;
@@ -175,12 +213,16 @@ impl Source {
             return;
         };
         if self.worker.is_none() {
-            self.worker = Worker::start().ok();
+            self.worker = Worker::start(Arc::clone(&self.authorization)).ok();
         }
         if let Some(worker) = &mut self.worker
             && !worker.busy
         {
-            let job = (self.generation, Arc::clone(input), self.active_keys.clone());
+            let job = (
+                self.authorization.current(),
+                Arc::clone(input),
+                self.active_keys.clone(),
+            );
             worker.busy = worker.jobs.try_send(job).is_ok();
         }
     }
@@ -212,7 +254,7 @@ impl Source {
         now: Instant,
         reading: &mut Reading,
     ) -> bool {
-        if generation != self.generation {
+        if generation != self.authorization.current() {
             return false;
         }
         let (expires, next) = sample.filter(|s| now < s.valid_until).map_or_else(
@@ -236,7 +278,7 @@ struct Worker {
     busy: bool,
 }
 impl Worker {
-    fn start() -> io::Result<Self> {
+    fn start(authorization: Arc<Authorization>) -> io::Result<Self> {
         let (jobs, rx) = mpsc::sync_channel::<Job>(1);
         let (tx, results) = mpsc::sync_channel(1);
         // Lazily started, blocked when idle, and never queues more than one read.
@@ -244,7 +286,9 @@ impl Worker {
             .name("vk-local-json".into())
             .spawn(move || {
                 while let Ok((generation, file, keys)) = rx.recv() {
-                    let result = file.read().ok().and_then(|file| read_sample(file, &keys));
+                    let result = authorization.read_if_current(generation, || {
+                        file.read().ok().and_then(|file| read_sample(file, &keys))
+                    });
                     drop(file);
                     if tx.send((generation, result)).is_err() {
                         break;
@@ -365,7 +409,7 @@ mod tests {
         ];
         s.bind(&cards, &mut reading);
         assert_eq!(s.active_keys, ["live"]);
-        let epoch = s.generation;
+        let epoch = s.authorization.current();
         let now = Instant::now();
         let sample = |until| {
             Some(Sample {
@@ -389,6 +433,59 @@ mod tests {
             s.worker.is_none(),
             "not even a worker while there is no approved visible token"
         );
+    }
+
+    #[test]
+    fn a_queued_job_never_enters_reading_after_its_binding_is_revoked() {
+        let mut source = Source {
+            settings: Some(Settings {
+                path: r"C:\Panel\numbers.json".into(),
+                keys: vec!["watts".into()],
+            }),
+            ..Source::default()
+        };
+        let cfg = Config {
+            cards: vec![Card {
+                text_template: "#{ext.watts}".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let mut reading = Reading::default();
+        source.bind_output(&cfg, false, &mut reading);
+        let queued = source.authorization.current();
+        let gate = Arc::clone(&source.authorization);
+        let calls = AtomicU64::new(0);
+        thread::scope(|scope| {
+            let (jobs, pending) = mpsc::sync_channel::<u64>(1);
+            let (allow, parked) = mpsc::sync_channel::<()>(0);
+            let count = &calls;
+            let worker = scope.spawn(move || {
+                // The ordinary test sentinel stands for the first file operation.
+                // Keep a legitimate pending job queued until after revocation.
+                parked.recv().unwrap();
+                gate.read_if_current(pending.recv().unwrap(), || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Some(())
+                })
+            });
+            jobs.send(queued).unwrap();
+            source.bind_output(&cfg, true, &mut reading);
+            allow.send(()).unwrap();
+            assert_eq!(worker.join().unwrap(), None);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        source.bind_output(&cfg, false, &mut reading);
+        assert_eq!(
+            source
+                .authorization
+                .read_if_current(source.authorization.current(), || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Some(0)
+                }),
+            Some(0)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -438,7 +535,7 @@ mod tests {
         assert!(!rotation.advance(&working, start, false));
         source.bind(output_cards(rotation.output(&working), false), &mut reading);
         assert_eq!(source.active_keys, ["work"]);
-        let old_epoch = source.generation;
+        let old_epoch = source.authorization.current();
         let old_work = sample(&source);
         assert!(source.accept(old_epoch, Some(sample(&source)), start, &mut reading));
         assert_eq!(reading.local_json["work"], "47");
@@ -453,7 +550,7 @@ mod tests {
             "--"
         );
         assert!(source.accept(
-            source.generation,
+            source.authorization.current(),
             Some(sample(&source)),
             at(5),
             &mut reading
@@ -630,7 +727,7 @@ mod tests {
             .configure(Some(settings), &cards, &mut reading)
             .unwrap();
         assert_eq!(Source::load(&profile, true).configured(), Some(true));
-        let generation = source.generation;
+        let generation = source.authorization.current();
         let in_flight = read_sample(
             source.input.as_ref().unwrap().read().unwrap(),
             &source.active_keys,
