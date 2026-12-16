@@ -391,7 +391,7 @@ impl App {
         let card = &mut self.draft.cards[self.active];
         title(ui, "组件形状与样式", paint);
         section(ui, paint, |u| {
-            if !matches!(card.metric, Metric::Disk | Metric::Text) {
+            if !matches!(card.metric, Metric::Disk | Metric::Text | Metric::Spectrum) {
                 u.label(eyebrow("组件形状", paint));
                 let shape = card
                     .instrument
@@ -456,7 +456,7 @@ impl App {
                     card.text_template.clear();
                     card.text_sum = None;
                 }
-                if matches!(card.metric, Metric::Disk | Metric::Text) {
+                if matches!(card.metric, Metric::Disk | Metric::Text | Metric::Spectrum) {
                     card.instrument = None;
                 } else if card.metric == Metric::Fan && card.instrument.is_none() {
                     set_shape(card, InstrumentShape::Dial);
@@ -1006,6 +1006,7 @@ fn metric_info(metric: Metric) -> (&'static str, &'static str) {
         Metric::Memory => ("硬件监控", "显示内存用量与占用比例。"),
         Metric::Network => ("网络监控", "显示当前上传和下载速率。"),
         Metric::Text => ("文本", "组合多个实时指标。"),
+        Metric::Spectrum => ("音频", "显示主输出的聚合频段；先在设备与自检允许本次运行。"),
         Metric::Disk => ("硬件监控", "显示所选本地卷的容量。"),
         Metric::Music => ("媒体播放", "显示曲目、艺人和可用的封面。"),
         Metric::Clock => ("时间", "显示本机时间，可在显示选项里隐藏日期和星期。"),
@@ -1105,7 +1106,7 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
                 line(x, 2., x, 6.);
             }
         }
-        Metric::Disk | Metric::Image | Metric::Text => {
+        Metric::Disk | Metric::Image | Metric::Text | Metric::Spectrum => {
             super::canvas_stage::component_icon(p, c, m, color);
         }
         Metric::Network => {

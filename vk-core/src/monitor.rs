@@ -409,7 +409,7 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
             )
         }
         Metric::SystemPower => (optional(r.system_watts, " W"), "整机功耗".into(), None),
-        Metric::Image => (String::new(), String::new(), None),
+        Metric::Image | Metric::Spectrum => Default::default(),
         Metric::Cpu => (
             optional(r.cpu_pct, "%"),
             format!("{}  |  {}", r.cpu_name, stats(r.cpu_temp, r.cpu_watts)),
@@ -687,6 +687,7 @@ pub struct Renderer {
     readout_digit_step: [Option<f32>; 3],
     warning_breathing: temperature_warning::Breathing,
     live_banner: Option<crate::live_banner::BannerText>,
+    spectrum: Option<crate::spectrum::Bands>,
     pub wallpaper_warning: Option<String>,
 }
 impl Renderer {
@@ -708,9 +709,39 @@ impl Renderer {
             font,
             warning_breathing: Default::default(),
             live_banner: None,
+            spectrum: None,
             wallpaper_warning: None,
         }
     }
+    /// Display-only input, separate from sensor readings, IPC, and persisted layout.
+    pub fn set_spectrum(&mut self, bands: Option<crate::spectrum::Bands>) -> bool {
+        if self.spectrum == bands {
+            return false;
+        }
+        self.spectrum = bands;
+        true
+    }
+
+    fn draw_spectrum(&mut self, tile: Tile, accent: [u8; 4], ink: [u8; 4]) {
+        self.txt(tile.x + 10, tile.y + 5, 0, "输出频谱", tile.w - 20, ink);
+        let Some(bands) = self.spectrum else {
+            self.txt(tile.x + 10, tile.y + 23, 1, "--", tile.w - 20, ink);
+            return;
+        };
+        let bars = bands.levels();
+        let width = (tile.w - 20) / bars.len() as u32;
+        let height = tile.h - 35;
+        let bottom = tile.y + tile.h - 8;
+        for (i, level) in bars.into_iter().enumerate() {
+            let x = tile.x + 10 + i as u32 * width;
+            let bar = u32::from(level) * height / 100;
+            rect(&mut self.frame, x, bottom, width - 3, 1, ink);
+            if bar > 0 {
+                rect(&mut self.frame, x, bottom - bar, width - 3, bar, accent);
+            }
+        }
+    }
+
     /// Refresh the current wallpaper on the next render, even when its path is unchanged.
     pub fn reload_wallpaper(&mut self) {
         self.cached = None;
@@ -966,7 +997,7 @@ impl Renderer {
                 continue;
             }
             if let Some(instrument) = &card.instrument
-                && !matches!(card.metric, Metric::Disk | Metric::Text)
+                && !matches!(card.metric, Metric::Disk | Metric::Text | Metric::Spectrum)
             {
                 instruments::draw(
                     self,
@@ -1046,6 +1077,10 @@ impl Renderer {
             let t = card.metric;
             if t == Metric::Text {
                 self.draw_template(b, card, r, card.highlight.unwrap_or(main_ink));
+                continue;
+            }
+            if t == Metric::Spectrum {
+                self.draw_spectrum(b, card.accent, card.highlight.unwrap_or(main_ink));
                 continue;
             }
             let (main, mut detail, activity) = if t == Metric::Disk {

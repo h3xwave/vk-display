@@ -34,13 +34,14 @@ pub enum Metric {
     Music,
     Clock,
     Image,
+    Spectrum,
 }
 impl Metric {
     pub const fn supports_temperature_warning(self) -> bool {
         matches!(self, Self::Cpu | Self::Gpu)
     }
 
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Fan,
         Self::Cpu,
         Self::Gpu,
@@ -52,6 +53,7 @@ impl Metric {
         Self::Clock,
         Self::Music,
         Self::Image,
+        Self::Spectrum,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -66,6 +68,7 @@ impl Metric {
             Self::Music => "正在播放",
             Self::Clock => "数字时钟",
             Self::Image => "图片素材",
+            Self::Spectrum => "输出频谱",
         }
     }
 }
@@ -435,6 +438,7 @@ impl Card {
             Metric::Music => [246, 153, 204, 255],
             Metric::Clock => [123, 186, 250, 255],
             Metric::Image => [105, 188, 193, 255],
+            Metric::Spectrum => [106, 213, 202, 255],
         };
         Self {
             metric,

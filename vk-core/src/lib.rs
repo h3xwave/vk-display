@@ -17,6 +17,7 @@ pub mod panel;
 pub mod preview;
 mod protocol;
 pub mod recovery;
+pub mod spectrum;
 pub mod theme_file;
 pub mod theme_package;
 

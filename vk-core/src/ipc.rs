@@ -51,6 +51,13 @@ pub enum Request {
         generation: u64,
         enabled: bool,
     },
+    /// Runtime permission for aggregate default-output spectrum only.
+    SetOutputSpectrum {
+        instance: String,
+        base: u64,
+        generation: u64,
+        allowed: bool,
+    },
     PushNumber {
         instance: String,
         base: u64,
@@ -327,12 +334,20 @@ pub struct SessionLockStatus {
     pub state: SessionLockState,
 }
 
-/// Only the input authorization; never the current display value.
+impl SessionLockStatus {
+    pub fn confirmed_unlocked(self) -> bool {
+        self.listening && self.state == SessionLockState::Unlocked
+    }
+}
+
+/// Runtime authorization only; never the underlying display data.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NumberInputStatus {
+pub struct RuntimePermission {
     pub enabled: bool,
     pub generation: u64,
 }
+
+pub type NumberInputStatus = RuntimePermission;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -398,6 +413,9 @@ pub struct State {
     pub local_json_configured: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number_input: Option<NumberInputStatus>,
+    /// Capability and opt-in only; no acoustic data or endpoint identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_spectrum_permission: Option<RuntimePermission>,
 }
 impl State {
     pub fn output_is_black(&self) -> bool {

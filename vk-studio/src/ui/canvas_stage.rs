@@ -233,6 +233,11 @@ pub(super) fn component_icon(painter: &Painter, c: egui::Pos2, metric: Metric, i
             }
             line(-4., 1., 4., 1.);
         }
+        Metric::Spectrum => {
+            for (x, height) in [(-6., 3.), (-2., 9.), (2., 6.), (6., 4.)] {
+                line(x, 5., x, 5. - height);
+            }
+        }
         Metric::Text => {
             line(-5., -5., 5., -5.);
             line(0., -5., 0., 5.);

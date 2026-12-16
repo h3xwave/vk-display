@@ -4,6 +4,7 @@ mod live_banner;
 mod local_json;
 mod local_number;
 mod output_color;
+mod output_spectrum;
 mod page_rotation;
 #[cfg(any(windows, test))]
 mod preset_menu;
