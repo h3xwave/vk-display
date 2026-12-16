@@ -642,6 +642,18 @@ impl BackgroundGradient {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperFit {
+    #[default]
+    Cover,
+    Contain,
+}
+impl WallpaperFit {
+    fn is_cover(&self) -> bool {
+        *self == Self::Cover
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Background {
@@ -653,6 +665,8 @@ pub struct Background {
     #[serde(skip_serializing_if = "disabled")]
     pub light_lcd: bool,
     pub crop: [u16; 4],
+    #[serde(skip_serializing_if = "WallpaperFit::is_cover")]
+    pub wallpaper_fit: WallpaperFit,
     pub blur: u8,
     pub dim: u8,
     pub effect: Effect,
@@ -669,6 +683,7 @@ impl Default for Background {
             gradient: None,
             light_lcd: false,
             crop: [0, 0, 10000, 10000],
+            wallpaper_fit: WallpaperFit::Cover,
             blur: 0,
             dim: 28,
             effect: Effect::Off,
@@ -1274,6 +1289,30 @@ mod tests {
             end: [500, 500],
         });
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn wallpaper_fit_defaults_to_legacy_cover_and_contain_saves_and_reloads() {
+        let old: Config = toml::from_str(
+            "[background]\npath = 'wallpaper.png'\ncrop = [20, 30, 9000, 8000]\nblur = 4\ndim = 32\n",
+        ).unwrap();
+        assert_eq!(old.background.wallpaper_fit, WallpaperFit::Cover);
+        assert!(!old.to_toml().unwrap().contains("wallpaper_fit"));
+        let dir = std::env::temp_dir().join(random_id().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("working.toml");
+        let mut draft = old;
+        draft.background.wallpaper_fit = WallpaperFit::Contain;
+        draft
+            .presets
+            .push(Preset::capture("完整壁纸".into(), &draft));
+        draft.save(&path).unwrap();
+        let restored = Config::load(&path).unwrap();
+        assert_eq!(restored, draft);
+        let mut target = Config::default();
+        restored.presets.last().unwrap().apply(&mut target);
+        assert_eq!(target.background, draft.background);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

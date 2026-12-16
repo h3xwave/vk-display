@@ -226,7 +226,7 @@ fn write_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, random_id};
+    use crate::config::{Config, WallpaperFit, random_id};
 
     #[test]
     fn package_round_trips_pixels_without_paths_and_never_overwrites() {
@@ -239,8 +239,17 @@ mod tests {
         let mut original = Config::default();
         original.background.path = source.to_str().unwrap().into();
         original.background.crop = [500, 500, 9000, 9000];
+        original.background.wallpaper_fit = WallpaperFit::Contain;
         original.background.dim = 0;
         let preset = Preset::capture("Wall".into(), &original);
+        let portable_json = root.join("layout.json");
+        crate::theme_file::export(&portable_json, preset.clone()).unwrap();
+        let shared = crate::theme_file::import(&portable_json)
+            .unwrap()
+            .visual
+            .unwrap();
+        assert!(shared.background.path.is_empty());
+        assert_eq!(shared.background.wallpaper_fit, WallpaperFit::Contain);
         export(&path, &root, preset.clone()).unwrap();
         let raw = fs::read(&path).unwrap();
         assert!(!raw.windows(19).any(|v| v == b"private-source-name"));
@@ -253,6 +262,7 @@ mod tests {
         let background = root.join(&visual.background.path);
         assert!(!background.exists());
         assert_eq!(visual.background.crop, original.background.crop);
+        assert_eq!(visual.background.wallpaper_fit, WallpaperFit::Contain);
         asset.unwrap().save().unwrap().keep();
         assert_eq!(
             load_wallpaper(&visual.background.path, &root)

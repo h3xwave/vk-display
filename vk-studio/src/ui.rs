@@ -1117,6 +1117,7 @@ impl App {
                     reload_wallpaper = true;
                 }
             });
+            wallpaper::fit_controls(ui, b);
             self.wallpaper.show(ui, &mut b.crop);
             egui::CollapsingHeader::new("精确裁切").show(ui, |ui| {
                 ui.horizontal_wrapped(|u| {

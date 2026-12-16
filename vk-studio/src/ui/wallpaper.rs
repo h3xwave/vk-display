@@ -4,6 +4,29 @@ use super::{
     Color32, ColorImage, TextureHandle, TextureOptions, crop_from_drag, egui, wallpaper_thumbnail,
 };
 use std::{io, path::Path, sync::mpsc, thread};
+use vk_core::config::{Background, WallpaperFit};
+
+pub(super) fn fit_controls(ui: &mut egui::Ui, background: &mut Background) {
+    // Keep a retained non-default choice resettable even after clearing the image.
+    let can_choose = !background.path.is_empty() || background.wallpaper_fit != WallpaperFit::Cover;
+    ui.add_enabled_ui(can_choose, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("构图");
+            ui.selectable_value(
+                &mut background.wallpaper_fit,
+                WallpaperFit::Cover,
+                "铺满裁剪",
+            )
+            .on_hover_text("保持比例填满副屏，可能裁掉所选区域的边缘。");
+            ui.selectable_value(
+                &mut background.wallpaper_fit,
+                WallpaperFit::Contain,
+                "完整显示",
+            )
+            .on_hover_text("将所选裁切区完整居中显示，不足处留黑。");
+        });
+    });
+}
 
 struct Decoder {
     requests: mpsc::SyncSender<String>,
@@ -218,7 +241,7 @@ impl CropPreview {
             egui::Stroke::new(2.0_f32, Color32::LIGHT_BLUE),
             egui::StrokeKind::Inside,
         );
-        ui.small("在缩略图上拖出裁切区；后台保持屏幕比例填满。");
+        ui.small("在缩略图上拖出裁切区；实际构图以画布预览为准。");
     }
 }
 
@@ -321,6 +344,144 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_path_can_reset_cover_after_the_clear_button() {
+        clear_path_then_restore_cover(true);
+    }
+
+    #[test]
+    fn wallpaper_path_can_reset_cover_after_clearing_the_text_field() {
+        clear_path_then_restore_cover(false);
+    }
+
+    fn clear_path_then_restore_cover(use_clear_button: bool) {
+        use super::super::{Job, theme_io::Action};
+        use vk_core::{config::Preset, ipc::Request};
+
+        let original = "not-loaded.png";
+        let dir = std::env::temp_dir().join(vk_core::config::random_id().unwrap());
+        let ctx = egui::Context::default();
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let (_backend, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Default::default(), dir.join("config.toml"), None);
+        app.online = true;
+        app.inspector = Inspector::Background;
+        app.draft.background.path = original.into();
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1220., 1650.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let click = |app: &mut App, label: &str| {
+            let pos = draw(app, vec![])
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let center = t.pos + t.galley.size() / 2.;
+                        s.clip_rect.contains(center).then_some(center)
+                    }
+                    _ => None,
+                })
+                .expect(label);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(
+                app,
+                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+            );
+        };
+        click(&mut app, "完整显示");
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Contain);
+        if use_clear_button {
+            click(&mut app, "清除");
+        } else {
+            click(&mut app, original);
+            let key = |key, modifiers| egui::Event::Key {
+                key,
+                modifiers,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+            };
+            draw(
+                &mut app,
+                vec![
+                    key(egui::Key::A, egui::Modifiers::COMMAND),
+                    key(egui::Key::Backspace, egui::Modifiers::NONE),
+                ],
+            );
+        }
+        assert!(app.draft.background.path.is_empty());
+        assert_eq!(
+            app.draft.background.wallpaper_fit,
+            WallpaperFit::Contain,
+            "clearing the image does not silently reset the choice"
+        );
+        click(&mut app, "铺满裁剪");
+        assert_eq!(
+            app.draft.background.wallpaper_fit,
+            WallpaperFit::Cover,
+            "Cover must be reachable without choosing another image"
+        );
+        click(&mut app, "完整显示");
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Cover);
+
+        click(&mut app, "撤销");
+        assert!(app.draft.background.path.is_empty());
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Contain);
+        click(&mut app, "撤销");
+        assert_eq!(
+            app.draft.background.path, original,
+            "reset adds only one undo step"
+        );
+        click(&mut app, "重做");
+        assert!(app.draft.background.path.is_empty());
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Contain);
+        click(&mut app, "重做");
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Cover);
+        assert!(app.wallpaper.decoder.is_none());
+        assert!(!app.theme_io.busy() && !dir.exists());
+        assert!(
+            !jobs
+                .try_iter()
+                .any(|job| matches!(job, Job::Request(Request::Probe)))
+        );
+        assert!(!app.draft.to_toml().unwrap().contains("wallpaper_fit"));
+
+        // Exercise the Studio file worker used by the actual export menu,
+        // without opening the platform's destination picker.
+        fs::create_dir(&dir).unwrap();
+        for extension in ["json", "vktheme"] {
+            let path = dir.join(format!("legacy-compatible.{extension}"));
+            let preset = Preset::capture("兼容主题".into(), &app.draft);
+            app.start_theme_file(Action::Export(path.clone(), Box::new(preset)), &ctx);
+            let start = Instant::now();
+            while app.theme_io.busy() {
+                assert!(start.elapsed() < TIMEOUT);
+                draw(&mut app, vec![]);
+                thread::yield_now();
+            }
+            assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+            let bytes = fs::read(path).unwrap();
+            let field = b"wallpaper_fit";
+            assert!(!bytes.windows(field.len()).any(|w| w == field));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn inspector_load_error_retry_and_drag_use_the_original_crop_coordinates() {
         let dir = std::env::temp_dir().join(vk_core::config::random_id().unwrap());
         fs::create_dir(&dir).unwrap();
@@ -382,6 +543,11 @@ mod tests {
         };
         draw(&mut app, vec![]);
         assert!(app.wallpaper.decoder.is_none());
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Cover);
+        click(&mut app, "完整显示");
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Contain);
+        assert_eq!(app.draft.background.crop, [500, 500, 4000, 5000]);
+        assert!(app.wallpaper.decoder.is_none());
         click(&mut app, "载入裁切图");
         assert!(matches!(app.wallpaper.status, Status::Failed(_)));
         let path = dir.join("fixture.png");
@@ -414,6 +580,9 @@ mod tests {
         );
         draw(&mut app, vec![egui::Event::PointerMoved(end)]);
         draw(&mut app, vec![button(end, false)]);
+        assert_eq!(app.draft.background.crop, [2000, 2000, 6000, 6000]);
+        click(&mut app, "铺满裁剪");
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Cover);
         assert_eq!(app.draft.background.crop, [2000, 2000, 6000, 6000]);
         click(&mut app, "重新载入裁切图");
         assert!(matches!(app.wallpaper.status, Status::Failed(_)));

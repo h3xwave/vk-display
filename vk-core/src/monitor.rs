@@ -1,6 +1,8 @@
 use crate::{
     HEIGHT, WIDTH,
-    config::{Background, BackgroundGradient, CardStyle, Config, Effect, Metric, layout},
+    config::{
+        Background, BackgroundGradient, CardStyle, Config, Effect, Metric, WallpaperFit, layout,
+    },
 };
 use cosmic_text::{
     Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
@@ -733,6 +735,7 @@ impl Renderer {
             cached_root != root
                 || b.path != background.path
                 || b.crop != background.crop
+                || b.wallpaper_fit != background.wallpaper_fit
                 || b.blur != background.blur
         }) {
             self.cached = Some((root.to_path_buf(), background.clone()));
@@ -1385,17 +1388,28 @@ fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
         (w * iw / 10000).max(1).min(iw - left),
         (h * ih / 10000).max(1).min(ih - top),
     );
-    let im = im.crop_imm(left, top, w, h).resize_to_fill(
-        WIDTH as u32,
-        HEIGHT as u32,
-        image::imageops::FilterType::Triangle,
-    );
+    let (width, height) = (WIDTH as u32, HEIGHT as u32);
+    let crop = im.crop_imm(left, top, w, h);
+    let triangle = image::imageops::FilterType::Triangle;
+    let im = match b.wallpaper_fit {
+        WallpaperFit::Cover => crop.resize_to_fill(width, height, triangle),
+        WallpaperFit::Contain => crop.resize(width, height, triangle),
+    };
     let im = if b.blur == 0 {
         im.to_rgba8()
     } else {
         im.blur(f32::from(b.blur)).to_rgba8()
     };
-    Ok(Some(im.into_raw()))
+    if im.dimensions() == (width, height) {
+        return Ok(Some(im.into_raw()));
+    }
+    // Contain can leave bars. Place the blurred image in the existing cached
+    // wallpaper source; transparent padding is flattened to black as before.
+    let mut base = image::RgbaImage::new(width, height);
+    let left = i64::from((width - im.width()) / 2);
+    let top = i64::from((height - im.height()) / 2);
+    image::imageops::replace(&mut base, &im, left, top);
+    Ok(Some(base.into_raw()))
 }
 fn outline(p: &mut Pixmap, b: Tile, color: [u8; 4]) {
     for (x, y, w, h) in [
@@ -1722,6 +1736,83 @@ mod tests {
                 .all(|b| b.x + b.w <= WIDTH as u32 && b.y + b.h <= HEIGHT as u32)
         );
     }
+    #[test]
+    fn wallpaper_fit_keeps_cover_pixels_and_contains_the_selected_crop_in_both_renderers() {
+        let dir = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("wallpaper.png");
+        let green = [36, 160, 28, 255];
+        let blue = [18, 56, 208, 255];
+        let image = image::RgbaImage::from_fn(12, 12, |_, y| {
+            image::Rgba(match y {
+                0..=2 => [222, 40, 26, 255],
+                3..=6 => green,
+                _ => blue,
+            })
+        });
+        image.save(&path).unwrap();
+        let mut cfg = Config {
+            background: Background {
+                path: "wallpaper.png".into(),
+                crop: [0, 2500, 10000, 7500],
+                dim: 0,
+                ..Background::default()
+            },
+            ..Config::default()
+        };
+        cfg.cards.iter_mut().for_each(|card| card.visible = false);
+        let historic = image::DynamicImage::ImageRgba8(image)
+            .crop_imm(0, 3, 12, 9)
+            .resize_to_fill(
+                WIDTH as u32,
+                HEIGHT as u32,
+                image::imageops::FilterType::Triangle,
+            );
+        cfg.background.blur = 3;
+        assert_eq!(
+            read_wallpaper(&cfg.background, &dir).unwrap().unwrap(),
+            historic.blur(3.).to_rgba8().into_raw()
+        );
+        cfg.background.blur = 0;
+
+        let mut renderer = Renderer::new();
+        let reading = Reading::default();
+        let cover = renderer.render(&cfg, &reading, &dir, 0).to_vec();
+        let at = |x: usize, y: usize| (y * WIDTH + x) * 4;
+        let a = at(239, 50);
+        assert_ne!(&cover[a..a + 4], &[0, 0, 0, 255]);
+        cfg.background.wallpaper_fit = WallpaperFit::Contain;
+        let contain = renderer.render(&cfg, &reading, &dir, 0).to_vec();
+        assert_eq!(
+            renderer.render_live(&cfg, &reading, &dir, 0, 0, None),
+            &contain
+        );
+        for (x, y, color) in [
+            (239, 50, [0, 0, 0, 255]),
+            (240, 50, green),
+            (719, 50, green),
+            (720, 50, [0, 0, 0, 255]),
+            (480, HEIGHT - 30, blue),
+        ] {
+            let index = at(x, y);
+            assert_eq!(&contain[index..index + 4], &color);
+        }
+        // Repeated frames and a dim-only update reuse the fitted image even
+        // after the source has gone. No file access on the steady render path.
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            renderer.render_live(&cfg, &reading, &dir, 0, 0, None),
+            &contain
+        );
+        cfg.background.dim = 50;
+        let dimmed = renderer.render_live(&cfg, &reading, &dir, 0, 0, None);
+        let center = at(480, 50);
+        assert_eq!(&dimmed[center..center + 4], &[18, 80, 14, 255]);
+        assert_eq!(&dimmed[a..a + 4], &[0, 0, 0, 255]);
+        assert!(renderer.wallpaper_warning.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn wallpaper_dim_reuses_decoded_source_and_explicit_reload_recovers() {
         let dir = std::env::temp_dir().join(crate::config::random_id().unwrap());
