@@ -58,8 +58,12 @@ pub fn choose_image() -> Option<String> {
     choose_with_filter("图像\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0\0")
 }
 
-pub fn choose_card_image() -> Option<String> {
-    choose_with_filter("PNG / GIF / SVG 图片\0*.png;*.gif;*.svg\0\0")
+pub fn choose_card_image(slot: vk_core::image_card::ImageSlot) -> Option<String> {
+    use vk_core::image_card::ImageSlot;
+    choose_with_filter(match slot {
+        ImageSlot::Main => "PNG / GIF / SVG 图片\0*.png;*.gif;*.svg\0\0",
+        ImageSlot::Alternate => "PNG 图片\0*.png\0\0",
+    })
 }
 
 fn choose_with_filter(filter: &str) -> Option<String> {

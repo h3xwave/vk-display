@@ -1015,12 +1015,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     instance: req,
                     base,
                     card,
+                    slot,
                 } => {
                     // A tray preset switch may have reused this slot while Studio decoded.
                     if req != instance || base != version.number {
                         response = Response::err("后台或配置已变更，请重新导入图片");
                     } else if let Some(image) = cfg.cards.get(card).and_then(|c| c.image.as_ref()) {
-                        match renderer.reload_image(profile_root, image) {
+                        match renderer.reload_image(profile_root, image, slot) {
                             Ok(reloaded) => controls_changed |= reloaded,
                             Err(e) => response = Response::err(format!("图片未重新导入：{e}")),
                         }

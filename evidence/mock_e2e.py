@@ -358,11 +358,11 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
 
         # Refresh a replaced image through the real IPC and shared framebuffer.
         # No external image tools, file watcher, or simulated device probe.
-        def write_picture(rgb):
+        def write_picture(rgb, name="picture.png"):
             def chunk(tag, data):
                 return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
             header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-            (d / "picture.png").write_bytes(
+            (d / name).write_bytes(
                 b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
                 + chunk(b"IDAT", zlib.compress(b"\0" + bytes(rgb))) + chunk(b"IEND", b"")
             )
@@ -394,6 +394,72 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         wait_until(lambda: state()["frame_no"] > refresh["state"]["frame_no"])
         assert rgb(snap("png-replaced.bmp"), 130, 110) == blue
         print("picture card reload updates actual pixels without a config revision: PASS")
+
+        # Keep a single static card so another sensor or clock cannot dirty it.
+        conditional = json.loads(json.dumps(image_config))
+        conditional["sensor"]["interval_ms"] = 1000
+        conditional["display"]["dirty_check"] = True
+        backup = d / "conditional.png"
+        orange, green = [241, 90, 8], [26, 218, 101]
+        write_picture(orange, backup.name)
+        rule = {"sensor": "cpu", "threshold_c": 54, "alternate_path": backup.name}
+        conditional["cards"][0]["image"]["temperature_swap"] = rule
+        saved_backup = "second-hot-picture.png"
+        write_picture(green, saved_backup)
+        saved_card = json.loads(json.dumps(conditional["cards"][0]))
+        saved_card["image"]["temperature_swap"]["alternate_path"] = saved_backup
+        conditional["presets"] = [{"name": "Temperature picture", "cards": [saved_card]}]
+        current = state()
+        changed = request("update", instance=current["instance"], base=current["revision"],
+                          config=conditional)
+        assert changed["ok"]
+        wait_until(lambda: state()["frame_no"] > current["frame_no"])
+        assert state()["reading"]["cpu_temp"] == rule["threshold_c"]
+        assert rgb(snap("conditional-png-boundary.bmp"), 130, 110) == orange
+        # The authorized editing response and persisted scene retain each file;
+        # printed CLI status omits just the newly added alternate paths.
+        wait_until(lambda: state()["persisted"])
+        private_config = state()["config"]
+        with cfg.open("rb") as f:
+            saved_config = tomllib.load(f)
+        printed = subprocess.run([daemon, "ctl", *config_args, "status"],
+                                 check=True, capture_output=True, timeout=5).stdout
+        public_config = json.loads(printed)["state"]["config"]
+        for cards, original_cards, saved_cards, name in [
+            (public_config["cards"], private_config["cards"], saved_config["cards"], backup.name),
+            (public_config["presets"][0]["cards"], private_config["presets"][0]["cards"],
+             saved_config["presets"][0]["cards"], saved_backup),
+        ]:
+            assert cards[0]["image"]["path"] == "picture.png"
+            assert cards[0]["image"]["temperature_swap"] == {"sensor": "cpu", "threshold_c": 54}
+            assert original_cards[0]["image"]["temperature_swap"]["alternate_path"] == name
+            assert saved_cards[0]["image"]["temperature_swap"]["alternate_path"] == name
+            assert name.encode() not in printed
+        after = state()
+        time.sleep(1.15)
+        assert state()["frame_no"] == after["frame_no"]
+        backup.write_bytes(b"damaged PNG")
+        refused = request("reload_image", instance=after["instance"], base=after["revision"],
+                          card=0, slot="alternate")
+        assert not refused["ok"]
+        assert rgb(snap("conditional-png-kept.bmp"), 130, 110) == orange
+        write_picture(green, backup.name)
+        reloaded = request("reload_image", instance=after["instance"], base=after["revision"],
+                           card=0, slot="alternate")
+        assert reloaded["ok"] and reloaded["state"]["revision"] == after["revision"]
+        wait_until(lambda: state()["frame_no"] > after["frame_no"])
+        assert rgb(snap("conditional-png-reloaded.bmp"), 130, 110) == green
+
+        # The other built-in channel remains below its new threshold.
+        rule.update(sensor="gpu", threshold_c=59)
+        current = state()
+        changed = request("update", instance=current["instance"], base=current["revision"],
+                          config=conditional)
+        assert changed["ok"]
+        wait_until(lambda: state()["frame_no"] > current["frame_no"])
+        assert state()["reading"]["gpu_temp"] < rule["threshold_c"]
+        assert rgb(snap("conditional-png-main.bmp"), 130, 110) == blue
+        print("temperature PNG switches actual pixels at equality and retains dirty-frame and reload behavior: PASS")
 
         # Ordinary two-frame GIF: one-pixel screen, two palette colors and
         # GIF centisecond delays. No image library is needed on CI runners.

@@ -43,10 +43,11 @@ pub(crate) fn verify_portable(p: &Preset) -> io::Result<()> {
     {
         return Err(invalid("共享主题不可引用文件路径"));
     }
+    use crate::image_card::ImageSlot;
     if p.cards.iter().any(|card| {
-        card.image
-            .as_ref()
-            .is_some_and(|image| !image.path.is_empty())
+        card.image.as_ref().is_some_and(|image| {
+            image.source(ImageSlot::Main).is_some() || image.source(ImageSlot::Alternate).is_some()
+        })
     }) {
         return Err(invalid("共享主题不可引用组件图片路径"));
     }
@@ -90,7 +91,7 @@ pub(crate) fn strip_local_paths(theme: &mut Preset) -> String {
         .iter_mut()
         .filter_map(|card| card.image.as_mut())
     {
-        image.path.clear();
+        image.clear_local_assets();
     }
     theme.visual.as_mut().map_or_else(String::new, |visual| {
         std::mem::take(&mut visual.background.path)

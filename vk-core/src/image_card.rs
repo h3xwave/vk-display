@@ -2,7 +2,13 @@
 mod gif_animation;
 #[cfg(any(windows, test))]
 mod svg;
-use crate::{HEIGHT, WIDTH, monitor::Tile};
+#[cfg(test)]
+mod temperature_tests;
+use crate::{
+    HEIGHT, WIDTH,
+    config::TemperatureWarning,
+    monitor::{Reading, Tile},
+};
 use image::{ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,6 +29,8 @@ pub struct ImageCard {
     pub path: String,
     pub scale: u16,
     pub opacity: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature_swap: Option<TemperatureSwap>,
 }
 
 impl Default for ImageCard {
@@ -31,6 +39,7 @@ impl Default for ImageCard {
             path: String::new(),
             scale: 100,
             opacity: 100,
+            temperature_swap: None,
         }
     }
 }
@@ -40,10 +49,85 @@ impl ImageCard {
         (10..=200).contains(&self.scale)
             && self.opacity <= 100
             && (self.path.is_empty() || local_format(&self.path).is_some())
+            && self.temperature_swap.as_ref().is_none_or(|rule| {
+                self.supports_temperature_swap()
+                    && TemperatureWarning::RANGE_C.contains(&rule.threshold_c)
+                    && (rule.alternate_path.is_empty()
+                        || local_format(&rule.alternate_path) == Some(Format::Png))
+            })
+    }
+
+    pub fn supports_temperature_swap(&self) -> bool {
+        local_format(&self.path) == Some(Format::Png)
+    }
+
+    pub fn source(&self, slot: ImageSlot) -> Option<&str> {
+        let path = match slot {
+            ImageSlot::Main => &self.path,
+            ImageSlot::Alternate => &self.temperature_swap.as_ref()?.alternate_path,
+        };
+        (!path.is_empty()).then_some(path)
+    }
+
+    pub(crate) fn selected_alternate(&self, reading: &Reading) -> Option<&str> {
+        let rule = self.temperature_swap.as_ref()?;
+        let temperature = match rule.sensor {
+            TemperatureSensor::Cpu => reading.cpu_temp,
+            TemperatureSensor::Gpu => reading.gpu_temp,
+        }?;
+        let alternate = self.source(ImageSlot::Alternate)?;
+        (self.opacity != 0
+            && temperature >= rule.threshold_c
+            && alternate != self.path
+            && self.supports_temperature_swap())
+        .then_some(alternate)
+    }
+
+    pub fn clear_local_assets(&mut self) {
+        self.path.clear();
+        self.temperature_swap = None;
     }
 
     pub fn shows_gif(&self) -> bool {
         self.opacity != 0 && local_format(&self.path) == Some(Format::Gif)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageSlot {
+    #[default]
+    Main,
+    Alternate,
+}
+impl ImageSlot {
+    pub fn is_main(&self) -> bool {
+        *self == Self::Main
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TemperatureSensor {
+    Cpu,
+    Gpu,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TemperatureSwap {
+    pub sensor: TemperatureSensor,
+    pub threshold_c: i16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alternate_path: String,
+}
+impl Default for TemperatureSwap {
+    fn default() -> Self {
+        Self {
+            sensor: TemperatureSensor::Cpu,
+            threshold_c: TemperatureWarning::default().threshold_c,
+            alternate_path: String::new(),
+        }
     }
 }
 
@@ -97,9 +181,17 @@ impl Asset {
     }
 }
 
-fn decode(name: &str, root: &Path) -> io::Result<Asset> {
-    let format =
-        local_format(name).ok_or_else(|| io::Error::other("仅支持本地 PNG、GIF 或静态 SVG"))?;
+fn decode(name: &str, root: &Path, slot: ImageSlot) -> io::Result<Asset> {
+    let format = match (slot, local_format(name)) {
+        (ImageSlot::Alternate, Some(Format::Png)) => Format::Png,
+        (ImageSlot::Alternate, _) => {
+            return Err(io::Error::other("高温备用图片仅支持本地静态 PNG"));
+        }
+        (ImageSlot::Main, Some(format)) => format,
+        (ImageSlot::Main, None) => {
+            return Err(io::Error::other("仅支持本地 PNG、GIF 或静态 SVG"));
+        }
+    };
     let path = root.join(name);
     if format == Format::Svg {
         return read_local_svg(&path);
@@ -115,14 +207,31 @@ fn decode(name: &str, root: &Path) -> io::Result<Asset> {
     } else {
         PNG_FILE_BYTES
     };
-    let meta = std::fs::metadata(&path)?;
+    #[cfg(windows)]
+    let anchored = if slot == ImageSlot::Alternate {
+        // This new binding is restricted to a fixed local disk; validate
+        // the ordinary file and decode through the same handle.
+        let absolute = std::path::absolute(&path)?;
+        Some(crate::local_file::AnchoredFile::attach(&absolute)?.read()?)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let anchored: Option<File> = None;
+    let meta = match &anchored {
+        Some(file) => file.metadata()?,
+        None => std::fs::metadata(&path)?,
+    };
     if !meta.is_file() || meta.len() > max {
         return Err(io::Error::other(format!(
             "图片必须是普通文件，大小不得超过 {} MiB",
             max / (1024 * 1024)
         )));
     }
-    let file = File::open(path)?;
+    let file = match anchored {
+        Some(file) => file,
+        None => File::open(path)?,
+    };
     if format == Format::Gif {
         return gif_animation::decode(file.take(max)).map(Asset::Gif);
     }
@@ -154,8 +263,8 @@ fn read_local_svg(_path: &Path) -> io::Result<Asset> {
 }
 
 /// Fully validate the same asset used for output; the inspector displays its first frame.
-pub fn load(name: &str, root: &Path) -> io::Result<RgbaImage> {
-    Ok(match decode(name, root)? {
+pub fn load(name: &str, root: &Path, slot: ImageSlot) -> io::Result<RgbaImage> {
+    Ok(match decode(name, root, slot)? {
         Asset::Still(pixels) => pixels,
         Asset::Gif(animation) => animation.first(),
     })
@@ -163,22 +272,27 @@ pub fn load(name: &str, root: &Path) -> io::Result<RgbaImage> {
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    items: HashMap<PathBuf, Option<Asset>>,
+    // The alternate cache must not reuse a main-slot decode that did not
+    // pass the alternate's fixed-volume check on Windows.
+    items: HashMap<(PathBuf, ImageSlot), Option<Asset>>,
     elapsed: Duration,
 }
 
 impl Cache {
-    pub fn retain<'a>(&mut self, root: &Path, names: impl Iterator<Item = &'a str>) {
+    pub fn retain<'a>(&mut self, root: &Path, names: impl Iterator<Item = (ImageSlot, &'a str)>) {
         if !self.items.is_empty() {
-            let active: Vec<_> = names.map(|name| root.join(name)).collect();
-            self.items.retain(|path, _| active.contains(path));
+            let active: Vec<_> = names.map(|(slot, name)| (root.join(name), slot)).collect();
+            self.items.retain(|key, _| active.contains(key));
         }
     }
 
-    pub fn refresh(&mut self, root: &Path, name: &str) -> io::Result<bool> {
-        if let Some(cached) = self.items.get_mut(&root.join(name)) {
+    pub fn refresh(&mut self, root: &Path, card: &ImageCard, slot: ImageSlot) -> io::Result<bool> {
+        let Some(name) = card.source(slot) else {
+            return Ok(false);
+        };
+        if let Some(cached) = self.items.get_mut(&(root.join(name), slot)) {
             // Keep the last good pixels if the file was changed or removed after UI validation.
-            *cached = Some(decode(name, root)?.for_canvas());
+            *cached = Some(decode(name, root, slot)?.for_canvas());
             Ok(true)
         } else {
             Ok(false)
@@ -207,17 +321,38 @@ impl Cache {
         }
     }
 
-    pub fn paint(&mut self, frame: &mut Pixmap, tile: Tile, card: &ImageCard, root: &Path) -> bool {
+    pub fn paint(
+        &mut self,
+        frame: &mut Pixmap,
+        tile: Tile,
+        card: &ImageCard,
+        root: &Path,
+        reading: &Reading,
+    ) -> bool {
         if card.opacity == 0 {
             return true;
         }
-        if card.path.is_empty() {
-            return false;
+        if let Some(path) = card.selected_alternate(reading)
+            && self.paint_slot(frame, tile, card, root, (path, ImageSlot::Alternate))
+        {
+            return true;
         }
+        card.source(ImageSlot::Main)
+            .is_some_and(|path| self.paint_slot(frame, tile, card, root, (path, ImageSlot::Main)))
+    }
+
+    fn paint_slot(
+        &mut self,
+        frame: &mut Pixmap,
+        tile: Tile,
+        card: &ImageCard,
+        root: &Path,
+        (path, slot): (&str, ImageSlot),
+    ) -> bool {
         let asset = self
             .items
-            .entry(root.join(&card.path))
-            .or_insert_with(|| decode(&card.path, root).ok().map(Asset::for_canvas));
+            .entry((root.join(path), slot))
+            .or_insert_with(|| decode(path, root, slot).ok().map(Asset::for_canvas));
         let source = match asset {
             Some(Asset::Still(pixels)) => pixels,
             Some(Asset::Gif(animation)) => animation.pixels(self.elapsed),
@@ -281,6 +416,7 @@ mod tests {
                 path: "card.png".into(),
                 scale: 100,
                 opacity: 50,
+                ..Default::default()
             }),
             placement: Some(CardPlacement {
                 x: 50,
@@ -376,7 +512,7 @@ mod tests {
         assert_eq!(center(&mut renderer, &cfg), red);
         assert!(
             renderer
-                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap())
+                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap(), ImageSlot::Main)
                 .unwrap()
         );
         assert_eq!(center(&mut renderer, &cfg), blue);
@@ -384,7 +520,7 @@ mod tests {
         assert_ne!(center(&mut renderer, &cfg), blue);
         assert!(
             !renderer
-                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap())
+                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap(), ImageSlot::Main)
                 .unwrap()
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -401,6 +537,7 @@ mod tests {
                         path: "private-picture.png".into(),
                         scale: 155,
                         opacity: 32,
+                        ..Default::default()
                     }),
                     visible: false,
                     locked: true,
@@ -411,6 +548,7 @@ mod tests {
                         path: "private-outline.svg".into(),
                         scale: 90,
                         opacity: 73,
+                        ..Default::default()
                     }),
                     ..Card::metric(Metric::Image)
                 },
@@ -564,14 +702,18 @@ mod tests {
         );
         std::fs::write(&path, b"GIF89a").unwrap();
         let image = cfg.cards[0].image.as_ref().unwrap();
-        assert!(renderer.reload_image(&root, image).is_err());
+        assert!(
+            renderer
+                .reload_image(&root, image, ImageSlot::Main)
+                .is_err()
+        );
         assert_eq!(check(&mut renderer, &cfg, time(1000)), [blue, backdrop]);
         cfg.cards[0].visible = false;
         assert_eq!(check(&mut renderer, &cfg, time(1000)), [backdrop; 2]);
         assert_eq!(renderer.next_image_frame(), None);
         assert!(
             !renderer
-                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap())
+                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap(), ImageSlot::Main)
                 .unwrap()
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -627,13 +769,19 @@ mod tests {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><text>请转路径</text></svg>"#,
         )
         .unwrap();
-        let err = renderer.reload_image(&root, &image).unwrap_err();
+        let err = renderer
+            .reload_image(&root, &image, ImageSlot::Main)
+            .unwrap_err();
         assert!(err.to_string().contains("将文字转成路径"));
         assert_eq!(pixels(&mut renderer), [red, background]);
 
         std::fs::write(&path, draw("#043aef")).unwrap();
         assert_eq!(pixels(&mut renderer), [red, background], "no path polling");
-        assert!(renderer.reload_image(&root, &image).unwrap());
+        assert!(
+            renderer
+                .reload_image(&root, &image, ImageSlot::Main)
+                .unwrap()
+        );
         assert_eq!(pixels(&mut renderer), [blue, background]);
         assert_eq!(renderer.next_image_frame(), None);
         std::fs::remove_dir_all(root).unwrap();
@@ -644,9 +792,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vk-image-{}", random_id().unwrap()));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("bad.png"), b"not a PNG").unwrap();
-        assert!(load("bad.png", &root).is_err());
-        assert!(load("https://example.invalid/test.png", &root).is_err());
-        assert!(load("test.svg", &root).is_err());
+        assert!(load("bad.png", &root, ImageSlot::Main).is_err());
+        assert!(load("https://example.invalid/test.png", &root, ImageSlot::Main).is_err());
+        assert!(load("test.svg", &root, ImageSlot::Main).is_err());
         let mut cfg = Config {
             cards: vec![Card::metric(Metric::Image)],
             ..Default::default()

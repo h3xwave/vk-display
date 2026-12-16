@@ -3,22 +3,51 @@ use super::{
     App, Card, ColorImage, DraftBase, Metric, Paint, TextureHandle, TextureOptions, egui, inspector,
 };
 use std::{io, path::Path, sync::mpsc, thread};
-use vk_core::ipc::Request;
+use vk_core::{
+    config::TemperatureWarning,
+    image_card::{ImageSlot, TemperatureSensor, TemperatureSwap},
+    ipc::Request,
+};
 
 struct Reply {
     base: DraftBase,
-    slot: usize,
+    card: usize,
     original: Card,
+    slot: ImageSlot,
     path: String,
     receiver: mpsc::Receiver<io::Result<ColorImage>>,
 }
 
 #[derive(Default)]
-pub(super) struct Import {
+struct SlotInput {
     path: String,
-    pending: Option<Reply>,
     preview: Option<(String, TextureHandle)>,
+}
+
+#[derive(Default)]
+pub(super) struct Import {
+    main: SlotInput,
+    alternate: SlotInput,
+    pending: Option<Reply>,
     notice: Option<String>,
+}
+
+impl Import {
+    fn input(&mut self, slot: ImageSlot) -> &mut SlotInput {
+        match slot {
+            ImageSlot::Main => &mut self.main,
+            ImageSlot::Alternate => &mut self.alternate,
+        }
+    }
+}
+
+fn import_label(slot: ImageSlot, repeat: bool) -> &'static str {
+    match (slot, repeat) {
+        (ImageSlot::Main, false) => "导入图片",
+        (ImageSlot::Main, true) => "重新导入图片",
+        (ImageSlot::Alternate, false) => "导入备用 PNG",
+        (ImageSlot::Alternate, true) => "重新导入备用 PNG",
+    }
 }
 
 impl App {
@@ -26,8 +55,8 @@ impl App {
         let Some(pending) = self.image_import.pending.take() else {
             return;
         };
-        let image = match pending.receiver.try_recv() {
-            Ok(Ok(image)) => image,
+        let pixels = match pending.receiver.try_recv() {
+            Ok(Ok(pixels)) => pixels,
             Ok(Err(e)) => {
                 self.image_import.notice = Some(format!("图片未导入：{e}"));
                 return;
@@ -49,74 +78,58 @@ impl App {
             self.image_import.notice = Some("后台或配置已变更，未替换图片；请重试。".into());
             return;
         };
-        if self.draft.cards.get(pending.slot) != Some(&pending.original) {
+        if self.draft.cards.get(pending.card) != Some(&pending.original) {
             self.image_import.notice = Some("图片组件已变更，未替换图片；请重试。".into());
             return;
         }
         // A new path is sent by the normal draft update. For a shared path,
-        // invalidate only that configured file, never a path supplied via IPC.
+        // invalidate only the configured file in the corresponding slot.
         let root = self.path.parent().unwrap_or(Path::new("."));
         let source = root.join(&pending.path);
         if let Some(card) = state.config.cards.iter().position(|card| {
             card.image
                 .as_ref()
-                .is_some_and(|picture| root.join(&picture.path) == source)
+                .and_then(|picture| picture.source(pending.slot))
+                .is_some_and(|path| root.join(path) == source)
         }) && !self.send(Request::ReloadImage {
             instance: state.instance.clone(),
             base: state.revision,
             card,
+            slot: pending.slot,
         }) {
             return;
         }
-        self.draft.cards[pending.slot]
+        let picture = self.draft.cards[pending.card]
             .image
-            .get_or_insert_with(Default::default)
-            .path = pending.path.clone();
-        if self.image_import.path.trim() == pending.path {
-            self.image_import.path.clear();
+            .get_or_insert_with(Default::default);
+        match pending.slot {
+            ImageSlot::Main => {
+                picture.path.clone_from(&pending.path);
+                if !picture.supports_temperature_swap() {
+                    picture.temperature_swap = None;
+                    self.image_import.alternate = SlotInput::default();
+                }
+            }
+            ImageSlot::Alternate => {
+                let Some(rule) = &mut picture.temperature_swap else {
+                    return;
+                };
+                rule.alternate_path.clone_from(&pending.path);
+            }
         }
-        let tex = ctx.load_texture("asset-card-preview", image, TextureOptions::LINEAR);
-        self.image_import.preview = Some((pending.path, tex));
+        let input = self.image_import.input(pending.slot);
+        if input.path.trim() == pending.path {
+            input.path.clear();
+        }
+        let tex = ctx.load_texture("asset-card-preview", pixels, TextureOptions::LINEAR);
+        input.preview = Some((pending.path, tex));
         self.image_import.notice = None;
     }
 
     pub(super) fn image_card_controls(&mut self, ui: &mut egui::Ui, paint: Paint) {
         inspector::title(ui, "图片素材设置", paint);
         inspector::section(ui, paint, |ui| {
-            let hint = if cfg!(windows) {
-                "本地 PNG、GIF 或 SVG 路径"
-            } else {
-                "本地 PNG 或 GIF 路径"
-            };
-            ui.add(egui::TextEdit::singleline(&mut self.image_import.path).hint_text(hint));
-            ui.horizontal_wrapped(|ui| {
-                #[cfg(windows)]
-                if ui.button("选择图片…").clicked()
-                    && let Some(path) = super::win::choose_card_image()
-                {
-                    self.image_import.path = path;
-                }
-                let current = self.draft.cards[self.active]
-                    .image
-                    .as_ref()
-                    .map_or("", |image| image.path.as_str());
-                let entered = self.image_import.path.trim();
-                let source = if entered.is_empty() { current } else { entered };
-                let label = if !current.is_empty() && current == source {
-                    "重新导入图片"
-                } else {
-                    "导入图片"
-                };
-                if ui
-                    .add_enabled(
-                        self.image_import.pending.is_none() && !source.is_empty(),
-                        egui::Button::new(label),
-                    )
-                    .clicked()
-                {
-                    self.start_image_import(ui.ctx(), source.to_owned());
-                }
-            });
+            self.image_slot_controls(ui, ImageSlot::Main);
             let card = &mut self.draft.cards[self.active];
             let image = card.image.get_or_insert_with(Default::default);
             ui.add(
@@ -130,32 +143,100 @@ impl App {
                     .suffix("%"),
             );
             ui.small("保留宽高比；放大部分裁在组件内。GIF 的动画见实时预览。");
+            if image.supports_temperature_swap() {
+                let mut enabled = image.temperature_swap.is_some();
+                if ui.checkbox(&mut enabled, "按温度切换 PNG").changed() {
+                    image.temperature_swap = enabled.then(TemperatureSwap::default);
+                    if !enabled {
+                        self.image_import.alternate = SlotInput::default();
+                    }
+                }
+                if let Some(rule) = &mut image.temperature_swap {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut rule.sensor, TemperatureSensor::Cpu, "CPU 温度");
+                        ui.selectable_value(&mut rule.sensor, TemperatureSensor::Gpu, "GPU 温度");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("达到或高于");
+                        ui.add(
+                            egui::DragValue::new(&mut rule.threshold_c)
+                                .range(TemperatureWarning::RANGE_C)
+                                .suffix(" °C"),
+                        );
+                        ui.label("时显示备用 PNG");
+                    });
+                    ui.small("低于阈值、温度缺测或没有可用的备用图时显示主图。");
+                    self.image_slot_controls(ui, ImageSlot::Alternate);
+                }
+            }
             if self.image_import.pending.is_some() {
                 ui.small("正在检查图片…");
             }
             if let Some(notice) = &self.image_import.notice {
                 ui.colored_label(paint.warning, notice);
             }
-            if !image.path.is_empty() {
-                let filename = Path::new(&image.path)
-                    .file_name()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("已选图片");
-                ui.label(filename);
+        });
+    }
+
+    fn image_slot_controls(&mut self, ui: &mut egui::Ui, slot: ImageSlot) {
+        let hint = match slot {
+            ImageSlot::Main if cfg!(windows) => "本地 PNG、GIF 或 SVG 路径",
+            ImageSlot::Main => "本地 PNG 或 GIF 路径",
+            ImageSlot::Alternate => "本地备用 PNG 路径",
+        };
+        ui.add(egui::TextEdit::singleline(&mut self.image_import.input(slot).path).hint_text(hint));
+        ui.horizontal_wrapped(|ui| {
+            #[cfg(windows)]
+            if ui
+                .button(match slot {
+                    ImageSlot::Main => "选择图片…",
+                    ImageSlot::Alternate => "选择备用 PNG…",
+                })
+                .clicked()
+                && let Some(path) = super::win::choose_card_image(slot)
+            {
+                self.image_import.input(slot).path = path;
             }
-            if let Some((path, t)) = &self.image_import.preview
-                && *path == image.path
+            let current = self.draft.cards[self.active]
+                .image
+                .as_ref()
+                .and_then(|image| image.source(slot))
+                .unwrap_or("");
+            let can_import = self.image_import.pending.is_none();
+            let entered = self.image_import.input(slot).path.trim();
+            let source = if entered.is_empty() { current } else { entered };
+            let label = import_label(slot, !current.is_empty() && current == source);
+            if ui
+                .add_enabled(can_import && !source.is_empty(), egui::Button::new(label))
+                .clicked()
+            {
+                let source = source.to_owned();
+                self.start_image_import(ui.ctx(), slot, source);
+            }
+        });
+        let current = self.draft.cards[self.active]
+            .image
+            .as_ref()
+            .and_then(|image| image.source(slot));
+        if let Some(path) = current {
+            let filename = Path::new(path)
+                .file_name()
+                .and_then(|p| p.to_str())
+                .unwrap_or("已选图片");
+            ui.label(filename);
+            if let Some((thumbnail_path, t)) = &self.image_import.input(slot).preview
+                && thumbnail_path == path
             {
                 let size = t.size_vec2();
                 let scale = (ui.available_width() / size.x).min(116. / size.y).min(1.);
                 ui.add(egui::Image::new(t).fit_to_exact_size(size * scale));
             }
-        });
+        }
     }
 
-    fn start_image_import(&mut self, ctx: &egui::Context, path: String) {
-        let slot = self.active;
-        let original = self.draft.cards[slot].clone();
+    fn start_image_import(&mut self, ctx: &egui::Context, slot: ImageSlot, path: String) {
+        let card = self.active;
+        let original = self.draft.cards[card].clone();
         debug_assert_eq!(original.metric, Metric::Image);
         let root = self.path.parent().unwrap_or(Path::new(".")).to_owned();
         let source = path.clone();
@@ -164,7 +245,7 @@ impl App {
         match thread::Builder::new()
             .name("vk-image-card".into())
             .spawn(move || {
-                let decoded = vk_core::image_card::load(&source, &root).map(|rgba| {
+                let decoded = vk_core::image_card::load(&source, &root, slot).map(|rgba| {
                     let thumbnail = if rgba.width() > 360 || rgba.height() > 180 {
                         image::DynamicImage::ImageRgba8(rgba)
                             .thumbnail(360, 180)
@@ -183,8 +264,9 @@ impl App {
             Ok(_) => {
                 self.image_import.pending = Some(Reply {
                     base: DraftBase::from_state(self.state.as_ref()),
-                    slot,
+                    card,
                     original,
+                    slot,
                     path,
                     receiver,
                 });
@@ -207,6 +289,9 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         image::RgbaImage::from_pixel(14, 8, image::Rgba([10, 90, 147, 255]))
             .save(root.join("good.png"))
+            .unwrap();
+        image::RgbaImage::from_pixel(7, 9, image::Rgba([244, 100, 12, 255]))
+            .save(root.join("alternate.png"))
             .unwrap();
         std::fs::write(root.join("bad.png"), b"not a png").unwrap();
         let (tx, jobs) = mpsc::sync_channel(4);
@@ -235,14 +320,8 @@ mod tests {
                 },
             )
         };
-        let begin_import = |app: &mut App, path: &str| {
-            app.image_import.path = path.into();
+        let click = |app: &mut App, label: &str| {
             let out = frame(app, vec![]);
-            let label = if path.is_empty() {
-                "重新导入图片"
-            } else {
-                "导入图片"
-            };
             let pos = out
                 .shapes
                 .iter()
@@ -252,7 +331,7 @@ mod tests {
                     }
                     _ => None,
                 })
-                .expect("real inspector displays image import");
+                .unwrap_or_else(|| panic!("real inspector displays {label}"));
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 pressed,
@@ -263,7 +342,14 @@ mod tests {
                 app,
                 vec![egui::Event::PointerMoved(pos), button(true), button(false)],
             );
+        };
+        let begin_slot_import = |app: &mut App, slot: ImageSlot, path: &str| {
+            app.image_import.input(slot).path = path.into();
+            click(app, import_label(slot, path.is_empty()));
             assert!(app.image_import.pending.is_some());
+        };
+        let begin_import = |app: &mut App, path: &str| {
+            begin_slot_import(app, ImageSlot::Main, path);
         };
         let settle = |app: &mut App| {
             let started = Instant::now();
@@ -279,7 +365,7 @@ mod tests {
         };
         run_import(&mut app, "good.png");
         assert_eq!(app.draft.cards[0].image.as_ref().unwrap().path, "good.png");
-        let tex = &app.image_import.preview.as_ref().unwrap().1;
+        let tex = &app.image_import.main.preview.as_ref().unwrap().1;
         assert_eq!(tex.size(), [14, 8]);
         let id = tex.id();
         assert!(
@@ -300,15 +386,92 @@ mod tests {
             .unwrap();
         run_import(&mut app, "");
         assert_eq!(app.draft, before);
-        assert_eq!(app.image_import.preview.as_ref().unwrap().1.size(), [9, 10]);
+        assert_eq!(
+            app.image_import.main.preview.as_ref().unwrap().1.size(),
+            [9, 10]
+        );
         assert!(matches!(
             jobs.try_recv(),
-            Ok(crate::ui::Job::Request(Request::ReloadImage { instance, base: 0, card: 0 })) if instance == "png"
+            Ok(crate::ui::Job::Request(Request::ReloadImage { instance, base: 0, card: 0, slot: ImageSlot::Main })) if instance == "png"
+        ));
+
+        assert!(
+            app.draft.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .temperature_swap
+                .is_none()
+        );
+        click(&mut app, "按温度切换 PNG");
+        click(&mut app, "GPU 温度");
+        begin_slot_import(&mut app, ImageSlot::Alternate, "alternate.png");
+        settle(&mut app);
+        let imported = app.draft.cards[0].image.as_ref().unwrap();
+        assert_eq!(imported.path, "good.png");
+        assert_eq!(imported.source(ImageSlot::Alternate), Some("alternate.png"));
+        assert_eq!(
+            imported.temperature_swap.as_ref().unwrap().sensor,
+            TemperatureSensor::Gpu
+        );
+        assert!(
+            jobs.try_recv().is_err(),
+            "new alternate uses the draft pipeline"
+        );
+        let main_preview = app.image_import.main.preview.as_ref().unwrap().1.id();
+        assert_eq!(
+            app.image_import
+                .alternate
+                .preview
+                .as_ref()
+                .unwrap()
+                .1
+                .size(),
+            [7, 9]
+        );
+
+        app.state.as_mut().unwrap().config = app.draft.clone();
+        let with_alternate = app.draft.clone();
+        let alt_preview = app.image_import.alternate.preview.as_ref().unwrap().1.id();
+        begin_slot_import(&mut app, ImageSlot::Alternate, "bad.png");
+        settle(&mut app);
+        assert_eq!(app.draft, with_alternate);
+        assert_eq!(
+            app.image_import.alternate.preview.as_ref().unwrap().1.id(),
+            alt_preview
+        );
+        assert_eq!(
+            app.image_import.main.preview.as_ref().unwrap().1.id(),
+            main_preview
+        );
+        assert!(jobs.try_recv().is_err());
+
+        image::RgbaImage::from_pixel(6, 11, image::Rgba([4, 80, 118, 255]))
+            .save(root.join("alternate.png"))
+            .unwrap();
+        begin_slot_import(&mut app, ImageSlot::Alternate, "");
+        settle(&mut app);
+        assert_eq!(app.draft, with_alternate);
+        assert_eq!(
+            app.image_import
+                .alternate
+                .preview
+                .as_ref()
+                .unwrap()
+                .1
+                .size(),
+            [6, 11]
+        );
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(crate::ui::Job::Request(Request::ReloadImage {
+                instance, base: 0, card: 0, slot: ImageSlot::Alternate,
+            })) if instance == "png"
         ));
 
         // The next theme can have the same picture in the same slot. A stale
         // callback must not refresh that theme or publish its own thumbnail.
-        let preview = app.image_import.preview.as_ref().unwrap().1.id();
+        let preview = app.image_import.main.preview.as_ref().unwrap().1.id();
         for (instance, revision) in [("png", 1), ("restarted", 1)] {
             begin_import(&mut app, "");
             let mut next = state(instance, revision);
@@ -318,7 +481,10 @@ mod tests {
             settle(&mut app);
             assert_eq!(app.draft, next.config);
             assert!(jobs.try_recv().is_err());
-            assert_eq!(app.image_import.preview.as_ref().unwrap().1.id(), preview);
+            assert_eq!(
+                app.image_import.main.preview.as_ref().unwrap().1.id(),
+                preview
+            );
             assert!(
                 app.image_import
                     .notice
@@ -351,7 +517,16 @@ mod tests {
             app.draft.cards[0].image.as_ref().unwrap().path,
             "moving.gif"
         );
-        let preview = &app.image_import.preview.as_ref().unwrap().1;
+        assert!(
+            app.draft.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .temperature_swap
+                .is_none()
+        );
+        assert!(app.image_import.alternate.preview.is_none());
+        let preview = &app.image_import.main.preview.as_ref().unwrap().1;
         assert_eq!(preview.size(), [1, 1]);
         let gif_texture = preview.id();
         assert!(
@@ -364,7 +539,7 @@ mod tests {
         run_import(&mut app, "");
         assert!(jobs.try_recv().is_err());
         assert_eq!(
-            app.image_import.preview.as_ref().unwrap().1.id(),
+            app.image_import.main.preview.as_ref().unwrap().1.id(),
             gif_texture
         );
         assert_eq!(
@@ -389,7 +564,7 @@ mod tests {
                 app.draft.cards[0].image.as_ref().unwrap().path,
                 "outline.svg"
             );
-            let svg_preview = &app.image_import.preview.as_ref().unwrap().1;
+            let svg_preview = &app.image_import.main.preview.as_ref().unwrap().1;
             assert_eq!(svg_preview.size(), [360, 180]);
             let svg_texture = svg_preview.id();
             assert!(
@@ -407,7 +582,7 @@ mod tests {
             run_import(&mut app, "chinese-text.svg");
             assert!(jobs.try_recv().is_err());
             assert_eq!(
-                app.image_import.preview.as_ref().unwrap().1.id(),
+                app.image_import.main.preview.as_ref().unwrap().1.id(),
                 svg_texture
             );
             assert_eq!(
@@ -424,7 +599,7 @@ mod tests {
         }
         #[cfg(not(windows))]
         {
-            let previous = app.image_import.preview.as_ref().unwrap().1.id();
+            let previous = app.image_import.main.preview.as_ref().unwrap().1.id();
             std::fs::write(
                 root.join("outline.svg"),
                 br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
@@ -434,7 +609,10 @@ mod tests {
             .unwrap();
             run_import(&mut app, "outline.svg");
             assert!(jobs.try_recv().is_err());
-            assert_eq!(app.image_import.preview.as_ref().unwrap().1.id(), previous);
+            assert_eq!(
+                app.image_import.main.preview.as_ref().unwrap().1.id(),
+                previous
+            );
             assert_eq!(
                 app.draft.cards[0].image.as_ref().unwrap().path,
                 "moving.gif"

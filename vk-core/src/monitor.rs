@@ -535,8 +535,14 @@ fn chart_history(card: &crate::config::Card, tile: Tile) -> Option<ChartHistory>
 /// Compare formatted card data instead of provider diagnostics and hidden metrics.
 pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
     c.cards.iter().zip(tiles(c)).any(|(card, tile)| {
-        if !card.visible || card.metric == Metric::Image {
+        if !card.visible {
             return false;
+        }
+        if card.metric == Metric::Image {
+            return card
+                .image
+                .as_ref()
+                .is_some_and(|image| image.selected_alternate(a) != image.selected_alternate(b));
         }
         if temperature_warning::hot_rule(card, a) != temperature_warning::hot_rule(card, b) {
             return true;
@@ -707,8 +713,9 @@ impl Renderer {
         &mut self,
         root: &Path,
         image: &crate::image_card::ImageCard,
+        slot: crate::image_card::ImageSlot,
     ) -> io::Result<bool> {
-        self.image_cards.refresh(root, &image.path)
+        self.image_cards.refresh(root, image, slot)
     }
 
     pub fn next_image_frame(&self) -> Option<Duration> {
@@ -882,6 +889,7 @@ impl Renderer {
         instrument_phase: u64,
         warning_moment: temperature_warning::Moment,
     ) -> &[u8] {
+        use crate::image_card::ImageSlot;
         use temperature_warning::Tint;
         self.warning_breathing.truncate(c.cards.len());
         self.paint_background(&c.background, root);
@@ -906,7 +914,11 @@ impl Renderer {
                 .filter(|card| card.visible)
                 .filter_map(|card| card.image.as_ref())
                 .filter(|image| image.opacity != 0)
-                .map(|image| image.path.as_str()),
+                .flat_map(|image| {
+                    [ImageSlot::Main, ImageSlot::Alternate]
+                        .into_iter()
+                        .filter_map(|slot| image.source(slot).map(|path| (slot, path)))
+                }),
         );
         for (index, (card, b)) in c.cards.iter().zip(tiles(c)).enumerate() {
             if !card.visible {
@@ -918,7 +930,7 @@ impl Renderer {
                 if !card
                     .image
                     .as_ref()
-                    .is_some_and(|image| self.image_cards.paint(&mut self.frame, b, image, root))
+                    .is_some_and(|image| self.image_cards.paint(&mut self.frame, b, image, root, r))
                 {
                     self.txt(
                         b.x + 8,

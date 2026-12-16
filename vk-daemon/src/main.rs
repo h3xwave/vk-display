@@ -30,7 +30,9 @@ mod nvml;
 mod sink;
 use std::{env, error::Error, fs::File, io::BufWriter, path::Path, process::ExitCode};
 use vk_core::{
-    FRAME_BYTES, RGBA_BYTES, Rotation, encode,
+    FRAME_BYTES, RGBA_BYTES, Rotation,
+    config::Config,
+    encode,
     preview::{test_chart, write_bmp},
 };
 
@@ -101,7 +103,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err("unexpected extra arguments".into());
             }
-            let r = Endpoint::client(&config)?.send(request)?;
+            let mut r = Endpoint::client(&config)?.send(request)?;
+            if let Some(state) = &mut r.state {
+                redact_ctl_config(&mut state.config);
+            }
             println!("{}", serde_json::to_string_pretty(&r)?);
             if !r.ok {
                 return Err("control request was rejected".into());
@@ -159,4 +164,86 @@ fn run() -> Result<(), Box<dyn Error>> {
         _ => return Err("unknown invocation; use --help".into()),
     }
     Ok(())
+}
+
+// This is a CLI display projection only. The authorized Studio reply and
+// working profile still need the selected file to edit and render the card.
+fn redact_ctl_config(config: &mut Config) {
+    for card in config.cards.iter_mut().chain(
+        config
+            .presets
+            .iter_mut()
+            .flat_map(|preset| &mut preset.cards),
+    ) {
+        if let Some(rule) = card
+            .image
+            .as_mut()
+            .and_then(|image| image.temperature_swap.as_mut())
+        {
+            rule.alternate_path.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use vk_core::{
+        config::{Card, Metric, Preset},
+        image_card::{ImageCard, ImageSlot, TemperatureSwap},
+    };
+
+    #[test]
+    fn ctl_display_omits_only_alternate_paths_from_working_layout_and_saved_presets() {
+        let picture = |main: &str, alternate: &str| Card {
+            image: Some(ImageCard {
+                path: main.into(),
+                temperature_swap: Some(TemperatureSwap {
+                    alternate_path: alternate.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Card::metric(Metric::Image)
+        };
+        let mut working = Config {
+            cards: vec![picture("ordinary.png", "private-working.png")],
+            ..Default::default()
+        };
+        let mut preset = Preset::capture("Work scene".into(), &working);
+        preset.cards[0] = picture("saved-main.png", "private-saved.png");
+        working.presets = vec![preset.clone()];
+        let local = working.to_toml().unwrap();
+
+        let mut displayed = working.clone();
+        redact_ctl_config(&mut displayed);
+        let mut expected = serde_json::to_value(&working).unwrap();
+        let object = |value: &mut serde_json::Value| {
+            value.as_object_mut().unwrap().remove("alternate_path");
+        };
+        object(&mut expected["cards"][0]["image"]["temperature_swap"]);
+        object(&mut expected["presets"][0]["cards"][0]["image"]["temperature_swap"]);
+        let actual = serde_json::to_value(&displayed).unwrap();
+        assert_eq!(
+            actual, expected,
+            "legacy fields and the threshold are unchanged"
+        );
+        assert_eq!(actual["cards"][0]["image"]["path"], "ordinary.png");
+        assert_eq!(
+            actual["presets"][0]["cards"][0]["image"]["path"],
+            "saved-main.png"
+        );
+        assert_eq!(working.to_toml().unwrap(), local);
+        assert!(local.contains("private-working.png") && local.contains("private-saved.png"));
+
+        preset.apply(&mut working);
+        assert_eq!(
+            working.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .source(ImageSlot::Alternate),
+            Some("private-saved.png"),
+        );
+    }
 }

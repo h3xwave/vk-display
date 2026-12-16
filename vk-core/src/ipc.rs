@@ -36,6 +36,8 @@ pub enum Request {
         instance: String,
         base: u64,
         card: usize,
+        #[serde(default, skip_serializing_if = "crate::image_card::ImageSlot::is_main")]
+        slot: crate::image_card::ImageSlot,
     },
     /// An explicit device-settings action. Never accepted through Config/Update.
     SetLocalJson {
