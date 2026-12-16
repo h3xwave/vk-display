@@ -29,7 +29,8 @@ impl Reading {
         let new = self.track_progress();
         old != new
             && cfg.cards.iter().zip(tiles(cfg)).any(|(card, tile)| {
-                MusicBar::layout(card, tile, old) != MusicBar::layout(card, tile, new)
+                card.visible
+                    && MusicBar::layout(card, tile, old) != MusicBar::layout(card, tile, new)
             })
     }
 }

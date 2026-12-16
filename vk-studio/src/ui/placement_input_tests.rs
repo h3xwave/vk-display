@@ -177,6 +177,67 @@ fn four_grips_keep_the_opposite_corner_across_flips_and_zoom_and_undo_in_one_ste
 }
 
 #[test]
+fn locked_layer_ignores_drag_resize_and_keyboard_nudges() {
+    let mut c = Canvas::new(Zoom::Native, false, false, false, vec2(1700., 980.));
+    let mut state = tests::state("placement", 4);
+    state.config = c.app.draft.clone();
+    state.config.cards[0].locked = true;
+    c.app.apply_status(state);
+    c.frame(vec![]);
+    for (x, y) in [(200., 145.), (126., 97.)] {
+        let p = c.point(x, y);
+        let q = p + vec2(58., 24.);
+        c.frame(vec![Event::PointerMoved(p)]);
+        c.frame(vec![button(p, true)]);
+        c.frame(vec![Event::PointerMoved(q)]);
+        c.frame(vec![button(q, false)]);
+        c.frame(vec![Event::PointerMoved(p)]);
+        c.frame(vec![button(p, true)]);
+        c.frame(vec![button(p, false)]);
+        c.frame(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+        c.assert_unedited();
+    }
+}
+
+#[test]
+fn layer_rail_actions_use_shared_undoable_draft() {
+    let mut c = Canvas::new(Zoom::Fit, false, false, false, vec2(1700., 980.));
+    let mut click = |label| {
+        fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let frame = c.frame(vec![]);
+        let p = frame
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, label).filter(|p| s.clip_rect.contains(*p)))
+            .unwrap_or_else(|| panic!("missing {label}"));
+        c.frame(vec![Event::PointerMoved(p), button(p, true)]);
+        c.frame(vec![button(p, false)]);
+    };
+    click("图层选项");
+    click("隐藏图层");
+    click("图层选项");
+    click("锁定图层");
+    assert!(!c.app.draft.cards[0].visible);
+    assert!(c.app.draft.cards[0].locked);
+    assert!(c.app.pending_since.is_some());
+    c.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+    assert!(!c.app.draft.cards[0].locked);
+    assert!(!c.app.draft.cards[0].visible);
+    c.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+    assert!(c.app.draft.cards[0].visible);
+    c.frame(vec![key(Key::Y, Modifiers::COMMAND)]);
+    assert!(!c.app.draft.cards[0].visible);
+}
+
+#[test]
 fn automatic_neighbor_guides_match_the_committed_edges_and_never_enter_the_job_queue() {
     for flip in [false, true] {
         for snap in [false, true] {

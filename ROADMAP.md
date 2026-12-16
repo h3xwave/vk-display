@@ -10,7 +10,7 @@
 | P0：磁盘读写速率与实时双色渐变（[`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 已通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：后台单帧渲染与编码计时（[PR #3](https://github.com/h3xwave/vk-display/pull/3) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 已通过，待组合主线复验） | GPT‑6.3 Astra | persistent | 进行中 |
 | P0：Studio「设备与自检」显示独立帧耗时（已做本地回归，待按当前主线复验后独立提交；此版主线还没有 UI） | GPT‑6.3 Astra | persistent | 进行中 |
-| P0：图层显隐与锁定（[`ce361a0`](https://github.com/h3xwave/vk-display/commit/ce361a059b7694ae8e787f593ff5c2dce4b444480f57dd4bf73a56ed4804a410) 已双审，待 [CI](https://github.com/h3xwave/vk-display/actions/runs/49753146267)） | 未确认 | 未确认 | 进行中 |
+| P0：图层显隐、锁定和置顶（原实现 [`ce361a0`](https://github.com/h3xwave/vk-display/commit/ce361a059b7694ae8e787f593ff5c2dce4b444480f57dd4bf73a56ed4804a410) 已双审并通过 [CI](https://github.com/h3xwave/vk-display/actions/runs/49753146267)；保留 [PR #4](https://github.com/h3xwave/vk-display/pull/4) 原审查上下文，新候选保留容量、计时、渐变和触控） | 未确认 | 未确认 | 候选复验中，未合入 |
 | P0：离线鼠标触控演练（[`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 已通过并合入） | 未确认 | 未确认 | 已完成 |
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 已通过，待组合主线复验） | 未确认 | 未确认 | 进行中 |
@@ -48,6 +48,7 @@
 | 2026-12-16 | Studio 离线鼠标触控：点／长按／滑动、十字准星、原始模拟坐标与 180° 画布坐标。 | [`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) | 双审和[集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 通过。仅单鼠标模拟，未验实体 HID。 |
 | 2026-12-16 | Windows 容量卡：按本地盘符显示容量；读写速率仍明确为全机值。 | [`76c88c7`](https://github.com/h3xwave/vk-display/commit/76c88c71494a7e0f3bc2af6d1762777f80d20ff1b921bfe0d61ae831613f9ca7) · [PR #1](https://github.com/h3xwave/vk-display/pull/1) | [原提交 `c2587fc`](https://github.com/h3xwave/vk-display/commit/c2587fc655dd2943c1f17894c4a4ac1c93babadee8dc739da8f8cd1511e71be5) 的[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 已通过，待组合主线复验与实际 Windows 盘符验收。 |
 | 2026-12-16 | 后台状态接口报告渲染与 USB 编码独立的帧号和微秒耗时，清黑和缓存重发不会制造编码读数。 | [`523af28`](https://github.com/h3xwave/vk-display/commit/523af28bccea9b3b535527c86b1b52dadef852c2d8a68403906ee095a236e2f8) · [PR #3](https://github.com/h3xwave/vk-display/pull/3) | [原提交 `544ba70`](https://github.com/h3xwave/vk-display/commit/544ba703f7b922f468bbf1cc2ab09d54f9bb1dd68306d6000f8bf3e5df48f835) 的[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 已通过，待组合主线复验与实体 VK03M 实测。没有同时合入 Studio 耗时界面。 |
+| 2026-12-16 | Studio 图层显隐、锁定与置顶；隐藏保留布局，隐藏层读数变化不触发新帧。 | [集成候选](https://github.com/h3xwave/vk-display/tree/dot/vk-land-layers-v2)，尚未进入主线。 | 图层、渐变、磁盘容量与全机吞吐同帧回归，以及触控、计时工作区回归均已通过本地测试。等新候选的双审和 Linux/Windows CI；未做实屏验收。 |
 
 ## 可复验范围
 
