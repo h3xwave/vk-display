@@ -125,6 +125,22 @@ impl SamplingPlan {
         }
         true
     }
+    /// Updates only rearm the worker when its collection inputs changed. Display edits
+    /// (including calibration) can redraw immediately without disturbing PDH cadence.
+    fn sync_and_reschedule(
+        &mut self,
+        cfg: &Config,
+        current: &mut Reading,
+        sensor_due: &mut Instant,
+        now: Instant,
+    ) -> bool {
+        let changed = self.sync(cfg, current);
+        if changed {
+            *sensor_due = now;
+        }
+        changed
+    }
+
     fn timeout(&self) -> Duration {
         self.sensors.stale_after()
     }
@@ -439,8 +455,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         if quit.load(Ordering::Relaxed) {
             break;
         }
-        if sampling.sync(&cfg, &mut reading) {
-            sensor_due = now;
+        if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
             #[cfg(windows)]
             {
                 media_due = now;
@@ -717,7 +732,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         cfg = *config;
                         #[cfg(windows)]
                         desktop.presets.publish(&cfg.presets);
-                        if sampling.sync(&cfg, &mut reading) {
+                        if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
                             #[cfg(windows)]
                             {
                                 media_due = Instant::now();
@@ -728,7 +743,6 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         }
                         updated = true;
                         controls_changed = true;
-                        sensor_due = Instant::now();
                         save_due = Some(now + Duration::from_millis(300));
                     }
                 }
@@ -1260,6 +1274,59 @@ mod tests {
         assert!(reading.hwinfo_alert.is_none());
         assert!(reading.cpu_temp.is_none());
         assert!(!plan.apply(epoch, inflight, &mut reading, &cfg, now, arrived));
+    }
+
+    #[test]
+    fn update_schedule_keeps_pdh_period_for_noop_and_consecutive_calibration_edits() {
+        use vk_core::{
+            calibration::{Channel, Linear},
+            config::SensorSource,
+        };
+        let mut cfg = Config::default();
+        let mut plan = SamplingPlan::new(&cfg);
+        let t = Instant::now();
+        let current_sample = Reading {
+            cpu_temp: Some(54),
+            disk_read_bps: Some(8192.),
+            disk_write_bps: Some(4096.),
+            ..Reading::default()
+        };
+        let mut live = Reading::default();
+        let epoch = plan.epoch;
+        plan.apply(epoch, current_sample, &mut live, &cfg, t, t);
+        let regular_due = t + plan.sensors.sample_interval();
+        let mut due = regular_due;
+        for (ms, offset, expected) in [
+            (75, None, 54),
+            (100, Some(10.), 64),
+            (200, Some(-5.), 49),
+            (300, Some(-5.), 49),
+        ] {
+            if let Some(b) = offset {
+                cfg.sensor
+                    .calibration
+                    .insert(Channel::CpuTemp, Linear::from_coefficients(1., b).unwrap());
+            }
+            // Same helper used by Request::Update after accepting its config revision.
+            assert!(!plan.sync_and_reschedule(
+                &cfg,
+                &mut live,
+                &mut due,
+                t + Duration::from_millis(ms)
+            ));
+            assert_eq!(live.cpu_temp, Some(expected));
+            assert_eq!(live.disk_read_bps, Some(8192.));
+            assert_eq!(live.disk_write_bps, Some(4096.));
+            assert_eq!(due, regular_due);
+            assert_eq!(plan.last_sample, Some(t));
+            assert_eq!(plan.epoch, epoch);
+        }
+        cfg.sensor.source = SensorSource::Basic;
+        let changed_at = t + Duration::from_millis(400);
+        assert!(plan.sync_and_reschedule(&cfg, &mut live, &mut due, changed_at));
+        assert_eq!(due, changed_at);
+        assert!(live.disk_read_bps.is_none());
+        assert_ne!(plan.epoch, epoch);
     }
 
     #[test]
