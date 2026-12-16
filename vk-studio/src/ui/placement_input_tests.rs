@@ -873,6 +873,7 @@ fn changed_backend_layout_releases_the_old_canvas_focus_instead_of_nudging_repla
             requested: Instant::now(),
             state: Box::new(state.clone()),
             stream: c.app.preview_stream,
+            frame_timing: None,
         })
         .ok()
         .unwrap();

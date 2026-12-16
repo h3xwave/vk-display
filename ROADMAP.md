@@ -9,7 +9,7 @@
 | 开发优先级、十分钟检查和双审流程 | — | — | 已完成 |
 | P0：磁盘读写速率与实时双色渐变（[`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 已通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：后台单帧渲染与编码计时（[PR #3](https://github.com/h3xwave/vk-display/pull/3) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | GPT‑6.3 Astra | persistent | 已完成 |
-| P0：Studio「设备与自检」显示独立帧耗时（已做本地回归，待按当前主线复验后独立提交；此版主线还没有 UI） | GPT‑6.3 Astra | persistent | 进行中 |
+| P0：Studio「设备与自检」显示独立帧耗时（沿用现有状态轮询，分别显示渲染、USB 编码的帧号和微秒；保留 FPS 并区分缺值。以 [PR #2](https://github.com/h3xwave/vk-display/pull/2) 主题修订为前置；候选待双审及 CI，不先于主题合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P0：图层显隐、锁定与置顶（[集成提交 `c8f21f3`](https://github.com/h3xwave/vk-display/commit/c8f21f3be7fc9da5b13bcbc0c24536cbe1fdeb6c52986fc0895d142b0ded83e9) 已合入，[CI](https://github.com/h3xwave/vk-display/actions/runs/49759081242) 已通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：离线鼠标触控演练（[`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 已通过并合入） | 未确认 | 未确认 | 已完成 |
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |

@@ -798,13 +798,14 @@ impl App {
             .collect();
     }
     pub(super) fn device_overview(&self, ui: &mut egui::Ui, paint: Paint) {
+        let state = self.state.as_ref().filter(|_| self.online);
         paint.group(16).show(ui, |u| {
             u.horizontal(|u| {
                 u.vertical(|u| {
                     u.label(eyebrow("DEVICE / 01", paint));
                     u.label(RichText::new("VK03M").size(20.).strong());
                     u.label(eyebrow("MS9132 · 960 × 360 · USB HID / Bulk", paint));
-                    if let Some(state) = self.state.as_ref().filter(|_| self.online) {
+                    if let Some(state) = state {
                         u.label(eyebrow(&frame_rates(state), paint));
                     }
                 });
@@ -814,6 +815,23 @@ impl App {
                     dot(u, color);
                 });
             });
+            if let Some(state) = state {
+                u.separator();
+                if let Some(timing) = self.frame_timing {
+                    u.label(eyebrow("最近单帧耗时（不含传输或窗口显示）", paint));
+                    u.horizontal_wrapped(|u| {
+                        u.label(frame_stage_label("后台渲染", timing.render, "尚无样本"));
+                        let missing_encode = if state.mock {
+                            "模拟模式不编码"
+                        } else {
+                            "尚未编码"
+                        };
+                        u.label(frame_stage_label("USB 编码", timing.encode, missing_encode));
+                    });
+                } else {
+                    u.label(eyebrow("后台未提供单帧耗时", paint));
+                }
+            }
         });
         ui.add_space(14.);
     }
@@ -1221,6 +1239,17 @@ fn daemon_cpu_label(cpu: Option<f32>) -> String {
     cpu.filter(|n| n.is_finite() && *n >= 0.)
         .map_or_else(|| "后台 CPU --".into(), |n| format!("后台 CPU {n:.2}%"))
 }
+fn frame_stage_label(
+    name: &str,
+    sample: Option<vk_core::ipc::FrameStageTime>,
+    missing: &str,
+) -> String {
+    sample.map_or_else(
+        || format!("{name}：{missing}"),
+        |sample| format!("{name}：{} µs（帧 {}）", sample.elapsed_us, sample.frame_no),
+    )
+}
+
 fn frame_rates(state: &State) -> String {
     if state.new_frame_fps.is_none() && state.effective_fps == 0. {
         return "等待帧率统计".into();
@@ -1265,6 +1294,111 @@ mod status_tests {
                 Some(label_rect)
             })
             .unwrap_or_else(|| panic!("{label} not drawn"))
+    }
+
+    #[test]
+    fn device_view_displays_independent_frame_timings_from_existing_status_updates() {
+        use vk_core::ipc::FrameStageTime;
+
+        let (tx, _jobs) = mpsc::sync_channel(8);
+        let (out, read) = mpsc::sync_channel(4);
+        let mut app = App::new(tx, read, Default::default(), PathBuf::new(), None);
+        app.view = View::Device;
+        let ctx = egui::Context::default();
+        let draw = |app: &mut App| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1020., 740.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let status = |instance, mock, stream, frame_timing| {
+            let mut state = super::super::tests::state(instance, 1);
+            state.frame_no = 21;
+            state.mock = mock;
+            state.new_frame_fps = Some(2.);
+            state.effective_fps = 1.;
+            out.send(Output::Status {
+                requested: Instant::now(),
+                state: Box::new(state),
+                stream,
+                frame_timing,
+            })
+            .ok()
+            .unwrap();
+        };
+        let render = Some(FrameStageTime {
+            frame_no: 21,
+            elapsed_us: 733,
+        });
+        let encode = Some(FrameStageTime {
+            frame_no: 18,
+            elapsed_us: 419,
+        });
+
+        status("native", false, 1, None);
+        find_painted_label(&draw(&mut app), "后台未提供单帧耗时");
+        status(
+            "native",
+            false,
+            1,
+            Some(FrameTiming {
+                render: None,
+                encode: None,
+            }),
+        );
+        let empty = draw(&mut app);
+        find_painted_label(&empty, "后台渲染：尚无样本");
+        find_painted_label(&empty, "USB 编码：尚未编码");
+        status(
+            "native",
+            false,
+            1,
+            Some(FrameTiming {
+                render,
+                encode: None,
+            }),
+        );
+        find_painted_label(&draw(&mut app), "USB 编码：尚未编码");
+        status("native", false, 1, Some(FrameTiming { render, encode }));
+        let device = draw(&mut app);
+        find_painted_label(&device, "新帧 2.0 FPS / USB 发送 1.0 FPS");
+        find_painted_label(&device, "后台渲染：733 µs（帧 21）");
+        find_painted_label(&device, "USB 编码：419 µs（帧 18）");
+
+        status(
+            "mock",
+            true,
+            2,
+            Some(FrameTiming {
+                render: Some(FrameStageTime {
+                    frame_no: 21,
+                    elapsed_us: 0,
+                }),
+                encode: None,
+            }),
+        );
+        let mock = draw(&mut app);
+        find_painted_label(&mock, "新帧 2.0 FPS / 模拟输出 1.0 FPS");
+        find_painted_label(&mock, "后台渲染：0 µs（帧 21）");
+        find_painted_label(&mock, "USB 编码：模拟模式不编码");
+
+        // First acknowledge a different daemon before it has sent timing.
+        out.send(Output::Ack(Box::new(super::super::tests::state(
+            "restart", 1,
+        ))))
+        .ok()
+        .unwrap();
+        find_painted_label(&draw(&mut app), "后台未提供单帧耗时");
+        assert!(app.frame_timing.is_none());
+        out.send(Output::Offline).ok().unwrap();
+        draw(&mut app);
+        assert!(!app.online && app.frame_timing.is_none());
     }
 
     fn click(pos: egui::Pos2) -> Vec<egui::Event> {

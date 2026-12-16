@@ -40,7 +40,7 @@ use vk_core::ipc::AutostartTarget;
 use vk_core::{
     HEIGHT, RGBA_BYTES, WIDTH,
     config::{Card, CardPlacement, Config, Effect, Metric, Preset, SensorSource, layout},
-    ipc::{CheckLevel, Endpoint, FrameReader, MediaControlError, Request, State},
+    ipc::{CheckLevel, Endpoint, FrameReader, FrameTiming, MediaControlError, Request, State},
     monitor::{Tile, column_guides, fonts, tiles, wallpaper_thumbnail},
 };
 use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
@@ -56,6 +56,7 @@ enum Output {
         requested: Instant,
         state: Box<State>,
         stream: u64,
+        frame_timing: Option<FrameTiming>,
     },
     Sensors(vk_core::ipc::SensorPage),
     Ack(Box<State>),
@@ -233,6 +234,7 @@ struct App {
     placement_focus: Option<egui::Id>,
     path: PathBuf,
     state: Option<State>,
+    frame_timing: Option<FrameTiming>,
     draft: Config,
     texture: Option<TextureHandle>,
     view: View,
@@ -308,6 +310,7 @@ impl App {
             placement_focus: None,
             path: cfg,
             state: None,
+            frame_timing: None,
             draft: Config::default(),
             texture: None,
             view: View::Canvas,
@@ -420,12 +423,14 @@ impl App {
                     requested,
                     state,
                     stream,
+                    frame_timing,
                 } => {
                     if stream != self.preview_stream {
                         self.texture = None;
                         self.preview_stream = stream;
                     }
                     self.apply_status_at(*state, Some((requested, Instant::now())));
+                    self.frame_timing = frame_timing;
                 }
 
                 Output::Ack(s) => {
@@ -449,6 +454,7 @@ impl App {
                 Output::Bad(e) => self.error = Some(e),
                 Output::Offline => {
                     self.online = false;
+                    self.frame_timing = None;
                     self.alerts.reset();
                     self.sensor_page = None;
                     self.sensor_refresh = None;
@@ -519,6 +525,13 @@ impl App {
         self.apply_status_at(s, None);
     }
     fn apply_status_at(&mut self, s: State, poll: Option<(Instant, Instant)>) {
+        if self
+            .state
+            .as_ref()
+            .is_none_or(|old| old.instance != s.instance)
+        {
+            self.frame_timing = None;
+        }
         self.alerts
             .observe(self.state.as_ref(), &s, &self.preferences.alerts, poll);
         let session = s.media_controls.as_ref().map(|c| c.session.as_str());
@@ -2394,6 +2407,7 @@ fn worker(
                             requested,
                             state: Box::new(s),
                             stream,
+                            frame_timing: v.frame_timing,
                         });
                         connected = true;
                     }
@@ -2611,6 +2625,7 @@ mod tests {
             requested: Instant::now(),
             state: Box::new(state("after", 1)),
             stream: 2,
+            frame_timing: None,
         })
         .ok()
         .unwrap();
@@ -2667,6 +2682,7 @@ mod tests {
             requested: Instant::now(),
             state: Box::new(state("first", 8)),
             stream: 1,
+            frame_timing: None,
         })
         .ok()
         .unwrap();

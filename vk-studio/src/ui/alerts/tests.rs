@@ -374,6 +374,7 @@ fn editor_clicks_enable_save_select_a_real_fan_and_open_the_local_banner() {
             requested: Instant::now(),
             state: Box::new(s.clone()),
             stream: 1,
+            frame_timing: None,
         })
         .ok()
         .unwrap();
