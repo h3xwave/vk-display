@@ -312,6 +312,12 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         # GIF centisecond delays. No image library is needed on CI runners.
         gif_file = d / "motion.gif"
 
+        def gif_matches(name, expected):
+            # Studio deliberately creates a new file and will not overwrite an
+            # earlier snapshot. Each observable poll gets fresh scratch space.
+            with tempfile.TemporaryDirectory(dir=d, prefix="gif-pixel-") as sample:
+                return rgb(snap(Path(sample) / name), 130, 110) == expected
+
         def gif_data(loop, first_delay=None):
             screen = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0) + bytes(red + blue)
             repeat = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00" if loop else b""
@@ -337,7 +343,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert gif["ok"]
         wait_until(lambda: state()["frame_no"] > gif["state"]["frame_no"])
         assert rgb(snap("gif-initial.bmp"), 130, 110) == gif_red
-        wait_until(lambda: rgb(snap("gif-final.bmp"), 130, 110) == gif_blue, sleep=.05)
+        wait_until(lambda: gif_matches("gif-final.bmp", gif_blue), sleep=.05)
         terminal = state()
         time.sleep(.35)
         assert state()["frame_no"] == terminal["frame_no"], "GIF without loop extension must stop"
@@ -349,14 +355,14 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         gif_file.write_bytes(gif_data(True))
         reset = request("reload_image", instance=terminal["instance"], base=terminal["revision"], card=0)
         assert reset["ok"] and reset["state"]["revision"] == terminal["revision"]
-        wait_until(lambda: rgb(snap("gif-replayed.bmp"), 130, 110) == gif_red, sleep=.05)
+        wait_until(lambda: gif_matches("gif-replayed.bmp", gif_red), sleep=.05)
         assert request("pause")["ok"]
         frozen_gif = snap("gif-paused.bmp", output=True)
         time.sleep(.7)
         assert snap("gif-paused-still.bmp", output=True) == frozen_gif
         assert request("resume")["ok"]
-        wait_until(lambda: rgb(snap("gif-loop-blue.bmp"), 130, 110) == gif_blue, sleep=.05)
-        wait_until(lambda: rgb(snap("gif-loop-red.bmp"), 130, 110) == gif_red, sleep=.05)
+        wait_until(lambda: gif_matches("gif-loop-blue.bmp", gif_blue), sleep=.05)
+        wait_until(lambda: gif_matches("gif-loop-red.bmp", gif_red), sleep=.05)
         visible = state()
         gif_config["cards"][0]["visible"] = False
         hidden = request("update", instance=visible["instance"], base=visible["revision"], config=gif_config)
@@ -393,7 +399,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert not request("resume")["state"]["paused"]
         time.sleep(max(0, started_at + 1.18 - time.monotonic()))
         assert rgb(snap("gif-resume-not-early.bmp"), 130, 110) == gif_red
-        wait_until(lambda: rgb(snap("gif-resume-on-time.bmp"), 130, 110) == gif_blue, sleep=.05)
+        wait_until(lambda: gif_matches("gif-resume-on-time.bmp", gif_blue), sleep=.05)
         print("GIF calibrates shared pixels, holds its final frame and keeps good pixels on failed reload: PASS")
 
         # A provider change invalidates previously published GPU data before
