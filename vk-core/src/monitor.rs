@@ -533,7 +533,7 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
         if !card.visible || card.metric == Metric::Image {
             return false;
         }
-        if temperature_warning::border(card, a) != temperature_warning::border(card, b) {
+        if temperature_warning::hot_rule(card, a) != temperature_warning::hot_rule(card, b) {
             return true;
         }
         let new_history = match chart_history(card, tile) {
@@ -572,6 +572,13 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
                 && (a.music.as_ref().map(|m| m.cover.as_slice())
                     != b.music.as_ref().map(|m| m.cover.as_slice())
                     || a.music_bar(card, tile) != b.music_bar(card, tile))
+    })
+}
+
+/// Only a configured, visible card that currently exceeds its threshold needs animation.
+pub fn has_breathing_temperature_warnings(config: &Config, reading: &Reading) -> bool {
+    config.cards.iter().any(|card| {
+        card.visible && temperature_warning::hot_rule(card, reading).is_some_and(|r| r.breathe)
     })
 }
 
@@ -661,6 +668,7 @@ pub struct Renderer {
     medium: Buffer,
     big: Buffer,
     readout_digit_step: [Option<f32>; 3],
+    warning_breathing: temperature_warning::Breathing,
     pub wallpaper_warning: Option<String>,
 }
 impl Renderer {
@@ -680,6 +688,7 @@ impl Renderer {
             big: Buffer::new(&mut font, Metrics::new(32., 40.)),
             readout_digit_step: [None; 3],
             font,
+            warning_breathing: Default::default(),
             wallpaper_warning: None,
         }
     }
@@ -812,17 +821,50 @@ impl Renderer {
     }
 
     pub fn render(&mut self, c: &Config, r: &Reading, root: &Path, frame_no: u64) -> &[u8] {
-        self.render_with_instrument_phase(c, r, root, frame_no, frame_no)
+        self.draw_frame(
+            c,
+            r,
+            root,
+            frame_no,
+            frame_no,
+            temperature_warning::Moment::Still,
+        )
     }
 
-    pub fn render_with_instrument_phase(
+    pub fn hold_temperature_breathing(&mut self) {
+        self.warning_breathing.hold();
+    }
+
+    pub fn render_live(
         &mut self,
         c: &Config,
         r: &Reading,
         root: &Path,
         frame_no: u64,
         instrument_phase: u64,
+        temperature_time: Option<std::time::Instant>,
     ) -> &[u8] {
+        self.draw_frame(
+            c,
+            r,
+            root,
+            frame_no,
+            instrument_phase,
+            temperature_warning::Moment::Live(temperature_time),
+        )
+    }
+
+    fn draw_frame(
+        &mut self,
+        c: &Config,
+        r: &Reading,
+        root: &Path,
+        frame_no: u64,
+        instrument_phase: u64,
+        warning_moment: temperature_warning::Moment,
+    ) -> &[u8] {
+        use temperature_warning::Tint;
+        self.warning_breathing.truncate(c.cards.len());
         self.paint_background(&c.background, root);
         effects(&mut self.frame, &c.background, frame_no);
         let bright = c.background.light_lcd;
@@ -845,10 +887,12 @@ impl Renderer {
                 .filter(|card| card.visible)
                 .filter_map(|card| card.image.as_ref().map(|image| image.path.as_str())),
         );
-        for (card, b) in c.cards.iter().zip(tiles(c)) {
+        for (index, (card, b)) in c.cards.iter().zip(tiles(c)).enumerate() {
             if !card.visible {
+                self.warning_breathing.clear_card(index);
                 continue;
             }
+            let warning = self.warning_breathing.tint(index, card, r, warning_moment);
             if card.metric == Metric::Image {
                 if !card
                     .image
@@ -875,7 +919,7 @@ impl Renderer {
                     instrument,
                     b,
                     r,
-                    (main_ink, sub_ink),
+                    (main_ink, sub_ink, warning),
                     instrument_phase,
                 );
                 continue;
@@ -886,7 +930,10 @@ impl Renderer {
                 CardStyle::Classic
             };
             let soft = c.background.effect == Effect::Aurora || style == CardStyle::Glass;
-            let border = temperature_warning::border(card, r).or(card.border);
+            let border = match warning {
+                Some(Tint::Steady(color)) => Some(color),
+                _ => card.border,
+            };
             if soft {
                 if style != CardStyle::Minimal {
                     rect(
@@ -932,16 +979,14 @@ impl Renderer {
                 );
             }
             if let Some(color) = border {
-                for (x, y, w, h) in [
-                    (b.x, b.y, b.w, 2),
-                    (b.x, b.y + b.h - 2, b.w, 2),
-                    (b.x, b.y + 2, 2, b.h - 4),
-                    (b.x + b.w - 2, b.y + 2, 2, b.h - 4),
-                ] {
-                    rect(&mut self.frame, x, y, w, h, color);
-                }
+                outline(&mut self.frame, b, color);
             } else if !soft && style != CardStyle::Minimal {
                 rect(&mut self.frame, b.x, b.y, 3, b.h, card.accent);
+            }
+            if let Some(Tint::Pulse(color)) = warning
+                && color[3] != 0
+            {
+                outline(&mut self.frame, b, color);
             }
             let t = card.metric;
             if t == Metric::Text {
@@ -1319,6 +1364,17 @@ fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
     };
     Ok(Some(im.into_raw()))
 }
+fn outline(p: &mut Pixmap, b: Tile, color: [u8; 4]) {
+    for (x, y, w, h) in [
+        (b.x, b.y, b.w, 2),
+        (b.x, b.y + b.h - 2, b.w, 2),
+        (b.x, b.y + 2, 2, b.h - 4),
+        (b.x + b.w - 2, b.y + 2, 2, b.h - 4),
+    ] {
+        rect(p, x, y, w, h, color);
+    }
+}
+
 fn rect(p: &mut Pixmap, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
     let Some(rect) = Rect::from_xywh(x as f32, y as f32, w as f32, h as f32) else {
         return;

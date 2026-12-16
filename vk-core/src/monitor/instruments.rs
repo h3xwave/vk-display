@@ -576,7 +576,7 @@ pub(super) fn draw(
     meter: &Instrument,
     b: Tile,
     r: &Reading,
-    (ink, subtitle): (Ink, Ink),
+    (ink, subtitle, warning): (Ink, Ink, Option<super::temperature_warning::Tint>),
     frame_no: u64,
 ) {
     let info = data(card.metric, meter, r);
@@ -601,9 +601,8 @@ pub(super) fn draw(
     } else {
         [113, 138, 166, 150]
     };
-    let edge = super::temperature_warning::border(card, r)
-        .or(card.border)
-        .unwrap_or([106, 138, 166, 180]);
+    let normal_edge = card.border.unwrap_or([106, 138, 166, 180]);
+    let edge = warning.map_or(normal_edge, |tint| tint.instrument_edge(normal_edge));
     let main = card.highlight.unwrap_or(ink);
     match meter.shape {
         InstrumentShape::Dial | InstrumentShape::Ring => {

@@ -23,7 +23,7 @@ use vk_core::{
     ipc::{Endpoint, FrameStageTime, FrameTiming, FrameWriter, Request, Response, State},
     monitor::{
         ClockDate, Reading, Renderer, append_trends, has_animated_instruments,
-        visible_reading_changed,
+        has_breathing_temperature_warnings, visible_reading_changed,
     },
 };
 
@@ -225,6 +225,7 @@ fn is_fullscreen() -> bool {
 struct FrameMotion {
     background: bool,
     instrument: bool,
+    temperature: bool,
 }
 impl FrameMotion {
     fn current(
@@ -240,6 +241,7 @@ impl FrameMotion {
         let motion = Self {
             background: cfg.background.effect != Effect::Off,
             instrument: has_animated_instruments(cfg, reading),
+            temperature: has_breathing_temperature_warnings(cfg, reading),
         };
         if motion.active() && cfg.background.pause_fullscreen && fullscreen() {
             return Self::default();
@@ -248,13 +250,16 @@ impl FrameMotion {
     }
 
     fn active(&self) -> bool {
-        self.background || self.instrument
+        self.background || self.instrument || self.temperature
     }
 
     fn fps(&self, cfg: &Config) -> u8 {
-        // A spinning icon alone must not opt the display into the effect frame rate.
         if self.background {
             cfg.background.effect_fps
+        } else if self.temperature && !self.instrument {
+            // A lone pulse needs enough samples to look smooth, without changing
+            // the existing rates or phase steps of other animations.
+            cfg.display.fps.max(4)
         } else {
             cfg.display.fps
         }
@@ -560,7 +565,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             save_due = None;
         }
         let next_frame = if controls_changed || cadence.is_due(now) {
-            motion = FrameMotion::current(&cfg, &reading, paused, black, || {
+            let next_motion = FrameMotion::current(&cfg, &reading, paused, black, || {
                 // Once fullscreen stops animation, don't query Windows on every idle loop.
                 if now < fullscreen_retry {
                     true
@@ -571,6 +576,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     false
                 }
             });
+            if motion.temperature && !next_motion.temperature {
+                renderer.hold_temperature_breathing();
+            }
+            motion = next_motion;
             cadence.frame(
                 now,
                 motion.fps(&cfg),
@@ -595,12 +604,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 None
             } else {
                 let started = Instant::now();
-                let pixels = renderer.render_with_instrument_phase(
+                let pixels = renderer.render_live(
                     &cfg,
                     &reading,
                     profile_root,
                     background_phase,
                     instrument_phase,
+                    motion.temperature.then_some(now),
                 );
                 let elapsed_us = started.elapsed().as_micros() as u64;
                 frame.copy_from_slice(pixels);
@@ -1840,6 +1850,86 @@ mod tests {
             let motion = FrameMotion::current(&cfg, &reading, false, false, || false);
             assert_eq!(motion.active(), rpm == Some(1200));
         }
+    }
+
+    #[test]
+    fn breathing_alone_requests_frames_only_while_a_visible_enabled_card_is_hot() {
+        use vk_core::config::{Card, TemperatureWarning};
+        let mut cfg = Config {
+            cards: vec![Card::metric(Metric::Gpu)],
+            ..Config::default()
+        };
+        cfg.background.effect = Effect::Off;
+        cfg.background.pause_fullscreen = true;
+        cfg.display.fps = 1;
+        let rule = TemperatureWarning {
+            breathe: true,
+            ..TemperatureWarning::default()
+        };
+        let reading = |temp| Reading {
+            gpu_temp: temp,
+            ..Reading::default()
+        };
+        let initial = Instant::now();
+        let at = |ms| initial + Duration::from_millis(ms);
+        let mut cadence = FrameCadence::new(initial, cfg.display.fps);
+        let off = |cfg: &Config, temperature, at, cadence: &mut FrameCadence| {
+            let motion = FrameMotion::current(cfg, &reading(temperature), false, false, || {
+                panic!("no motion to suppress")
+            });
+            assert!(!motion.active());
+            assert_eq!(
+                cadence.frame(at, motion.fps(cfg), motion.active(), false),
+                None
+            );
+        };
+        off(&cfg, Some(96), at(0), &mut cadence);
+        cfg.cards[0].temperature_warning = Some(rule);
+        off(&cfg, None, at(1000), &mut cadence);
+        off(&cfg, Some(84), at(2000), &mut cadence);
+        cfg.cards[0].visible = false;
+        off(&cfg, Some(96), at(3000), &mut cadence);
+        cfg.cards[0].visible = true;
+        cfg.cards[0].temperature_warning.as_mut().unwrap().breathe = false;
+        off(&cfg, Some(96), at(4000), &mut cadence);
+        cfg.cards[0].temperature_warning = Some(rule);
+        let hot = reading(Some(96));
+        let motion = FrameMotion::current(&cfg, &hot, false, false, || false);
+        assert!(motion.temperature && !motion.background && !motion.instrument);
+        assert_eq!(motion.fps(&cfg), 4);
+        assert_eq!(
+            cadence.frame(at(5000), motion.fps(&cfg), motion.active(), false),
+            Some(true)
+        );
+        assert_eq!(
+            cadence.frame(at(5249), motion.fps(&cfg), motion.active(), false),
+            None
+        );
+        assert_eq!(
+            cadence.frame(at(5250), motion.fps(&cfg), motion.active(), false),
+            Some(true)
+        );
+        let cool = reading(Some(84));
+        let quiet = FrameMotion::current(&cfg, &cool, false, false, || false);
+        let changed = visible_reading_changed(&cfg, &hot, &cool);
+        assert!(!quiet.active() && changed);
+        assert_eq!(
+            cadence.frame(at(5500), quiet.fps(&cfg), changed, false),
+            Some(true)
+        );
+        off(&cfg, cool.gpu_temp, at(6500), &mut cadence);
+        assert!(!FrameMotion::current(&cfg, &hot, true, false, || false).active());
+        assert!(!FrameMotion::current(&cfg, &hot, false, true, || false).active());
+        assert!(!FrameMotion::current(&cfg, &hot, false, false, || true).active());
+        cfg.background.effect = Effect::Grid;
+        cfg.background.effect_fps = 2;
+        let animated = FrameMotion::current(&cfg, &hot, false, false, || false);
+        assert!(animated.temperature && animated.background);
+        assert_eq!(
+            animated.fps(&cfg),
+            2,
+            "preserve existing background motion rate"
+        );
     }
 
     #[test]

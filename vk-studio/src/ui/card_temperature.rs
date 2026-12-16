@@ -5,6 +5,7 @@ use super::{
 use vk_core::config::{Card, TemperatureWarning};
 
 const ENABLE: &str = "启用副屏高温变色";
+const BREATHE: &str = "高温时缓慢呼吸";
 
 pub(super) fn show(ui: &mut egui::Ui, paint: Paint, card: &mut Card) {
     title(ui, "副屏高温边框", paint);
@@ -26,6 +27,7 @@ pub(super) fn show(ui: &mut egui::Ui, paint: Paint, card: &mut Card) {
                 u.label("高温边框颜色");
                 u.color_edit_button_srgb(&mut rule.high_color);
             });
+            ui.checkbox(&mut rule.breathe, BREATHE);
             ui.small("读取卡片的显示温度。低于阈值或缺测恢复常色，不触发系统告警。");
         }
     });
@@ -106,6 +108,15 @@ mod tests {
             Some(TemperatureWarning::default())
         );
         assert!(location(&mut app, "高温边框颜色").is_some());
+        let breathe = location(&mut app, BREATHE)
+            .expect("real inspector exposes breathing only inside the warning");
+        assert!(!app.draft.cards[0].temperature_warning.unwrap().breathe);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(breathe), button(breathe, true)],
+        );
+        draw(&mut app, vec![button(breathe, false)]);
+        assert!(app.draft.cards[0].temperature_warning.unwrap().breathe);
         let level = location(&mut app, "85 °C").expect("threshold control shows the default");
         draw(
             &mut app,
@@ -198,6 +209,7 @@ mod tests {
         let rule = TemperatureWarning {
             threshold_c: 92,
             high_color: [180, 60, 40],
+            breathe: false,
         };
         for (from, to) in [
             (Metric::Cpu, Metric::Memory),

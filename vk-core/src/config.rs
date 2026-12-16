@@ -266,6 +266,8 @@ impl CardPlacement {
 pub struct TemperatureWarning {
     pub threshold_c: i16,
     pub high_color: [u8; 3],
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub breathe: bool,
 }
 impl TemperatureWarning {
     pub const RANGE_C: std::ops::RangeInclusive<i16> = 20..=150;
@@ -275,6 +277,7 @@ impl Default for TemperatureWarning {
         Self {
             threshold_c: 85,
             high_color: [249, 92, 73],
+            breathe: false,
         }
     }
 }
