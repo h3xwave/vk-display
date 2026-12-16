@@ -24,6 +24,7 @@ fn template() -> Config {
             ..Card::instrument(Metric::Clock, InstrumentShape::Rectangle)
         }],
         presets: Vec::new(),
+        page_rotation: Default::default(),
     }
 }
 

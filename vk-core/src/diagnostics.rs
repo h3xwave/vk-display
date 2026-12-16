@@ -240,6 +240,7 @@ mod tests {
             reading: Reading::default(),
             device: String::new(),
             frame_no: 1,
+            page_rotation: None,
             paused: false,
             black: false,
             demo: false,

@@ -402,6 +402,53 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         wait_until(lambda: gif_matches("gif-resume-on-time.bmp", gif_blue), sleep=.05)
         print("GIF calibrates shared pixels, holds its final frame and keeps good pixels on failed reload: PASS")
 
+        # A Page owns its framebuffer ID together with GIF and read-only media.
+        rotation_config = json.loads(json.dumps(gif_config))
+        rotation_config["display"]["fps"] = 5
+        rotation_config["cards"][0]["visible"] = False
+        rotation_config["presets"] = [
+            {"name": "GIF and media", "cards": [*gif_config["cards"], {
+                "metric": "music", "placement": {"x": 350, "y": 60, "width": 240, "height": 100},
+            }]},
+            {"name": "Static", "cards": rotation_config["cards"]},
+        ]
+        rotation_config["page_rotation"] = {
+            "enabled": True, "interval_secs": 5, "pages": ["GIF and media", "Static"],
+        }
+        gif_file.write_bytes(gif_data(False, first_delay=70))
+        st = state()
+        configured = request("update", instance=st["instance"], base=st["revision"],
+                             config=rotation_config)
+        assert configured["ok"] and configured["state"]["page_rotation"]["ready"]
+        revision = configured["state"]["revision"]
+        wait_until(lambda: state()["frame_no"] > configured["state"]["frame_no"])
+        working_frame = request("frame")
+        assert working_frame["ok"] and "frame_page" not in working_frame
+        assert state()["reading"]["music"] is None
+        wait_until(lambda: state()["persisted"])
+        working_file = cfg.read_bytes()
+
+        def page_frame(page):
+            frame = request("frame")
+            return frame if frame["ok"] and frame.get("frame_page") == page else None
+
+        shown = wait_until(lambda: page_frame("GIF and media"), sleep=.05, limit=8)
+        assert shown["frame_id"] != working_frame["frame_id"]
+        wait_until(lambda: gif_matches("rotation-gif-blue.bmp", gif_blue), sleep=.05)
+        projected = state()
+        assert projected["revision"] == revision and projected["reading"]["music"]["title"]
+        assert projected["config"]["cards"][0]["visible"] is False
+        assert cfg.read_bytes() == working_file
+        assert request("pause")["ok"]
+        assert request("output_frame")["frame_page"] == "GIF and media"
+        assert request("resume")["ok"]
+        held = request("hold_page_rotation", instance=st["instance"], base=revision, hold=True)
+        assert held["ok"] and held["state"]["page_rotation"]["held"]
+        restored = wait_until(lambda: page_frame(None))
+        assert restored["frame_id"] not in (working_frame["frame_id"], shown["frame_id"])
+        assert state()["reading"]["music"] is None and cfg.read_bytes() == working_file
+        print("scheduled saved page supplies GIF and read-only media with its own framebuffer ID: PASS")
+
         # A provider change invalidates previously published GPU data before
         # the new sampling cycle starts, even if that provider is simulated.
         original = state()

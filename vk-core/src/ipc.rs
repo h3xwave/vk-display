@@ -50,6 +50,12 @@ pub enum Request {
         base: u64,
         config: Box<Config>,
     },
+    /// Runtime hold only: does not edit the saved rotation plan.
+    HoldPageRotation {
+        instance: String,
+        base: u64,
+        hold: bool,
+    },
     Save,
     Pause,
     Resume,
@@ -261,6 +267,12 @@ mod doctor_tests {
         assert_eq!(old.usb, "USB");
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageRotationStatus {
+    pub held: bool,
+    pub ready: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +286,9 @@ pub struct State {
     pub reading: Reading,
     pub device: String,
     pub frame_no: u64,
+    /// Absent on older daemons that do not implement page rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_rotation: Option<PageRotationStatus>,
     pub paused: bool,
     #[serde(default)]
     pub black: bool,
@@ -351,6 +366,9 @@ pub struct Response {
     pub error: Option<String>,
     pub state: Option<State>,
     pub frame_id: Option<String>,
+    /// Identity for all pixels ever written to this frame ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_page: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensors: Option<SensorPage>,
     /// Included with status only after a sample. The two stages can lag independently.
@@ -364,6 +382,7 @@ impl Response {
             error: None,
             state: None,
             frame_id: None,
+            frame_page: None,
             sensors: None,
             frame_timing: None,
         }
@@ -382,6 +401,7 @@ fn frame_timing_is_optional_and_keeps_independent_frame_numbers() {
     let old: Response =
         serde_json::from_str(r#"{"ok":true,"error":null,"state":null,"frame_id":null}"#).unwrap();
     assert!(old.frame_timing.is_none());
+    assert!(old.frame_page.is_none());
     let mut reply = Response::ok();
     assert!(
         serde_json::to_value(&reply)

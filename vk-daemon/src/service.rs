@@ -1,8 +1,9 @@
 #[cfg(windows)]
 use crate::desktop::is_fullscreen;
 use crate::{
+    page_rotation::Rotation,
     sensor_extrema::RunExtrema,
-    sensors::{Basic, DisplaySmoothing, HealthSampler},
+    sensors::{Basic, DisplaySmoothing, HealthSampler, set_demo_media},
     sink::Sink,
 };
 use interprocess::local_socket::prelude::*;
@@ -387,10 +388,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         .name("vk-sensors".into())
         .spawn(move || {
             let mut s = Basic::new(opts.demo);
-            while let Ok((epoch, mode, music)) = rx.recv() {
+            while let Ok((epoch, mode)) = rx.recv() {
                 let started = Instant::now();
                 if read_tx
-                    .send((epoch, started, s.sample_for(&mode, music, started)))
+                    .send((epoch, started, s.sample_for(&mode, false, started)))
                     .is_err()
                 {
                     break;
@@ -399,7 +400,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         })?;
     let mut reading = Reading::default();
     let mut sampling = SamplingPlan::new(&cfg);
+    let mut rotation = Rotation::default();
+    rotation.configure(&cfg);
     let mut sensor_busy = false;
+    let mut previous_media_demand = None;
     #[cfg(windows)]
     let mut media_due = Instant::now();
     let mut renderer = Renderer::new();
@@ -408,6 +412,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut previous = vec![0; RGBA_BYTES];
     let mut frame_no = 0;
     let mut last_render = None;
+    let mut presented_page: Option<String> = None;
+    let mut frozen_page: Option<String> = None;
     let mut updated = true;
     let mut black = false;
     let mut frozen = None::<Vec<u8>>;
@@ -471,6 +477,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         image_clock.stop(Instant::now());
                     }
                     frozen = (paused && frame_no != 0).then(|| frame.clone());
+                    frozen_page = frozen.as_ref().and(presented_page.clone());
+                    rotation.restart_wait();
                     frozen_map = None;
                     if !paused {
                         black = false;
@@ -497,6 +505,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         match next.to_toml() {
                             Ok(_) => {
                                 cfg = next;
+                                rotation.configure(&cfg);
                                 version.number += 1;
                                 version.dirty = true;
                                 save_due = Some(now + Duration::from_millis(300));
@@ -515,6 +524,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         if quit.load(Ordering::Relaxed) {
             break;
         }
+        controls_changed |= rotation.advance(&cfg, now, paused || black);
+        let output_cfg = rotation.output(&cfg);
         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
             #[cfg(windows)]
             {
@@ -522,6 +533,21 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 if !sampling.music {
                     media.request(false);
                 }
+            }
+        }
+        // Playback/preview needs track the projected page, but are not a
+        // hardware sample input. In particular, a page tick never invalidates
+        // an in-flight hardware sample or advances its deadline.
+        let media_needed = output_needs_media(&cfg, &rotation, paused || black);
+        if previous_media_demand.replace(media_needed) != Some(media_needed) {
+            update_local_media(&mut reading, opts.demo, media_needed);
+            updated = true;
+            #[cfg(windows)]
+            if !opts.demo {
+                if !media_needed {
+                    media.request(false);
+                }
+                media_due = now;
             }
         }
         // Expiry also handles a disconnected sampling thread. Do not spawn
@@ -539,13 +565,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             if !opts.demo {
                 media.apply(&mut v);
             }
-            #[cfg(not(windows))]
-            if sampling.music && !opts.demo {
-                v.media = "GSMTC 仅在 Windows 可用".into();
-            }
-            updated |= sampling.apply(epoch, v, &mut reading, &cfg, started, now);
+            update_local_media(&mut v, opts.demo, media_needed);
+            updated |= sampling.apply(epoch, v, &mut reading, output_cfg, started, now);
         }
-        if cfg
+        if output_cfg
             .cards
             .iter()
             .any(|c| c.visible && c.metric == Metric::Clock)
@@ -559,18 +582,18 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         }
         if !sensor_busy && now >= sensor_due {
             sensor_busy = tx
-                .try_send((sampling.epoch, sampling.sensors.clone(), sampling.music))
+                .try_send((sampling.epoch, sampling.sensors.clone()))
                 .is_ok();
             sensor_due = now + sampling.sensors.sample_interval();
         }
         #[cfg(windows)]
         if !opts.demo {
-            if now >= media_due {
-                media.request(sampling.music);
+            if media_needed && now >= media_due {
+                media.request(true);
                 media_due = now + sampling.sensors.sample_interval();
             }
             // The media pump returns true only for changes that can reach the canvas.
-            updated |= media.pump(&mut reading, &cfg);
+            updated |= media.pump(&mut reading, output_cfg);
         }
         if now >= health_due {
             (ws, cpu) = health_sampler.read(now);
@@ -600,14 +623,14 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             save_due = None;
         }
         let next_frame = if controls_changed || cadence.is_due(now) {
-            let next_image = renderer.next_image_frame();
-            let animated_image = next_image.is_some()
-                || controls_changed
-                    && cfg.cards.iter().any(|card| {
-                        card.visible && card.image.as_ref().is_some_and(|image| image.shows_gif())
-                    });
+            let (next_image, animated_image) = gif_schedule(
+                &renderer,
+                output_cfg,
+                presented_page.as_deref() != rotation.page(),
+                controls_changed,
+            );
             let next_motion =
-                FrameMotion::current(&cfg, &reading, animated_image, paused, black, || {
+                FrameMotion::current(output_cfg, &reading, animated_image, paused, black, || {
                     // Long GIF frames can leave the render deadline elapsed. Cache
                     // both results with GIFs; preserve the old check otherwise.
                     if now >= fullscreen_retry || !animated_image && !was_fullscreen {
@@ -624,7 +647,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             let image_due = motion.image && next_image.is_some_and(|due| image_time >= due);
             cadence.frame(
                 now,
-                motion.fps(&cfg),
+                motion.fps(output_cfg),
                 motion.background
                     || motion.instrument
                     || motion.temperature
@@ -650,10 +673,18 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 None
             } else {
+                // Do not write a different layout into an existing preview map.
+                // A reader may still be holding its ID and its matching page tag.
+                set_preview_page(
+                    &mut presented_page,
+                    &mut map,
+                    &mut published,
+                    rotation.page(),
+                );
                 renderer.set_image_time(image_time, tick && motion.image);
                 let started = Instant::now();
                 let pixels = renderer.render_live(
-                    &cfg,
+                    output_cfg,
                     &reading,
                     profile_root,
                     background_phase,
@@ -751,6 +782,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     }
                     if let Some((id, _)) = &frozen_map {
                         response.frame_id = Some(id.clone());
+                        response.frame_page.clone_from(&frozen_page);
                     }
                 }
                 Request::Frame | Request::OutputFrame => {
@@ -776,6 +808,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         }
                         if response.ok {
                             response.frame_id = Some(id.clone());
+                            response.frame_page.clone_from(&presented_page);
                         }
                     }
                 }
@@ -839,6 +872,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         response = Response::err(e);
                     } else {
                         cfg = *config;
+                        rotation.configure(&cfg);
                         #[cfg(windows)]
                         desktop.presets.publish(&cfg.presets);
                         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
@@ -855,6 +889,19 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         save_due = Some(now + Duration::from_millis(300));
                     }
                 }
+                Request::HoldPageRotation {
+                    instance: req,
+                    base,
+                    hold,
+                } => {
+                    if req != instance || base != version.number {
+                        response = Response::err("后台或配置已变更，请重新确认轮播");
+                    } else if !cfg.page_rotation.enabled {
+                        response = Response::err("画布页轮播未启用");
+                    } else {
+                        controls_changed |= rotation.set_hold(hold);
+                    }
+                }
                 Request::Save => match cfg.save(&p) {
                     Ok(()) => {
                         version.dirty = false;
@@ -866,17 +913,21 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 Request::Pause => {
                     if !paused {
                         frozen = (frame_no != 0).then(|| frame.clone());
+                        frozen_page = frozen.as_ref().and(presented_page.clone());
                         frozen_map = None;
                     }
                     paused = true;
                     image_clock.stop(Instant::now());
+                    rotation.restart_wait();
                     if let Err(e) = sink.control(|q| q.pause = true) {
                         response = Response::err(e);
                     }
                 }
                 Request::Resume => {
                     paused = false;
+                    rotation.restart_wait();
                     frozen = None;
+                    frozen_page = None;
                     frozen_map = None;
                     frozen_seen = None;
                     black = false;
@@ -891,6 +942,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 Request::Black => {
                     black = true;
                     image_clock.stop(Instant::now());
+                    rotation.restart_wait();
                     if let Err(e) = sink.control(|q| q.black = true) {
                         response = Response::err(e);
                     }
@@ -928,7 +980,9 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         &instance,
                         &expected,
                         &opts,
-                        sampling.music && !quit.load(Ordering::Relaxed),
+                        sampling.music
+                            && output_needs_media(&cfg, &rotation, paused || black)
+                            && !quit.load(Ordering::Relaxed),
                         action,
                         |action| {
                             #[cfg(windows)]
@@ -988,6 +1042,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     reading: sampling.status_reading(&reading),
                     device: health.desc,
                     frame_no,
+                    page_rotation: Some(rotation.status()),
                     paused,
                     black,
                     demo: opts.demo,
@@ -1015,7 +1070,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     autostart_pending: false,
                     autostart_error: startup.error.map(str::to_owned),
                     #[cfg(windows)]
-                    media_controls: if opts.demo || !sampling.music {
+                    media_controls: if opts.demo
+                        || !sampling.music
+                        || !output_needs_media(&cfg, &rotation, paused || black)
+                    {
                         None
                     } else {
                         media.controls()
@@ -1058,12 +1116,66 @@ fn frame_rates(changed: u64, sent: u64, elapsed: Duration) -> (f32, f32) {
     (changed as f32 / seconds, sent as f32 / seconds)
 }
 
+fn set_preview_page(
+    presented: &mut Option<String>,
+    map: &mut Option<(String, FrameWriter)>,
+    published: &mut u64,
+    next: Option<&str>,
+) {
+    if presented.as_deref() != next {
+        *presented = next.map(str::to_owned);
+        *map = None;
+        *published = 0;
+    }
+}
+
+fn gif_schedule(
+    renderer: &Renderer,
+    output: &Config,
+    page_changed: bool,
+    controls_changed: bool,
+) -> (Option<Duration>, bool) {
+    // A cached deadline belongs to the last rendered page, not the next one.
+    let next = if page_changed {
+        None
+    } else {
+        renderer.next_image_frame()
+    };
+    let active = next.is_some()
+        || controls_changed
+            && output.cards.iter().any(|card| {
+                card.visible && card.image.as_ref().is_some_and(|image| image.shows_gif())
+            });
+    (next, active)
+}
+
 fn refresh_wallpaper(cfg: &Config, renderer: &mut Renderer) -> bool {
     if cfg.background.path.is_empty() {
         return false;
     }
     renderer.reload_wallpaper();
     true
+}
+
+fn output_needs_media(working: &Config, rotation: &Rotation, stopped: bool) -> bool {
+    // Single working canvases keep their existing behavior while paused.
+    // A frozen/black rotating page does not require a background media query.
+    !(stopped && rotation.page().is_some()) && SamplingPlan::music_card(rotation.output(working))
+}
+
+fn update_local_media(reading: &mut Reading, demo: bool, enabled: bool) {
+    if demo {
+        set_demo_media(reading, enabled);
+    }
+    #[cfg(not(windows))]
+    if !demo {
+        reading.media = if enabled {
+            "GSMTC 仅在 Windows 可用"
+        } else {
+            "已停用"
+        }
+        .into();
+    }
 }
 
 fn media_request(
@@ -1656,6 +1768,137 @@ mod tests {
     }
 
     #[test]
+    fn page_rotation_keeps_preview_map_identity_with_its_pixels() {
+        use vk_core::ipc::FrameReader;
+
+        let root = std::env::temp_dir();
+        let mut map = None;
+        let mut presented = None;
+        let mut published = 0;
+        let mut pixels = vec![0; RGBA_BYTES];
+        let mut observed = vec![0; RGBA_BYTES];
+        let mut previous = Vec::new();
+        for (tag, value) in [(None, 1), (Some("A"), 2), (Some("B"), 2), (None, 3)] {
+            set_preview_page(&mut presented, &mut map, &mut published, tag);
+            assert!(map.is_none());
+            assert_eq!(published, 0);
+            assert_eq!(presented.as_deref(), tag);
+            let id = random_id().unwrap();
+            let mut map_writer = FrameWriter::create(&root, &id).unwrap();
+            let reader = FrameReader::open(&root, &id).unwrap();
+            pixels[0] = value;
+            map_writer.publish(&pixels).unwrap();
+            map = Some((id.clone(), map_writer));
+            published = 1;
+            set_preview_page(&mut presented, &mut map, &mut published, tag);
+            assert_eq!(map.as_ref().unwrap().0, id);
+            assert_eq!(published, 1);
+            previous.push((reader, value));
+        }
+        for (reader, value) in previous {
+            assert!(reader.read(0, &mut observed).unwrap().is_some());
+            assert_eq!(
+                observed[0], value,
+                "a previous ID never receives new-page pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_music_uses_the_output_page_without_rescheduling_hardware() {
+        use vk_core::{
+            config::{Card, Preset},
+            monitor::HwinfoAlertSample,
+        };
+        let mut cfg = Config::default();
+        let mut music = cfg.clone();
+        music.cards = vec![Card::metric(Metric::Music)];
+        cfg.presets = vec![
+            Preset::capture("Music page".into(), &music),
+            Preset::capture("Working page".into(), &cfg),
+        ];
+        cfg.page_rotation.enabled = true;
+        cfg.page_rotation.interval_secs = 5;
+        cfg.page_rotation.pages = cfg.presets.iter().map(|p| p.name.clone()).collect();
+        cfg.sensor.interval_ms = 3000;
+        let mut rotation = Rotation::default();
+        rotation.configure(&cfg);
+        let mut sampling = SamplingPlan::new(&cfg);
+        let mut demo = Basic::new(true);
+        let mut live = Reading::default();
+        let now = sampling.waiting_since;
+        let at = |seconds| now + Duration::from_secs(seconds);
+        let raw_alert = HwinfoAlertSample {
+            epoch_secs: 321,
+            age_secs: 1,
+            cpu_temp_id: Some((7, 3)),
+            gpu_temp_id: None,
+        };
+        let mut sample = demo.sample_for(&cfg.sensor, false, now);
+        sample.hwinfo_alert = Some(raw_alert);
+        let epoch = sampling.epoch;
+        sampling.apply(epoch, sample, &mut live, &cfg, now, now);
+        let extrema = sampling.status_reading(&live).run_sensor_extrema;
+        let mut due = at(6);
+        assert!(!sampling.music);
+        assert!(!output_needs_media(&cfg, &rotation, false));
+        assert!(!rotation.advance(&cfg, now, false));
+        assert!(rotation.advance(&cfg, at(5), false));
+        assert!(output_needs_media(&cfg, &rotation, false));
+        assert!(!output_needs_media(&cfg, &rotation, true));
+        assert!(!sampling.sync_and_reschedule(&cfg, &mut live, &mut due, at(5)));
+
+        // The already running renderer can draw media before the next normal hardware sample.
+        let output = rotation.output(&cfg);
+        let root = std::path::Path::new("");
+        let mut renderer = Renderer::new();
+        let missing = renderer.render(output, &live, root, 0).to_vec();
+        update_local_media(&mut live, true, output_needs_media(&cfg, &rotation, false));
+        assert_eq!(live.music.as_ref().unwrap().title, "霓虹轨道 · 演示");
+        assert_ne!(missing, renderer.render(output, &live, root, 0));
+        assert_eq!(live.hwinfo_alert, Some(raw_alert));
+        assert_eq!(sampling.status_reading(&live).run_sensor_extrema, extrema);
+        assert_eq!(sampling.last_sample, Some(now));
+        assert_eq!(sampling.epoch, epoch);
+        assert_eq!(due, at(6));
+        assert!(
+            !sampling.music,
+            "a projected-only card does not authorize playback controls"
+        );
+
+        // A real hardware cadence iteration uses the current page demand even
+        // when its worker returned only hardware counters.
+        let mut next = demo.sample_for(&cfg.sensor, false, due);
+        assert!(next.music.is_none());
+        next.hwinfo_alert = Some(raw_alert);
+        update_local_media(&mut next, true, output_needs_media(&cfg, &rotation, false));
+        sampling.apply(epoch, next, &mut live, output, due, due);
+        assert_eq!(sampling.last_sample, Some(due));
+        assert!(live.music.is_some());
+
+        assert!(rotation.advance(&cfg, at(10), false));
+        assert!(!output_needs_media(&cfg, &rotation, false));
+        assert!(rotation.advance(&cfg, at(15), false));
+        assert!(output_needs_media(&cfg, &rotation, false));
+        assert!(rotation.set_hold(true));
+        assert!(!output_needs_media(&cfg, &rotation, false));
+        update_local_media(&mut live, true, output_needs_media(&cfg, &rotation, false));
+        assert!(live.music.is_none());
+        assert_eq!(live.hwinfo_alert, Some(raw_alert));
+
+        cfg.page_rotation.enabled = false;
+        rotation.configure(&cfg);
+        assert!(!output_needs_media(&cfg, &rotation, false));
+        cfg.cards = vec![Card::metric(Metric::Music)];
+        rotation.configure(&cfg);
+        assert!(output_needs_media(&cfg, &rotation, false));
+        assert!(
+            output_needs_media(&cfg, &rotation, true),
+            "legacy single-page behavior"
+        );
+    }
+
+    #[test]
     fn demo_text_card_refreshes_on_sample_and_clears_expired_values() {
         use vk_core::config::Card;
 
@@ -2016,6 +2259,13 @@ mod tests {
         assert_eq!(timer.at(start + ms(3400), true), ms(700));
     }
 
+    fn write_two_color_fixture(root: &std::path::Path) {
+        // A normal GIF with two palette colors and a 300 ms delay per frame.
+        std::fs::write(root.join("two-colors.gif"), b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xf5\x14\x07\x04\x3a\xef\x21\xf9\x04\x04\
+            \x1e\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x21\xf9\x04\x04\
+            \x1e\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b").unwrap();
+    }
+
     #[test]
     fn gif_and_hot_card_share_the_calibrated_live_frame_with_independent_timing() {
         use vk_core::{
@@ -2026,10 +2276,7 @@ mod tests {
         };
         let root = std::env::temp_dir().join(random_id().unwrap());
         std::fs::create_dir(&root).unwrap();
-        // A normal GIF with two palette colors and a 300 ms delay per frame.
-        std::fs::write(root.join("two-colors.gif"), b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xf5\x14\x07\x04\x3a\xef\x21\xf9\x04\x04\
-            \x1e\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x21\xf9\x04\x04\
-            \x1e\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b").unwrap();
+        write_two_color_fixture(&root);
         let warning = Card {
             border: Some([30, 50, 80, 255]),
             temperature_warning: Some(TemperatureWarning {
@@ -2110,6 +2357,108 @@ mod tests {
         assert_eq!(renderer.next_image_frame(), None);
         assert_ne!(cold_edge, rising_edge);
         assert_ne!(warm_edge, peak_edge, "pulse continues after GIF stops");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rotation_gif_deadline_and_hot_card_follow_the_calibrated_output_page() {
+        use vk_core::{
+            WIDTH,
+            config::{Card, CardPlacement, DisplayColor, Preset, TemperatureWarning},
+            image_card::ImageCard,
+        };
+        let root = std::env::temp_dir().join(random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        write_two_color_fixture(&root);
+        let mut cfg = Config {
+            cards: vec![Card::metric(Metric::Text)],
+            ..Default::default()
+        };
+        cfg.background.effect = Effect::Off;
+        cfg.display.fps = 1;
+        cfg.display.color = DisplayColor {
+            contrast_pct: 75,
+            gamma_pct: 150,
+        };
+        let mut animated = cfg.clone();
+        animated.display.color = DisplayColor::default();
+        animated.display.flip = true;
+        animated.cards = vec![
+            Card {
+                image: Some(ImageCard {
+                    path: "two-colors.gif".into(),
+                    ..Default::default()
+                }),
+                placement: Some(CardPlacement {
+                    x: 600,
+                    y: 60,
+                    width: 160,
+                    height: 100,
+                }),
+                ..Card::metric(Metric::Image)
+            },
+            Card {
+                temperature_warning: Some(TemperatureWarning {
+                    breathe: true,
+                    ..TemperatureWarning::default()
+                }),
+                ..Card::metric(Metric::Cpu)
+            },
+        ];
+        cfg.presets = vec![
+            Preset::capture("Motion".into(), &animated),
+            Preset::capture("Static".into(), &cfg),
+        ];
+        cfg.page_rotation.enabled = true;
+        cfg.page_rotation.interval_secs = 5;
+        cfg.page_rotation.pages = vec!["Motion".into(), "Static".into()];
+        let mut rotation = Rotation::default();
+        rotation.configure(&cfg);
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(!rotation.advance(&cfg, at(0), false));
+        assert!(rotation.advance(&cfg, at(5), false));
+        let reading = Reading {
+            cpu_temp: Some(95),
+            ..Default::default()
+        };
+        let mut renderer = Renderer::new();
+        let mut output_color = crate::output_color::OutputColor::default();
+        let mut frame = vec![0; RGBA_BYTES];
+        let output = rotation.output(&cfg);
+        assert_eq!(output.display, cfg.display);
+        let (deadline, gif) = gif_schedule(&renderer, output, true, true);
+        assert_eq!(deadline, None);
+        let motion = FrameMotion::current(output, &reading, gif, false, false, || false);
+        assert!(motion.image && motion.temperature);
+        assert_eq!(motion.fps(output), 4);
+        renderer.set_image_time(Duration::ZERO, false);
+        let raw = renderer.render_live(output, &reading, &root, 0, 0, Some(at(5)));
+        output_color.copy_frame(cfg.display.color, raw, &mut frame);
+        assert_eq!(
+            frame.as_chunks::<4>().0[110 * WIDTH + 680],
+            [228, 82, 71, 255]
+        );
+        let deadline = Duration::from_millis(300);
+        assert_eq!(
+            gif_schedule(&renderer, output, false, false),
+            (Some(deadline), true)
+        );
+
+        assert!(rotation.advance(&cfg, at(10), false));
+        let output = rotation.output(&cfg);
+        assert_eq!(rotation.page(), Some("Static"));
+        // When the static page takes ownership, the old GIF may still be
+        // cached, but its deadline and the old pulse cannot request a frame.
+        assert_eq!(renderer.next_image_frame(), Some(deadline));
+        let (next, gif) = gif_schedule(&renderer, output, true, true);
+        assert_eq!(next, None);
+        let motion = FrameMotion::current(output, &reading, gif, false, false, || false);
+        assert!(!motion.active());
+        assert_eq!(motion.fps(output), 1);
+        renderer.hold_temperature_breathing();
+        renderer.render_live(output, &reading, &root, 0, 0, None);
+        assert_eq!(renderer.next_image_frame(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

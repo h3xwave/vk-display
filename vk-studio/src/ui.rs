@@ -8,6 +8,7 @@ mod diagnostic_export;
 mod dual_fan;
 mod image_card;
 mod inspector;
+mod page_rotation;
 mod panels;
 #[cfg(test)]
 mod placement_input_tests;
@@ -234,6 +235,7 @@ struct App {
     read: mpsc::Receiver<Output>,
     preview: Arc<PreviewMailbox>,
     preview_stream: u64,
+    preview_page: Option<String>,
     placement_view: Option<PlacementView>,
     placement_press: Option<PlacementView>,
     placement_focus: Option<egui::Id>,
@@ -311,6 +313,7 @@ impl App {
             read,
             preview,
             preview_stream: 0,
+            preview_page: None,
             placement_view: None,
             placement_press: None,
             placement_focus: None,
@@ -434,6 +437,7 @@ impl App {
                 } => {
                     if stream != self.preview_stream {
                         self.texture = None;
+                        self.preview_page = None;
                         self.preview_stream = stream;
                     }
                     self.apply_status_at(*state, Some((requested, Instant::now())));
@@ -466,6 +470,7 @@ impl App {
                     self.sensor_page = None;
                     self.sensor_refresh = None;
                     self.texture = None;
+                    self.preview_page = None;
                     self.media_flight = None;
                     self.media_error = None;
                 }
@@ -479,7 +484,7 @@ impl App {
         self.alerts.expire(ctx);
         // An already-published frame for a not-yet-drained status stays pending.
         if self.online
-            && let Some(image) = self.preview.take_image(PreviewTarget {
+            && let Some(frame) = self.preview.take_frame(PreviewTarget {
                 stream: self.preview_stream,
                 output: self.clean,
             })
@@ -488,10 +493,11 @@ impl App {
                 minification: egui::TextureFilter::Linear,
                 ..TextureOptions::NEAREST
             };
+            self.preview_page = frame.page;
             if let Some(t) = &mut self.texture {
-                t.set(image, FILTER);
+                t.set(frame.image, FILTER);
             } else {
-                self.texture = Some(ctx.load_texture("daemon_rgba", image, FILTER));
+                self.texture = Some(ctx.load_texture("daemon_rgba", frame.image, FILTER));
             }
         }
         if self.online
@@ -672,7 +678,9 @@ impl App {
         if !geometry.reduced {
             canvas_stage::monitor_labels(&painter, r, paint, size, pp);
         }
-        if mode != canvas_stage::Mode::Editor || !self.online || self.texture.is_none() {
+        let editable =
+            mode == canvas_stage::Mode::Editor && self.online && self.preview_page.is_none();
+        if !editable || self.texture.is_none() {
             self.reset_placement_gesture(ui.ctx());
         }
         if let Some(t) = &self.texture {
@@ -682,7 +690,7 @@ impl App {
                 egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
                 Color32::WHITE,
             );
-            if mode == canvas_stage::Mode::Editor && self.online {
+            if editable {
                 let block_drag = self.local_banner.blocks_card_drag(ui.ctx());
                 let dragging =
                     ui.ctx().dragged_id().is_some() || egui::DragAndDrop::has_any_payload(ui.ctx());
@@ -1177,6 +1185,7 @@ impl App {
     }
 
     fn device(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        self.page_rotation_settings(ui, paint);
         ui.horizontal(|u| {
             u.label(RichText::new("一键环境自检").strong());
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
@@ -2490,7 +2499,11 @@ fn worker(
                         if let Some((_, reader)) = &map {
                             buf.resize(RGBA_BYTES, 0);
                             if let Ok(Some(n)) = reader.read(seq, &mut buf)
-                                && frames.offer(PreviewTarget { stream, output }, &mut buf)
+                                && frames.offer_frame(
+                                    PreviewTarget { stream, output },
+                                    v.frame_page,
+                                    &mut buf,
+                                )
                             {
                                 seq = n;
                                 ctx.request_repaint();
@@ -2689,6 +2702,7 @@ mod tests {
             reading: Default::default(),
             device: String::new(),
             frame_no: 0,
+            page_rotation: None,
             paused: false,
             black: false,
             demo: false,

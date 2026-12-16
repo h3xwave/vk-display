@@ -414,6 +414,7 @@ impl App {
                 );
             });
         });
+        self.page_rotation_banner(ui, paint);
     }
 
     pub(super) fn canvas_dock(&mut self, ui: &mut egui::Ui, paint: Paint) {

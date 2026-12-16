@@ -1,4 +1,4 @@
-use crate::background_gradient::CanvasGradient;
+use crate::{background_gradient::CanvasGradient, page_rotation::PageRotation};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -819,6 +819,8 @@ pub struct Config {
     pub sensor: Sensors,
     pub cards: Vec<Card>,
     pub presets: Vec<Preset>,
+    #[serde(skip_serializing_if = "PageRotation::is_default")]
+    pub page_rotation: PageRotation,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -845,6 +847,7 @@ impl Default for Config {
             display: Display::default(),
             background: Background::default(),
             sensor: Sensors::default(),
+            page_rotation: PageRotation::default(),
             cards: full.clone(),
             presets: vec![
                 Preset {
@@ -906,6 +909,9 @@ impl Config {
         self.background.validate()?;
         if !self.display.color.valid() {
             return Err(invalid("输出对比度或 Gamma 超出范围"));
+        }
+        if !self.page_rotation.valid() {
+            return Err(invalid("画布页轮播间隔或页名称无效"));
         }
         if !(1..=5).contains(&self.display.fps) || !(1000..=5000).contains(&self.sensor.interval_ms)
         {

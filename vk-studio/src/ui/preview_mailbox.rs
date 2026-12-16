@@ -12,38 +12,60 @@ pub(super) struct PreviewTarget {
 #[derive(Default)]
 struct Slot {
     target: Option<PreviewTarget>,
+    page: Option<String>,
     pixels: Vec<u8>,
 }
 
 /// Best-effort latest image, separate from the reliable control/status channel.
+pub(super) struct PreviewImage {
+    pub(super) image: ColorImage,
+    pub(super) page: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct PreviewMailbox(Mutex<Slot>);
 
 impl PreviewMailbox {
     /// Swap the reader's scratch buffer into the slot without allocating or copying.
     /// If the UI is converting a frame, the producer can immediately continue.
-    pub(super) fn offer(&self, target: PreviewTarget, scratch: &mut Vec<u8>) -> bool {
+    pub(super) fn offer_frame(
+        &self,
+        target: PreviewTarget,
+        page: Option<String>,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
         debug_assert_eq!(scratch.len(), RGBA_BYTES);
         let Ok(mut slot) = self.0.try_lock() else {
             return false;
         };
         std::mem::swap(&mut slot.pixels, scratch);
         slot.target = Some(target);
+        slot.page = page;
         true
     }
 
     /// A frame may arrive ahead of the UI processing the corresponding status.
     /// Leave it in the slot until its destination is current or a newer frame replaces it.
-    pub(super) fn take_image(&self, target: PreviewTarget) -> Option<ColorImage> {
+    pub(super) fn take_frame(&self, target: PreviewTarget) -> Option<PreviewImage> {
         let mut slot = self.0.lock().ok()?;
         if slot.target != Some(target) {
             return None;
         }
         slot.target = None;
-        Some(ColorImage::from_rgba_unmultiplied(
-            [WIDTH, HEIGHT],
-            &slot.pixels,
-        ))
+        Some(PreviewImage {
+            image: ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &slot.pixels),
+            page: slot.page.take(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn offer(&self, target: PreviewTarget, scratch: &mut Vec<u8>) -> bool {
+        self.offer_frame(target, None, scratch)
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_image(&self, target: PreviewTarget) -> Option<ColorImage> {
+        self.take_frame(target).map(|frame| frame.image)
     }
 
     /// Drop the extra raw buffer when the preview is no longer requested.

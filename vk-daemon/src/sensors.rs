@@ -51,6 +51,17 @@ fn average_cpu_mhz(frequencies: impl Iterator<Item = u64>) -> Option<u32> {
     sum.checked_div(count).map(|value| value as u32)
 }
 
+pub(crate) fn set_demo_media(reading: &mut Reading, enabled: bool) {
+    reading.music = enabled.then(|| Music {
+        title: "霓虹轨道 · 演示".into(),
+        artist: "VK Display".into(),
+        playing: true,
+        cover: vec![],
+    });
+    reading.music_progress = None;
+    reading.media = if enabled { "模拟曲目" } else { "已停用" }.into();
+}
+
 impl Basic {
     pub fn new(demo: bool) -> Self {
         let mut sys = System::new();
@@ -150,21 +161,10 @@ impl Basic {
                     letter: 'C',
                     space: vk_core::disk_capacity::DiskSpace::new(512 << 30, 306 << 30),
                 }],
-                music: music.then(|| Music {
-                    title: "霓虹轨道 · 演示".into(),
-                    artist: "VK Display".into(),
-                    playing: true,
-                    cover: vec![],
-                }),
                 hwinfo: "模拟数据，不代表硬件".into(),
-
-                media: if music {
-                    "模拟曲目".into()
-                } else {
-                    "已停用".into()
-                },
                 ..Reading::default()
             };
+            set_demo_media(&mut r, music);
             finish_rows(&mut r, "演示", "演示", "演示");
             return r;
         }

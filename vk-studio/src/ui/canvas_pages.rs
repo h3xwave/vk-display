@@ -96,7 +96,18 @@ impl App {
                         }
                     });
                 if let Some(page) = next {
+                    let same = page.cards == self.draft.cards
+                        && page
+                            .visual
+                            .as_ref()
+                            .is_none_or(|v| v.background == self.draft.background);
                     apply(&page, &mut self.draft);
+                    // A same-layout manual selection may not queue an Update.
+                    // If that happens on a rotating frame, give the user back
+                    // the selected working canvas via the explicit runtime hold.
+                    if same && self.preview_page.is_some() {
+                        self.set_page_rotation_hold(true);
+                    }
                     self.selected_theme = Some(page.name);
                     self.active = 0;
                     self.reset_placement_gesture(menu.ctx());
