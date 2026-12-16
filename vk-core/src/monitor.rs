@@ -388,6 +388,9 @@ fn chart_history(card: &crate::config::Card, tile: Tile) -> Option<ChartHistory>
 /// Compare formatted card data instead of provider diagnostics and hidden metrics.
 pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
     c.cards.iter().zip(tiles(c)).any(|(card, tile)| {
+        if !card.visible {
+            return false;
+        }
         let new_history = match chart_history(card, tile) {
             Some(ChartHistory::Single(slot)) => a.trends[slot] != b.trends[slot],
             Some(ChartHistory::NetworkBoth) => {
@@ -417,16 +420,20 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
 /// The fan icon is animated only when explicitly enabled and measured spinning.
 pub fn has_animated_instruments(config: &Config, reading: &Reading) -> bool {
     if !config.cards.iter().any(|card| {
-        card.instrument
-            .as_ref()
-            .is_some_and(|meter| instruments::requests_motion(card, meter, reading))
+        card.visible
+            && card
+                .instrument
+                .as_ref()
+                .is_some_and(|meter| instruments::requests_motion(card, meter, reading))
     }) {
         return false;
     }
     config.cards.iter().zip(tiles(config)).any(|(card, tile)| {
-        card.instrument
-            .as_ref()
-            .is_some_and(|meter| instruments::animates(card, meter, reading, tile))
+        card.visible
+            && card
+                .instrument
+                .as_ref()
+                .is_some_and(|meter| instruments::animates(card, meter, reading, tile))
     })
 }
 
@@ -667,6 +674,9 @@ impl Renderer {
         self.txt(15, 9, 0, "VK / DISPLAY", 500, main_ink);
         self.txt(790, 9, 0, "SYSTEM MONITOR", 155, sub_ink);
         for (card, b) in c.cards.iter().zip(tiles(c)) {
+            if !card.visible {
+                continue;
+            }
             if let Some(instrument) = &card.instrument {
                 instruments::draw(
                     self,
@@ -1507,6 +1517,42 @@ mod tests {
         );
         assert!(renderer.gradient.is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hidden_layer_keeps_its_slot_but_neither_draws_nor_triggers_redraw() {
+        let mut c = Config {
+            cards: vec![crate::config::Card::metric(Metric::Clock)],
+            background: Background {
+                dim: 0,
+                gradient: Some(BackgroundGradient::Linear {
+                    colors: [[20, 64, 110], [210, 122, 48]],
+                    start: [250, 500],
+                    end: [750, 500],
+                }),
+                ..Background::default()
+            },
+            ..Config::default()
+        };
+        let before = Reading::default();
+        let after = Reading {
+            clock: Some((12, 0, 0)),
+            ..before.clone()
+        };
+        assert!(visible_reading_changed(&c, &before, &after));
+        let bounds = tiles(&c);
+        let mut renderer = Renderer::new();
+        let visible = renderer.render(&c, &after, Path::new("."), 0).to_vec();
+        c.cards[0].locked = true;
+        assert_eq!(renderer.render(&c, &after, Path::new("."), 0), visible);
+        c.cards[0].visible = false;
+        assert_eq!(tiles(&c), bounds);
+        assert!(!visible_reading_changed(&c, &before, &after));
+        let hidden = renderer.render(&c, &after, Path::new("."), 0).to_vec();
+        assert_ne!(visible, hidden);
+        assert_eq!(&hidden[..4], &[20, 64, 110, 255]);
+        c.cards.clear();
+        assert_eq!(renderer.render(&c, &after, Path::new("."), 0), hidden);
     }
 
     #[test]

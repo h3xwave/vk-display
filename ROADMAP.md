@@ -1,6 +1,6 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 08:46 UTC。主线基准：[`master` 的 `5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02)。候选提交不代表已合入；CI 使用模拟设备，不代替 Windows 主机和 VK03M 实屏验收。
+状态快照：2026-12-16 08:48 UTC。主线基准：[`master` 的 `5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02)。候选提交不代表已合入；CI 使用模拟设备，不代替 Windows 主机和 VK03M 实屏验收。
 
 ## 当前任务
 
@@ -10,7 +10,7 @@
 | P0：磁盘读写速率与实时双色渐变（[`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 已通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：后台单帧渲染与编码计时（[`544ba70`](https://github.com/h3xwave/vk-display/commit/544ba703f7b922f468bbf1cc2ab09d54f9bb1dd68306d6000f8bf3e5df48f835) 修正清黑恢复，[原候选 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 已通过；本次合入候选基于最新主线重新验证） | GPT‑6.3 Astra | persistent | 候选复验中；本条所在提交进入主线后视为完成 |
 | P0：Studio「设备与自检」显示独立帧耗时（本地回归已验证；待后端合入再单独提交，不增加轮询） | GPT‑6.3 Astra | persistent | 进行中 |
-| P0：图层显隐与锁定（[`ce361a0`](https://github.com/h3xwave/vk-display/commit/ce361a059b7694ae8e787f593ff5c2dce4b444480f57dd4bf73a56ed4804a410) 已双审，待 [CI](https://github.com/h3xwave/vk-display/actions/runs/49753146267)） | 未确认 | 未确认 | 进行中 |
+| P0：图层显隐、锁定和置顶（原实现 [`ce361a0`](https://github.com/h3xwave/vk-display/commit/ce361a059b7694ae8e787f593ff5c2dce4b444480f57dd4bf73a56ed4804a410) 已双审并通过 [CI](https://github.com/h3xwave/vk-display/actions/runs/49753146267)；集成候选基于触控和计时提交另行复验） | 未确认 | 未确认 | 候选复验中；本条所在提交进入主线后视为完成 |
 | P0：离线鼠标触控演练（[`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 已通过并合入） | 未确认 | 未确认 | 已完成 |
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P1：磁盘容量读数与卡片 | 未确认 | 未确认 | 进行中 |
@@ -47,6 +47,7 @@
 | 2026-12-16 | Windows 磁盘读写速率、实时线性与径向双色渐变。缺失的磁盘计数器独立重试，另一方向不中断。 | [`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) | 双审及 [Linux/Windows CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 通过，已合入。实体 VK03M 与实际主机磁盘读数待测试。 |
 | 2026-12-16 | Studio 离线鼠标触控：点／长按／滑动、十字准星、原始模拟坐标与 180° 画布坐标。 | [`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) | 双审及 [Linux/Windows CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 通过，已合入。仅单鼠标模拟，未验实体 HID。 |
 | 2026-12-16 | 后台分别报告实际渲染、编码的帧号与微秒耗时；清黑和提前恢复不污染普通帧。 | [本次合入候选](https://github.com/h3xwave/vk-display/tree/dot/vk-land-timing)；以该提交进入 `master` 为准。 | [原候选](https://github.com/h3xwave/vk-display/commit/544ba703f7b922f468bbf1cc2ab09d54f9bb1dd68306d6000f8bf3e5df48f835)的 Linux/Windows CI 已通过；集成候选需复验。模拟不产生 USB 编码样本，尚无 VK03M 实屏实测。 |
+| 2026-12-16 | Studio 图层显隐、锁定和置顶；隐藏卡片保留布局槽，不绘制或更新它的输出。 | [本次合入候选](https://github.com/h3xwave/vk-display/tree/dot/vk-land-layers)；以该提交进入 `master` 为准。 | 原图层实现通过双审和 [Linux/Windows CI](https://github.com/h3xwave/vk-display/actions/runs/49753146267)；当前候选另验图层、渐变、吞吐与离线触控的共同回归，实体屏待验。 |
 
 ## 可复验范围
 

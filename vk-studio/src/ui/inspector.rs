@@ -101,6 +101,10 @@ impl App {
             });
         });
         ui.add_space(2.);
+        if self.draft.cards[self.active].locked {
+            ui.label(eyebrow("图层已锁定；在图层选项中解锁后可编辑。", paint));
+            return;
+        }
         self.instrument_panel(ui, paint);
         if self.draft.cards[self.active].metric == Metric::Music {
             self.music_transport(ui, paint);
