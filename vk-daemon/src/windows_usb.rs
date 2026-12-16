@@ -402,7 +402,7 @@ pub fn production(
     rx: std::sync::mpsc::Receiver<()>,
     started: std::sync::mpsc::SyncSender<()>,
 ) {
-    use vk_core::recovery::ReconnectGate;
+    use vk_core::{ipc::FrameStageTime, recovery::ReconnectGate};
     let mut gate = ReconnectGate::default();
     // Locals drop in reverse order: always release the panel before its owner.
     // A failed initial claim leaves this one worker idle until explicit retry.
@@ -416,7 +416,7 @@ pub fn production(
     let mut rgb = vec![0; RGBA_BYTES];
     let _ = encode(&rgb, &mut black, Rotation::Cw90);
     let mut dirty = false;
-    let mut has_frame = false;
+    let mut rgb_frame_no = None;
     let mut was_black = false;
     let mut alive_due = Instant::now();
     let mut check_due = Instant::now();
@@ -430,10 +430,10 @@ pub fn production(
         };
         dirty |= was_black != q.black;
         was_black = q.black;
-        if let Some(b) = buf {
-            rgb.copy_from_slice(&b);
-            mail.lock().unwrap().spare = b;
-            has_frame = true;
+        if let Some((number, pixels)) = buf {
+            rgb.copy_from_slice(&pixels);
+            mail.lock().unwrap().spare = pixels;
+            rgb_frame_no = Some(number);
             dirty = true;
         }
         if q.quit {
@@ -520,13 +520,21 @@ pub fn production(
             }
         }
         if let Some(p) = panel.as_mut() {
-            let send = q.should_send(has_frame, dirty, now >= resend_due);
+            let send = q.should_send(rgb_frame_no.is_some(), dirty, now >= resend_due);
             let mut confirmed = false;
+            let mut encoded = None;
             let result = if send {
                 guard().and_then(|_| {
-                    let packet = q
+                    let (packet, elapsed_us) = q
                         .wire_frame(dirty || !had_payload, &rgb, &mut wire, &black)
                         .map_err(ioerr)?;
+                    encoded =
+                        rgb_frame_no
+                            .zip(elapsed_us)
+                            .map(|(frame_no, elapsed_us)| FrameStageTime {
+                                frame_no,
+                                elapsed_us,
+                            });
                     p.frame(packet)?;
                     confirmed = true;
                     Ok(())
@@ -544,6 +552,7 @@ pub fn production(
                         resend_due = Instant::now() + Duration::from_secs(1);
                         let mut h = health.lock().unwrap();
                         h.count += 1;
+                        h.last_encode = encoded.or(h.last_encode);
                         h.desc = "已发送到 MS9132".into();
                     }
                     if had_payload && now >= alive_due || confirmed {
@@ -553,10 +562,9 @@ pub fn production(
                 Err(e) => {
                     let deadline = gate.release(&mut panel);
                     had_payload = false;
-                    health
-                        .lock()
-                        .unwrap()
-                        .set_cooldown(deadline, format!("传输停止／冷却：{e}"));
+                    let mut h = health.lock().unwrap();
+                    h.last_encode = encoded.or(h.last_encode);
+                    h.set_cooldown(deadline, format!("传输停止／冷却：{e}"));
                 }
             }
         }

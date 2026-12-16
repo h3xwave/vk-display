@@ -266,6 +266,9 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         bstatus=request("black")
         assert bstatus["ok"]
         wait_until(lambda: state()["frame_no"]>bstatus["state"]["frame_no"])
+        cleared = request("state")
+        assert cleared["state"]["black"]
+        assert cleared["frame_timing"]["render"]["frame_no"] < cleared["state"]["frame_no"]
         black=snap("black.bmp")
         assert not any(black)
         rstatus=request("resume")
@@ -275,6 +278,16 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert any(after) and before!=black
         src="CLI from separate studio process" if not a.daemon_only else "read-only mapping"
         print(f"shared framebuffer ({src}), pause, black, resume: PASS")
+
+        # Check the public status command as well as the underlying IPC.
+        ctl_status = json.loads(subprocess.run(
+            [daemon, "ctl", *config_args, "status"], capture_output=True, check=True, timeout=5,
+        ).stdout)
+        render = ctl_status["frame_timing"]["render"]
+        assert 0 < render["frame_no"] <= ctl_status["state"]["frame_no"]
+        assert isinstance(render["elapsed_us"], int) and render["elapsed_us"] >= 0
+        assert "encode" not in ctl_status["frame_timing"], "mock output does not run the USB encoder"
+        print("status reports real renderer timing, no mock USB timing: PASS")
 
         if a.gui:
             out=(ev or d)/"studio-live.png"
