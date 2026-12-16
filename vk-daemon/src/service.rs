@@ -82,7 +82,9 @@ impl SamplingPlan {
         }
     }
     fn music_card(cfg: &Config) -> bool {
-        cfg.cards.iter().any(|c| c.metric == Metric::Music)
+        cfg.cards
+            .iter()
+            .any(|c| c.visible && c.metric == Metric::Music)
     }
     fn sync(&mut self, cfg: &Config, current: &mut Reading) -> bool {
         let music = Self::music_card(cfg);
@@ -452,7 +454,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             updated |= sampling.apply(epoch, v, &mut reading, &cfg, started, now);
         }
-        if cfg.cards.iter().any(|c| c.metric == Metric::Clock) {
+        if cfg
+            .cards
+            .iter()
+            .any(|c| c.visible && c.metric == Metric::Clock)
+        {
             if clock_due.is_none_or(|due| now >= due) {
                 updated |= update_clock(&mut reading, local_clock());
                 clock_due = Some(now + Duration::from_millis(200));

@@ -735,18 +735,31 @@ impl App {
                     .and_then(|p| {
                         bounds
                             .iter()
-                            .rposition(|&tile| card_tile_rect(r, tile, size, flipped).contains(p))
+                            .zip(&self.draft.cards)
+                            .rposition(|(&tile, card)| {
+                                card.visible && card_tile_rect(r, tile, size, flipped).contains(p)
+                            })
                     });
                 for (i, b) in bounds.iter().copied().enumerate() {
                     let q = card_tile_rect(r, b, size, flipped);
                     let card = &self.draft.cards[i];
+                    if !card.visible {
+                        continue;
+                    }
+                    let locked = card.locked;
                     let placement = card.placement.filter(|p| p.valid());
                     let tile = ui.interact(
                         q,
                         resp.id.with(("preview-card", i)),
-                        egui::Sense::click_and_drag(),
+                        if locked {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::click_and_drag()
+                        },
                     );
-                    let tile = if placement.is_some()
+                    let tile = if locked {
+                        tile.on_hover_cursor(egui::CursorIcon::Default)
+                    } else if placement.is_some()
                         && let Some(pos) = tile.hover_pos()
                     {
                         tile.on_hover_cursor(resize::cursor(resize::grip(q, pos)))
@@ -754,7 +767,9 @@ impl App {
                         tile.on_hover_cursor(egui::CursorIcon::Grab)
                     };
                     let tile = if self.smoke.is_none() {
-                        tile.on_hover_text(if placement.is_some() {
+                        tile.on_hover_text(if locked {
+                            "图层已锁定；可在检查器解锁。"
+                        } else if placement.is_some() {
                             "点选后用方向键微调 1 副屏像素。拖四角缩放、拖中间移动；Esc 取消，右键恢复自动布局。"
                         } else {
                             "拖到另一张卡片调整顺序；右键可自由放置"
@@ -763,6 +778,10 @@ impl App {
                         tile
                     };
                     tile.context_menu(|u| {
+                        if locked {
+                            u.label("图层已锁定");
+                            return;
+                        }
                         let (label, next) = if placement.is_some() {
                             ("恢复自动布局", restore_automatic_card(&self.draft.cards, i))
                         } else {
@@ -787,7 +806,8 @@ impl App {
                             u.close();
                         }
                     });
-                    if !block_drag && tile.drag_started_by(egui::PointerButton::Primary) {
+                    if !locked && !block_drag && tile.drag_started_by(egui::PointerButton::Primary)
+                    {
                         if let Some(initial) = placement {
                             if let (Some(view), Some(start)) =
                                 (self.placement_press.take(), press_pos)
@@ -835,11 +855,14 @@ impl App {
                             None => egui::Stroke::new(1.5_f32, Color32::from_rgb(133, 179, 241)),
                         };
                         painter.rect_stroke(q, 3., stroke, egui::StrokeKind::Inside);
-                        if placement.is_some() && !dragging {
+                        if !locked && placement.is_some() && !dragging {
                             resize::handles(&painter, q, paint.blue, |pos| {
-                                bounds[i + 1..].iter().any(|&later| {
-                                    card_tile_rect(r, later, size, flipped).contains(pos)
-                                })
+                                bounds[i + 1..].iter().zip(&self.draft.cards[i + 1..]).any(
+                                    |(&later, card)| {
+                                        card.visible
+                                            && card_tile_rect(r, later, size, flipped).contains(pos)
+                                    },
+                                )
                             });
                         }
                     }
@@ -847,7 +870,8 @@ impl App {
                         self.active = i;
                         self.inspector = Inspector::Card;
                     }
-                    if let Some(placement) = placement
+                    if !locked
+                        && let Some(placement) = placement
                         && i == self.active
                         && q.intersect(visible).is_positive()
                         && self.placement_keys_available(ui.ctx())
@@ -2515,7 +2539,7 @@ fn with_span(cards: &[Card], index: usize, span: u8) -> Option<Vec<Card>> {
 }
 
 fn reordered(cards: &[Card], from: usize, to: usize) -> Option<Vec<Card>> {
-    if from >= cards.len() || to >= cards.len() || from == to {
+    if from >= cards.len() || to >= cards.len() || from == to || cards[from].locked {
         return None;
     }
     let mut next = cards.to_vec();
@@ -3229,6 +3253,29 @@ mod tests {
             assert_eq!(app.draft.cards[1].metric, first);
             assert!(app.draft.cards.iter().all(|c| c.placement.is_none()));
         }
+    }
+
+    #[test]
+    fn front_layer_uses_last_draw_slot_and_locked_layers_cannot_be_moved_directly() {
+        let mut cards = vec![
+            Card::metric(Metric::Cpu),
+            Card::metric(Metric::Gpu),
+            Card::metric(Metric::Memory),
+        ];
+        assert_eq!(
+            reordered(&cards, 0, cards.len() - 1).unwrap().last(),
+            cards.first()
+        );
+        cards[0].locked = true;
+        assert!(reordered(&cards, 0, cards.len() - 1).is_none());
+        assert!(!move_card(
+            &mut cards.clone(),
+            &CardDrag {
+                from: 0,
+                cards: cards.clone()
+            },
+            2
+        ));
     }
 
     #[test]

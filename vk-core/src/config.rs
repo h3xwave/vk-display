@@ -242,6 +242,12 @@ impl CardPlacement {
 pub struct Card {
     pub metric: Metric,
     pub span: u8,
+    /// Hidden layers retain their grid slot so toggling does not reflow other layers.
+    #[serde(skip_serializing_if = "enabled")]
+    pub visible: bool,
+    /// Studio protects this layer from accidental edits; output is unchanged.
+    #[serde(skip_serializing_if = "disabled")]
+    pub locked: bool,
     pub accent: [u8; 4],
     #[serde(skip_serializing_if = "classic_style")]
     pub style: CardStyle,
@@ -276,6 +282,8 @@ impl Default for Card {
         Self {
             metric: Metric::Cpu,
             span: 1,
+            visible: true,
+            locked: false,
             accent: [110, 183, 254, 255],
             style: CardStyle::Classic,
             show_bar: true,
@@ -1002,6 +1010,25 @@ mod tests {
             .collect();
         assert!(c.validate().is_ok());
         assert!(c.to_toml().is_err());
+    }
+    #[test]
+    fn layer_flags_preserve_legacy_defaults_and_preset_roundtrip() {
+        let old: Preset = toml::from_str("name = 'old'\n[[cards]]\nmetric = 'gpu'\n").unwrap();
+        assert!(old.cards[0].visible);
+        assert!(!old.cards[0].locked);
+        let mut c = Config::default();
+        let defaults = c.to_toml().unwrap();
+        assert!(!defaults.contains("visible ="));
+        assert!(!defaults.contains("locked ="));
+        c.cards[0].visible = false;
+        c.cards[0].locked = true;
+        let preset = Preset::capture("layers".into(), &c);
+        c.presets.push(preset);
+        let decoded: Config = toml::from_str(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(decoded, c);
+        let mut restored = Config::default();
+        decoded.presets.last().unwrap().apply(&mut restored);
+        assert_eq!(restored.cards, c.cards);
     }
     #[test]
     fn distribution_and_validation() {
