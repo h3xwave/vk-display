@@ -142,6 +142,11 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert all(row["source"] == "演示" for row in sensors["rows"])
         assert base["reading"]["disk_read_bps"] == 6_291_456
         assert base["reading"]["disk_write_bps"] == 1_572_864
+        assert base["reading"]["run_sensor_extrema"] == {
+            "cpu_temp": {"min": 54, "max": 54}, "cpu_watts": {"min": 47, "max": 47},
+            "gpu_temp": {"min": 58, "max": 58}, "gpu_watts": {"min": 137, "max": 137},
+        }
+        assert "cpu_origin" not in base["reading"] and "gpu_origin" not in base["reading"]
         disk_rows = {
             row["name"]: (row["value"], row["unit"])
             for row in sensors["rows"] if row["group"] == "物理磁盘合计"

@@ -331,6 +331,14 @@ impl Nvml {
     ) -> String {
         match select(cards, complete, selected) {
             Ok(card) if self.by_id(&card.uuid).is_some_and(|sample| sample.apply(r)) => {
+                use vk_core::monitor::{ThermalChannel, ThermalOrigin, ThermalProvider};
+                r.gpu_origin = Some(
+                    ThermalOrigin::new(ThermalProvider::Nvml, card.uuid.to_ascii_lowercase())
+                        .with_channels(
+                            r.gpu_temp.is_some().then_some(ThermalChannel::Fixed),
+                            r.gpu_watts.is_some().then_some(ThermalChannel::Fixed),
+                        ),
+                );
                 "NVIDIA NVML 正在读取所选显卡".into()
             }
             Ok(_) => "NVIDIA NVML 所选显卡不可用；未切到其他显卡".into(),

@@ -2,9 +2,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #[cfg(any(windows, test))]
 mod preset_menu;
+mod sensor_extrema;
 mod sensors;
 mod service;
 mod startup;
+mod thermal_history;
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("vk-display supports Windows and Linux simulation");
 #[cfg(any(windows, test))]

@@ -1,6 +1,7 @@
 #[cfg(windows)]
 use crate::desktop::is_fullscreen;
 use crate::{
+    sensor_extrema::RunExtrema,
     sensors::{Basic, HealthSampler},
     sink::Sink,
 };
@@ -69,6 +70,7 @@ struct SamplingPlan {
     waiting_since: Instant,
     last_sample: Option<Instant>,
     stale: bool,
+    run_extrema: RunExtrema,
 }
 impl SamplingPlan {
     fn new(cfg: &Config) -> Self {
@@ -79,6 +81,7 @@ impl SamplingPlan {
             waiting_since: Instant::now(),
             last_sample: None,
             stale: false,
+            run_extrema: RunExtrema::default(),
         }
     }
     fn music_card(cfg: &Config) -> bool {
@@ -98,6 +101,7 @@ impl SamplingPlan {
             crate::sensors::apply_display_calibration(current, &cfg.sensor);
         }
         if self.sensors != cfg.sensor {
+            self.run_extrema.config_changed(&self.sensors, &cfg.sensor);
             self.sensors.clone_from(&cfg.sensor);
         }
         if !schedule_changed {
@@ -147,6 +151,13 @@ impl SamplingPlan {
         self.sensors.stale_after()
     }
 
+    fn status_reading(&self, reading: &Reading) -> Reading {
+        Reading {
+            run_sensor_extrema: Some(self.run_extrema.snapshot()),
+            ..reading.for_status()
+        }
+    }
+
     fn expire(&mut self, now: Instant, current: &mut Reading) -> bool {
         if self.stale
             || now.saturating_duration_since(self.last_sample.unwrap_or(self.waiting_since))
@@ -184,6 +195,7 @@ impl SamplingPlan {
         }
         self.last_sample = Some(started);
         self.stale = false;
+        self.run_extrema.observe(&next, &cfg.sensor);
         crate::sensors::apply_display_calibration(&mut next, &cfg.sensor);
         next.clock = current.clock;
         next.clock_date = current.clock_date;
@@ -890,7 +902,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     revision: version.number,
                     persisted: !version.dirty,
                     config: cfg.clone(),
-                    reading: reading.for_status(),
+                    reading: sampling.status_reading(&reading),
                     device: health.desc,
                     frame_no,
                     paused,
@@ -1349,6 +1361,95 @@ mod tests {
         assert_eq!(due, changed_at);
         assert!(live.disk_read_bps.is_none());
         assert_ne!(plan.epoch, epoch);
+    }
+
+    #[test]
+    fn extrema_only_counts_accepted_calibrated_run_samples_and_not_live_age() {
+        use vk_core::{
+            calibration::{Channel, Linear},
+            config::SensorSource,
+            monitor::{SensorBound, ThermalOrigin, ThermalProvider},
+        };
+        let mut cfg = Config::default();
+        cfg.sensor.calibration.insert(
+            Channel::CpuTemp,
+            Linear::from_coefficients(2., -4.).unwrap(),
+        );
+        let now = Instant::now();
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut live = Reading::default();
+        let mut demo = crate::sensors::Basic::new(true);
+        let first = demo.sample_for(&cfg.sensor, false, now);
+        assert_eq!(
+            plan.status_reading(&live).run_sensor_extrema,
+            Some(Default::default())
+        );
+        let epoch = plan.epoch;
+        plan.apply(epoch, first, &mut live, &cfg, now, now);
+        let mut second = demo.sample_for(&cfg.sensor, false, now);
+        second.cpu_temp = Some(38);
+        second.gpu_temp = None;
+        second.cpu_watts = Some(0);
+        second.gpu_watts = Some(200);
+        let fresh = now + Duration::from_millis(800);
+        plan.apply(epoch, second.clone(), &mut live, &cfg, fresh, fresh);
+        let status = plan.status_reading(&live);
+        assert_eq!(status.cpu_temp, Some(72));
+        assert!(status.cpu_origin.is_none() && status.gpu_origin.is_none());
+        let extrema = status.run_sensor_extrema.unwrap();
+        assert_eq!(extrema.cpu_temp, Some(SensorBound { min: 72, max: 104 }));
+        assert_eq!(extrema.cpu_watts, Some(SensorBound { min: 0, max: 47 }));
+        assert_eq!(extrema.gpu_temp, Some(SensorBound { min: 58, max: 58 }));
+        assert_eq!(extrema.gpu_watts, Some(SensorBound { min: 137, max: 200 }));
+
+        cfg.sensor
+            .calibration
+            .insert(Channel::CpuTemp, Linear::from_coefficients(1., 5.).unwrap());
+        let mut sensor_due = now + Duration::from_secs(3);
+        let previous_due = sensor_due;
+        assert!(!plan.sync_and_reschedule(&cfg, &mut live, &mut sensor_due, fresh));
+        assert_eq!(plan.epoch, epoch);
+        assert_eq!(sensor_due, previous_due);
+        let updated = plan.status_reading(&live).run_sensor_extrema.unwrap();
+        assert_eq!(
+            updated.cpu_temp, None,
+            "old coefficients must not contribute"
+        );
+        assert_eq!(updated.cpu_watts, extrema.cpu_watts);
+        assert_eq!(updated.gpu_watts, extrema.gpu_watts);
+
+        let stale = fresh + plan.timeout();
+        assert!(plan.expire(stale, &mut live));
+        assert_eq!(plan.status_reading(&live).run_sensor_extrema, Some(updated));
+        assert!(!plan.apply(epoch, second.clone(), &mut live, &cfg, fresh, stale));
+        assert_eq!(plan.status_reading(&live).run_sensor_extrema, Some(updated));
+        plan.apply(plan.epoch, second, &mut live, &cfg, stale, stale);
+        let after = plan.status_reading(&live).run_sensor_extrema.unwrap();
+        assert_eq!(after.cpu_temp, Some(SensorBound { min: 43, max: 43 }));
+
+        cfg.sensor.interval_ms = 3000;
+        assert!(
+            plan.sync(&cfg, &mut live),
+            "cadence still restarts normally"
+        );
+        assert_eq!(plan.status_reading(&live).run_sensor_extrema, Some(after));
+        cfg.sensor.source = SensorSource::Basic;
+        assert!(plan.sync(&cfg, &mut live));
+        assert_eq!(
+            plan.status_reading(&live).run_sensor_extrema,
+            Some(Default::default())
+        );
+
+        let new = SamplingPlan::new(&cfg);
+        let mut unknown = live.clone();
+        unknown.cpu_origin = Some(ThermalOrigin::new(
+            ThermalProvider::Demo,
+            "outside the current run",
+        ));
+        assert_eq!(
+            new.status_reading(&unknown).run_sensor_extrema,
+            Some(Default::default())
+        );
     }
 
     #[test]

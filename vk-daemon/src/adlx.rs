@@ -1,5 +1,5 @@
 //! Read-only Radeon telemetry. No settings, tuning or installed-driver changes.
-use vk_core::monitor::Reading;
+use vk_core::monitor::{Reading, ThermalChannel};
 
 mod native;
 #[cfg(windows)]
@@ -16,15 +16,22 @@ struct Sample {
 }
 
 impl Sample {
+    fn selected_power(&self) -> Option<(u16, ThermalChannel)> {
+        let measured = |v: Option<f64>, channel| {
+            v.filter(|x| (0. ..=3000.).contains(x))
+                .map(|n| (n.round() as u16, channel))
+        };
+        measured(self.board_power, ThermalChannel::AdlxBoardPower)
+            .or_else(|| measured(self.gpu_power, ThermalChannel::AdlxChipPower))
+    }
+
     fn apply(&self, name: &str, reading: &mut Reading) -> bool {
         let safe = |v: Option<f64>, min: f64, max: f64| {
             v.filter(|x| (min..=max).contains(x)).map(f64::round)
         };
         let load = safe(self.load, 0., 100.).map(|n| n as u8);
         let temperature = safe(self.temperature, -80., 160.).map(|n| n as i16);
-        let power = safe(self.board_power, 0., 3000.)
-            .or_else(|| safe(self.gpu_power, 0., 3000.))
-            .map(|n| n as u16);
+        let power = self.selected_power().map(|(value, _)| value);
         let total = self.total_mib.filter(|n| (1..=(1 << 20)).contains(n));
         let used = self
             .used_mib
@@ -92,6 +99,26 @@ mod tests {
         assert!(select(&[19, -2], Some(1)).is_err());
         assert!(select(&[7, 7], Some(7)).is_err());
     }
+    #[test]
+    fn selected_power_kind_follows_valid_board_and_chip_fallback() {
+        let mut sample = Sample {
+            board_power: Some(190.),
+            gpu_power: Some(85.),
+            ..Sample::default()
+        };
+        assert_eq!(
+            sample.selected_power(),
+            Some((190, ThermalChannel::AdlxBoardPower))
+        );
+        sample.board_power = Some(f64::NAN);
+        assert_eq!(
+            sample.selected_power(),
+            Some((85, ThermalChannel::AdlxChipPower))
+        );
+        sample.gpu_power = None;
+        assert!(sample.selected_power().is_none());
+    }
+
     #[test]
     fn validates_readings_and_never_reuses_other_gpu_samples() {
         let mut r = Reading::default();

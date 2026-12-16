@@ -65,65 +65,93 @@ fn to_units(milli: i64) -> i64 {
 
 pub type Calibrations = BTreeMap<Channel, Linear>;
 
-/// The four uncorrected normalized readings, kept only inside the display pipeline.
+/// The four temperature and power values used by local display processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Input {
-    cpu_temp: Option<i16>,
-    gpu_temp: Option<i16>,
-    cpu_watts: Option<u16>,
-    gpu_watts: Option<u16>,
+    pub cpu_temp: Option<i16>,
+    pub gpu_temp: Option<i16>,
+    pub cpu_watts: Option<u16>,
+    pub gpu_watts: Option<u16>,
+}
+
+impl Input {
+    fn capture(reading: &Reading) -> Self {
+        Self {
+            cpu_temp: reading.cpu_temp,
+            gpu_temp: reading.gpu_temp,
+            cpu_watts: reading.cpu_watts,
+            gpu_watts: reading.gpu_watts,
+        }
+    }
+}
+
+impl Input {
+    fn corrected(self, settings: &Calibrations) -> Self {
+        let temp = |value: Option<i16>, channel| match active(settings, channel) {
+            Some(setting) => {
+                value.and_then(|x| i16::try_from(to_units(setting.millivalue(i32::from(x)))).ok())
+            }
+            None => value,
+        };
+        let watts = |value: Option<u16>, channel| match active(settings, channel) {
+            Some(setting) => value.and_then(|x| {
+                let milli = setting.millivalue(i32::from(x));
+                if milli < 0 {
+                    None
+                } else {
+                    u16::try_from(to_units(milli)).ok()
+                }
+            }),
+            None => value,
+        };
+        Self {
+            cpu_temp: temp(self.cpu_temp, Channel::CpuTemp),
+            gpu_temp: temp(self.gpu_temp, Channel::GpuTemp),
+            cpu_watts: watts(self.cpu_watts, Channel::CpuWatts),
+            gpu_watts: watts(self.gpu_watts, Channel::GpuWatts),
+        }
+    }
+}
+
+fn active(settings: &Calibrations, channel: Channel) -> Option<Linear> {
+    settings
+        .get(&channel)
+        .copied()
+        .filter(|setting| *setting != Linear::default())
+}
+
+/// Convert the accepted raw acquisition to the display units, without any smoothing.
+pub fn calibrated_values(settings: &Calibrations, reading: &Reading) -> Input {
+    reading
+        .calibration_input
+        .unwrap_or_else(|| Input::capture(reading))
+        .corrected(settings)
 }
 
 /// Recompute from the original reading even after coefficients change mid-sample.
 pub fn apply(settings: &Calibrations, reading: &mut Reading) {
-    let enabled = |channel| {
-        settings
-            .get(&channel)
-            .copied()
-            .filter(|setting| *setting != Linear::default())
-    };
-    let active = settings
+    let calibrated = settings
         .values()
         .any(|&setting| setting != Linear::default());
-    if !active && reading.calibration_input.is_none() {
+    if !calibrated && reading.calibration_input.is_none() {
         return;
     }
-    let raw = reading.calibration_input.unwrap_or(Input {
-        cpu_temp: reading.cpu_temp,
-        gpu_temp: reading.gpu_temp,
-        cpu_watts: reading.cpu_watts,
-        gpu_watts: reading.gpu_watts,
-    });
+    let raw = reading
+        .calibration_input
+        .unwrap_or_else(|| Input::capture(reading));
     reading.alert_raw_temperatures = (reading.hwinfo_alert.is_some()
-        && (enabled(Channel::CpuTemp).is_some() || enabled(Channel::GpuTemp).is_some()))
+        && (active(settings, Channel::CpuTemp).is_some()
+            || active(settings, Channel::GpuTemp).is_some()))
     .then_some(AlertTemperatures {
         cpu: raw.cpu_temp,
         gpu: raw.gpu_temp,
     });
-    reading.calibration_input = active.then_some(raw);
-    let temperature = |value: Option<i16>, channel| {
-        if let Some(setting) = enabled(channel) {
-            value.and_then(|x| i16::try_from(to_units(setting.millivalue(i32::from(x)))).ok())
-        } else {
-            value
-        }
-    };
-    let watts = |value: Option<u16>, channel| {
-        if let Some(setting) = enabled(channel) {
-            value.and_then(|x| {
-                let milli = setting.millivalue(i32::from(x));
-                (milli >= 0)
-                    .then(|| u16::try_from(to_units(milli)).ok())
-                    .flatten()
-            })
-        } else {
-            value
-        }
-    };
-    reading.cpu_temp = temperature(raw.cpu_temp, Channel::CpuTemp);
-    reading.gpu_temp = temperature(raw.gpu_temp, Channel::GpuTemp);
-    reading.cpu_watts = watts(raw.cpu_watts, Channel::CpuWatts);
-    reading.gpu_watts = watts(raw.gpu_watts, Channel::GpuWatts);
+    reading.calibration_input = calibrated.then_some(raw);
+    let values = raw.corrected(settings);
+    reading.cpu_temp = values.cpu_temp;
+    reading.gpu_temp = values.gpu_temp;
+    reading.cpu_watts = values.cpu_watts;
+    reading.gpu_watts = values.gpu_watts;
 }
 
 #[cfg(test)]

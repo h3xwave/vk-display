@@ -13,6 +13,7 @@ mod preview_mailbox;
 mod resize;
 mod runtime;
 mod safe_canvas;
+mod sensor_extrema;
 mod theme_io;
 mod theme_preview;
 mod touch_preview;
@@ -1473,6 +1474,12 @@ impl App {
         ui.add_space(8.);
         ui.label(RichText::new("实时传感器读数").strong());
         ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");
+        sensor_extrema::show(
+            ui,
+            self.state
+                .as_ref()
+                .and_then(|state| state.reading.run_sensor_extrema),
+        );
         if let Some(state) = &self.state {
             if state.sample_stale {
                 ui.colored_label(paint.warning, "采样超时：当前读数不可用，等待恢复。");

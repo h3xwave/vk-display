@@ -7,7 +7,7 @@ use std::{
 };
 use vk_core::{
     config::lhm_id_valid,
-    monitor::{FanReading, Reading},
+    monitor::{FanReading, Reading, ThermalChannel, ThermalOrigin, ThermalProvider},
 };
 
 const HEADER_LIMIT: usize = 12 * 1024;
@@ -107,13 +107,28 @@ fn fetch(port: u16) -> io::Result<Vec<u8>> {
     }
 }
 
+struct Selected<T> {
+    value: T,
+    channel: ThermalChannel,
+}
+
+fn selected<T>(node: &Value, kind: &'static str, value: T) -> Option<Selected<T>> {
+    Some(Selected {
+        value,
+        channel: ThermalChannel::Lhm {
+            sensor_id: node["SensorId"].as_str()?.into(),
+            kind,
+        },
+    })
+}
+
 #[derive(Default)]
 struct Gpu {
     name: String,
     load: Option<u8>,
-    temperature: Option<i16>,
+    temperature: Option<Selected<i16>>,
     clock_mhz: Option<u32>,
-    power: Option<(u8, u16)>,
+    power: Option<(u8, Selected<u16>)>,
     used: Option<u64>,
     total: Option<u64>,
 }
@@ -130,20 +145,26 @@ impl Gpu {
                 self.load.get_or_insert(v.round() as u8);
             }
             ("Temperature", "GPU Core") if (-80.0..=160.0).contains(&v) => {
-                self.temperature.get_or_insert(v.round() as i16);
+                if self.temperature.is_none() {
+                    self.temperature = selected(node, "gpu-core", v.round() as i16);
+                }
             }
             ("Clock", "GPU Core") if (1. ..=20_000.).contains(&v) => {
                 self.clock_mhz.get_or_insert(v.round() as u32);
             }
             ("Power", _) if (0.0..=3000.0).contains(&v) => {
-                let priority = match name {
-                    "GPU Board Power" | "GPU Total Board Power" => 3,
-                    "GPU Total" => 2,
-                    "GPU Package" | "GPU Power" => 1,
-                    _ => 0,
+                let channel = match name {
+                    "GPU Board Power" | "GPU Total Board Power" => Some((3, "board")),
+                    "GPU Total" => Some((2, "total")),
+                    "GPU Package" => Some((1, "package")),
+                    "GPU Power" => Some((1, "gpu-power")),
+                    _ => None,
                 };
-                if priority > 0 && self.power.is_none_or(|(p, _)| priority > p) {
-                    self.power = Some((priority, v.round() as u16));
+                if let Some((priority, kind)) = channel
+                    && self.power.as_ref().is_none_or(|(p, _)| priority > *p)
+                    && let Some(value) = selected(node, kind, v.round() as u16)
+                {
+                    self.power = Some((priority, value));
                 }
             }
             ("Data", "GPU Memory Used") if (0.0..=(1u64 << 40) as f64).contains(&v) => {
@@ -158,7 +179,7 @@ impl Gpu {
         }
     }
 
-    fn apply(self, reading: &mut Reading) -> bool {
+    fn apply(self, id: &str, reading: &mut Reading) -> bool {
         let used = self
             .used
             .filter(|used| self.total.is_some_and(|total| *used <= total));
@@ -170,11 +191,17 @@ impl Gpu {
         {
             return false;
         }
+        let origin = ThermalOrigin::new(ThermalProvider::Lhm, format!("{id}:{}", self.name));
+        let power = self.power.map(|(_, value)| value);
         reading.gpu_name = self.name;
         reading.gpu_pct = self.load;
-        reading.gpu_temp = self.temperature;
+        reading.gpu_temp = self.temperature.as_ref().map(|sample| sample.value);
         reading.gpu_mhz = self.clock_mhz;
-        reading.gpu_watts = self.power.map(|(_, value)| value);
+        reading.gpu_watts = power.as_ref().map(|sample| sample.value);
+        reading.gpu_origin = Some(origin.with_channels(
+            self.temperature.map(|sample| sample.channel),
+            power.map(|sample| sample.channel),
+        ));
         reading.vram_used = used;
         reading.vram_total = self.total;
         true
@@ -268,7 +295,7 @@ fn apply_cpu(tree: &Value, reading: &mut Reading) -> String {
     let Some((node, id, kind)) = cpu else {
         return "LHM 未报告可识别的 CPU 封装".into();
     };
-    let mut temp: Option<(u8, i16)> = None;
+    let mut temp: Option<(u8, Selected<i16>)> = None;
     let mut watts = None;
     for_sensors(node, id, |sensor| {
         write_raw(reading, id, sensor);
@@ -276,32 +303,41 @@ fn apply_cpu(tree: &Value, reading: &mut Reading) -> String {
             return;
         };
         let metric = (sensor["Type"].as_str(), sensor["Text"].as_str());
-        let priority = match (kind, metric) {
-            ("intelcpu", (Some("Temperature"), Some("CPU Package"))) => 1,
-            ("amdcpu", (Some("Temperature"), Some("Core (Tdie)"))) => 2,
-            ("amdcpu", (Some("Temperature"), Some("Core (Tctl/Tdie)"))) => 1,
-            _ => 0,
+        let temperature_channel = match (kind, metric) {
+            ("intelcpu", (Some("Temperature"), Some("CPU Package"))) => Some((1, "package")),
+            ("amdcpu", (Some("Temperature"), Some("Core (Tdie)"))) => Some((2, "tdie")),
+            ("amdcpu", (Some("Temperature"), Some("Core (Tctl/Tdie)"))) => Some((1, "tctl-tdie")),
+            _ => None,
         };
-        if priority > 0
+        if let Some((priority, variant)) = temperature_channel
             && (-30.0..=150.0).contains(&n)
-            && temp.is_none_or(|(old, _)| priority > old)
+            && temp.as_ref().is_none_or(|(old, _)| priority > *old)
+            && let Some(value) = selected(sensor, variant, n.round() as i16)
         {
-            temp = Some((priority, n.round() as i16));
+            temp = Some((priority, value));
         }
         let package_power = matches!(
             (kind, metric),
             ("intelcpu", (Some("Power"), Some("CPU Package")))
                 | ("amdcpu", (Some("Power"), Some("Package")))
         );
-        if package_power && (0.0..=2000.0).contains(&n) {
-            watts.get_or_insert(n.round() as u16);
+        if watts.is_none() && package_power && (0.0..=2000.0).contains(&n) {
+            watts = selected(sensor, "package", n.round() as u16);
         }
     });
     if temp.is_none() && watts.is_none() {
         return "LHM CPU 封装没有可用读数".into();
     }
-    reading.cpu_temp = temp.map(|(_, n)| n);
-    reading.cpu_watts = watts;
+    let temp = temp.map(|(_, sample)| sample);
+    reading.cpu_temp = temp.as_ref().map(|sample| sample.value);
+    reading.cpu_watts = watts.as_ref().map(|sample| sample.value);
+    reading.cpu_origin = Some(
+        ThermalOrigin::new(ThermalProvider::Lhm, format!("{id}:{}", reading.cpu_name))
+            .with_channels(
+                temp.map(|sample| sample.channel),
+                watts.map(|sample| sample.channel),
+            ),
+    );
     format!("LHM CPU：{id}")
 }
 
@@ -351,7 +387,7 @@ fn apply_gpu(tree: &Value, wanted: &str, reading: &mut Reading) -> String {
         write_raw(reading, id, sensor);
         gpu.add(sensor);
     });
-    if gpu.apply(reading) {
+    if gpu.apply(id, reading) {
         format!("LHM GPU：{id}")
     } else {
         "LHM 指定显卡没有可用的读数".into()
@@ -572,6 +608,59 @@ mod tests {
             ]}
         ]}))
         .unwrap()
+    }
+
+    #[test]
+    fn actual_lhm_fallbacks_carry_selected_identity_and_reset_only_that_extremum() {
+        use crate::sensor_extrema::RunExtrema;
+        use vk_core::{config::Sensors, monitor::SensorBound};
+        let mut run = RunExtrema::default();
+        let settings = Sensors::default();
+        let fixture = |tdie, board, watts| {
+            json!({"Children":[
+                {"HardwareId":"/amdcpu/0","Children":[
+                    sensor("/amdcpu/0/temperature/2","Temperature","Core (Tctl/Tdie)",json!(68.0)),
+                    sensor("/amdcpu/0/temperature/0","Temperature","Core (Tdie)",tdie),
+                    sensor("/amdcpu/0/power/0","Power","Package",watts)
+                ]},
+                {"HardwareId":"/gpu-amd/0","Text":"one unchanged adapter","Children":[
+                    sensor("/gpu-amd/0/temperature/0","Temperature","GPU Core",json!(61)),
+                    sensor("/gpu-amd/0/power/0","Power","GPU Package",json!(90)),
+                    sensor("/gpu-amd/0/power/1","Power","GPU Board Power",board)
+                ]}
+            ]})
+        };
+        let mut sample = |tree: Value| {
+            let mut r = Reading::default();
+            let body = serde_json::to_vec(&tree).unwrap();
+            apply_body(&body, "/gpu-amd/0", &mut r);
+            run.observe(&r, &settings);
+            (r, run.snapshot())
+        };
+        let (first, _) = sample(fixture(json!(56), json!(190), json!(52)));
+        let (next, ranges) = sample(fixture(Value::Null, Value::Null, json!(70)));
+        assert_eq!(
+            first.cpu_origin.as_ref().unwrap().device,
+            next.cpu_origin.as_ref().unwrap().device
+        );
+        assert_eq!(
+            next.cpu_origin.as_ref().unwrap().temperature,
+            Some(ThermalChannel::Lhm {
+                sensor_id: "/amdcpu/0/temperature/2".into(),
+                kind: "tctl-tdie",
+            })
+        );
+        assert_eq!(
+            next.gpu_origin.as_ref().unwrap().power,
+            Some(ThermalChannel::Lhm {
+                sensor_id: "/gpu-amd/0/power/0".into(),
+                kind: "package",
+            })
+        );
+        assert_eq!(ranges.cpu_temp, Some(SensorBound { min: 68, max: 68 }));
+        assert_eq!(ranges.cpu_watts, Some(SensorBound { min: 52, max: 70 }));
+        assert_eq!(ranges.gpu_watts, Some(SensorBound { min: 90, max: 90 }));
+        assert_eq!(ranges.gpu_temp, Some(SensorBound { min: 61, max: 61 }));
     }
 
     #[test]

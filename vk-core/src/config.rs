@@ -388,28 +388,17 @@ pub struct Sensors {
     pub calibration: crate::calibration::Calibrations,
 }
 impl Sensors {
-    /// Sampling identity deliberately excludes display-only calibration.
+    /// Provider and device settings, independent of polling and display transforms.
+    pub fn same_provider_selection(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.lhm_port == other.lhm_port
+            && self.lhm_gpu_id == other.lhm_gpu_id
+            && self.adlx_gpu_id == other.adlx_gpu_id
+            && self.nvml_gpu_uuid == other.nvml_gpu_uuid
+    }
+
     pub fn same_acquisition(&self, other: &Self) -> bool {
-        fn key(s: &Sensors) -> (SensorSource, u16, u16, &str, Option<i32>, &str) {
-            let Sensors {
-                source,
-                interval_ms,
-                lhm_port,
-                lhm_gpu_id,
-                adlx_gpu_id,
-                nvml_gpu_uuid,
-                calibration: _,
-            } = s;
-            (
-                *source,
-                *interval_ms,
-                *lhm_port,
-                lhm_gpu_id,
-                *adlx_gpu_id,
-                nvml_gpu_uuid,
-            )
-        }
-        key(self) == key(other)
+        self.interval_ms == other.interval_ms && self.same_provider_selection(other)
     }
 
     pub fn sample_interval(&self) -> Duration {

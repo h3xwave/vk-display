@@ -9,7 +9,7 @@ use std::{
     ptr::{NonNull, null_mut},
 };
 #[cfg(windows)]
-use vk_core::monitor::Reading;
+use vk_core::monitor::{Reading, ThermalChannel, ThermalOrigin, ThermalProvider};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{FreeLibrary, HMODULE},
@@ -171,6 +171,7 @@ struct Cache {
     at: std::time::Instant,
     name: String,
     sample: Option<Sample>,
+    device_id: Option<i32>,
     status: String,
 }
 
@@ -234,6 +235,7 @@ impl Adlx {
                     at: Instant::now(),
                     name,
                     sample: Some(sample),
+                    device_id: Some(id),
                     status: format!("AMD ADLX GPU ID：{id}"),
                 },
                 Err(status) => Cache {
@@ -241,6 +243,7 @@ impl Adlx {
                     at: Instant::now(),
                     name: String::new(),
                     sample: None,
+                    device_id: None,
                     status,
                 },
             });
@@ -251,6 +254,12 @@ impl Adlx {
         {
             return "该 AMD 显卡暂未提供有效读数".into();
         }
+        reading.gpu_origin = c.device_id.zip(c.sample.as_ref()).map(|(id, sample)| {
+            ThermalOrigin::new(ThermalProvider::Adlx, id.to_string()).with_channels(
+                reading.gpu_temp.is_some().then_some(ThermalChannel::Fixed),
+                sample.selected_power().map(|(_, channel)| channel),
+            )
+        });
         c.status.clone()
     }
 }

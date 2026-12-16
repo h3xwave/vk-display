@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 use sysinfo::{Networks, System};
 use vk_core::{
     config::{SensorSource, Sensors},
-    monitor::{Music, Reading, SensorProvider, SensorRow},
+    monitor::{
+        Music, Reading, SensorProvider, SensorRow, ThermalChannel, ThermalOrigin, ThermalProvider,
+    },
 };
 
 pub struct Basic {
@@ -108,6 +110,14 @@ impl Basic {
             self.sample_no += 1;
             let mut r = Reading {
                 cpu_name: "演示 CPU".into(),
+                cpu_origin: Some(
+                    ThermalOrigin::new(ThermalProvider::Demo, "cpu")
+                        .with_channels(Some(ThermalChannel::Fixed), Some(ThermalChannel::Fixed)),
+                ),
+                gpu_origin: Some(
+                    ThermalOrigin::new(ThermalProvider::Demo, "gpu")
+                        .with_channels(Some(ThermalChannel::Fixed), Some(ThermalChannel::Fixed)),
+                ),
                 cpu_pct: Some(22 + (n % 12) as u8),
                 cpu_temp: Some(54),
                 cpu_mhz: Some(4100),
@@ -628,20 +638,30 @@ impl HwReading {
 #[cfg(any(windows, test))]
 fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
     #[derive(Clone, Copy)]
-    struct Temperature {
-        value: i16,
+    struct Selected<T> {
+        value: T,
         id: (u64, u32),
+        kind: &'static str,
+    }
+    impl<T> Selected<T> {
+        fn channel(self) -> ThermalChannel {
+            ThermalChannel::Hwinfo {
+                sensor: self.id.0,
+                reading: self.id.1,
+                kind: self.kind,
+            }
+        }
     }
     #[derive(Default)]
     struct Cpu {
-        cpu_temp: Option<Temperature>,
-        cpu_watts: Option<u16>,
+        cpu_temp: Option<Selected<i16>>,
+        cpu_watts: Option<Selected<u16>>,
     }
     #[derive(Default)]
     struct Gpu {
         gpu_pct: Option<u8>,
-        gpu_temp: Option<Temperature>,
-        gpu_watts: Option<u16>,
+        gpu_temp: Option<Selected<i16>>,
+        gpu_watts: Option<Selected<u16>>,
         gpu_mhz: Option<u32>,
         vram_used: Option<u64>,
         vram_total: Option<u64>,
@@ -662,38 +682,55 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
             _ => None,
         };
         let v = x.value;
-        let temperature = || Temperature {
+        let temperature = |kind| Selected {
             value: v.round() as i16,
             id: x.identity(),
+            kind,
+        };
+        let power = |kind| Selected {
+            value: v.round() as u16,
+            id: x.identity(),
+            kind,
         };
         if !v.is_finite() {
             continue;
         }
         if group.starts_with("cpu ") {
-            let r: &mut Cpu = cpus.entry(x.group_id).or_default();
+            let (_, r): &mut (u64, Cpu) = cpus
+                .entry(x.group_id)
+                .or_insert_with(|| (u64::from_le_bytes(x.sensor_id), Cpu::default()));
+            let temperature_kind = match label.as_str() {
+                "cpu package" => Some("package"),
+                "cpu (tctl/tdie)" => Some("tctl-tdie"),
+                "cpu die (average)" => Some("die-average"),
+                _ => None,
+            };
             if temp
                 && (-30. ..=150.).contains(&v)
-                && matches!(
-                    label.as_str(),
-                    "cpu package" | "cpu (tctl/tdie)" | "cpu die (average)"
-                )
+                && let Some(kind) = temperature_kind
             {
-                r.cpu_temp.get_or_insert_with(temperature);
+                r.cpu_temp.get_or_insert_with(|| temperature(kind));
             }
+            let power_kind = match label.as_str() {
+                "cpu package power" => Some("package"),
+                "cpu package power (smu)" => Some("package-smu"),
+                _ => None,
+            };
             if watts
                 && (0. ..=2000.).contains(&v)
-                && matches!(
-                    label.as_str(),
-                    "cpu package power" | "cpu package power (smu)"
-                )
+                && let Some(kind) = power_kind
             {
-                r.cpu_watts.get_or_insert(v.round() as u16);
+                r.cpu_watts.get_or_insert_with(|| power(kind));
             }
         }
         if allow_gpu && group.starts_with("gpu ") {
-            let (_, r): &mut (&str, Gpu) = gpus
-                .entry(x.group_id)
-                .or_insert_with(|| (x.group.as_str(), Gpu::default()));
+            let (_, _, r): &mut (u64, &str, Gpu) = gpus.entry(x.group_id).or_insert_with(|| {
+                (
+                    u64::from_le_bytes(x.sensor_id),
+                    x.group.as_str(),
+                    Gpu::default(),
+                )
+            });
             if (1. ..=20_000.).contains(&v)
                 && x.unit.eq_ignore_ascii_case("MHz")
                 && matches!(label.as_str(), "gpu clock" | "gpu core clock")
@@ -701,16 +738,19 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
                 r.gpu_mhz.get_or_insert(v.round() as u32);
             }
             if temp && (-30. ..=150.).contains(&v) && label == "gpu temperature" {
-                r.gpu_temp.get_or_insert_with(temperature);
+                r.gpu_temp
+                    .get_or_insert_with(|| temperature("gpu-temperature"));
             }
+            let power_kind = match label.as_str() {
+                "gpu power" => Some("gpu-power"),
+                "total board power" | "gpu total board power" => Some("board-total"),
+                _ => None,
+            };
             if watts
                 && (0. ..=2000.).contains(&v)
-                && matches!(
-                    label.as_str(),
-                    "gpu power" | "total board power" | "gpu total board power"
-                )
+                && let Some(kind) = power_kind
             {
-                r.gpu_watts.get_or_insert(v.round() as u16);
+                r.gpu_watts.get_or_insert_with(|| power(kind));
             }
             if pct
                 && (0. ..=100.).contains(&v)
@@ -731,27 +771,39 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
             }
         }
     }
-    let unique_identity = |temp: Temperature| {
+    let unique_identity = |temp: Selected<i16>| {
         h.iter()
             .filter(|x| x.identity() == temp.id)
             .nth(1)
             .is_none()
             .then_some(temp.id)
     };
+    let origin = |sensor, group| {
+        let device = if sensor == 0 {
+            format!("group:{group}")
+        } else {
+            format!("{sensor:016x}")
+        };
+        ThermalOrigin::new(ThermalProvider::Hwinfo, device)
+    };
     let mut cpus = cpus
-        .into_values()
-        .filter(|c| c.cpu_temp.is_some() || c.cpu_watts.is_some());
+        .into_iter()
+        .filter(|(_, (_, c))| c.cpu_temp.is_some() || c.cpu_watts.is_some());
     let cpu = cpus.next();
     let cpu_ambiguous = cpus.next().is_some();
-    if !cpu_ambiguous && let Some(cpu) = cpu {
+    if !cpu_ambiguous && let Some((group, (id, cpu))) = cpu {
+        r.cpu_origin = Some(origin(id, group).with_channels(
+            cpu.cpu_temp.map(Selected::channel),
+            cpu.cpu_watts.map(Selected::channel),
+        ));
         r.cpu_temp = cpu.cpu_temp.map(|t| t.value);
         if let Some(stamp) = &mut r.hwinfo_alert {
             stamp.cpu_temp_id = cpu.cpu_temp.and_then(unique_identity);
         }
-        r.cpu_watts = cpu.cpu_watts;
+        r.cpu_watts = cpu.cpu_watts.map(|sample| sample.value);
     }
 
-    let mut gpus = gpus.into_values().filter_map(|(name, mut g)| {
+    let mut gpus = gpus.into_iter().filter_map(|(group, (id, name, mut g))| {
         g.vram_used = g
             .vram_used
             .filter(|used| g.vram_total.is_none_or(|total| *used <= total));
@@ -763,25 +815,77 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
         {
             None
         } else {
-            Some((name, g))
+            Some((group, id, name, g))
         }
     });
     let gpu = gpus.next();
     let gpu_ambiguous = gpus.next().is_some();
-    if !gpu_ambiguous && let Some((name, gpu)) = gpu {
+    if !gpu_ambiguous && let Some((group, id, name, gpu)) = gpu {
+        r.gpu_origin = Some(origin(id, group).with_channels(
+            gpu.gpu_temp.map(Selected::channel),
+            gpu.gpu_watts.map(Selected::channel),
+        ));
         r.gpu_name = name.into();
         r.gpu_pct = gpu.gpu_pct;
         r.gpu_temp = gpu.gpu_temp.map(|t| t.value);
         if let Some(stamp) = &mut r.hwinfo_alert {
             stamp.gpu_temp_id = gpu.gpu_temp.and_then(unique_identity);
         }
-        r.gpu_watts = gpu.gpu_watts;
+        r.gpu_watts = gpu.gpu_watts.map(|sample| sample.value);
         r.gpu_mhz = gpu.gpu_mhz;
         r.vram_used = gpu.vram_used;
         r.vram_total = gpu.vram_total;
     }
     (cpu_ambiguous, gpu_ambiguous)
 }
+#[cfg(test)]
+#[test]
+fn hwinfo_extrema_follows_channel_selection_not_group_index() {
+    use crate::sensor_extrema::RunExtrema;
+    use vk_core::monitor::SensorBound;
+    let mut run = RunExtrema::default();
+    let settings = Sensors::default();
+    let mut take = |index: u32, temperature_id: u32, temperature, power_label: &str, power| {
+        let mut r = Reading::default();
+        let fixture = |id, label: &str, unit: &str, value| HwReading {
+            group_id: index,
+            sensor_id: 88u64.to_le_bytes(),
+            reading_id: id,
+            label: label.into(),
+            group: "GPU identical model".into(),
+            unit: unit.into(),
+            value,
+        };
+        assert_eq!(
+            apply_hw(
+                &mut r,
+                &[
+                    fixture(temperature_id, "GPU Temperature", "°C", temperature),
+                    fixture(23, power_label, "W", power),
+                ],
+                true
+            ),
+            (false, false)
+        );
+        run.observe(&r, &settings);
+        run.snapshot()
+    };
+    take(7, 13, 50., "Total Board Power", 160.);
+    let reordered = take(22, 13, 70., "Total Board Power", 190.);
+    assert_eq!(reordered.gpu_temp, Some(SensorBound { min: 50, max: 70 }));
+    assert_eq!(
+        reordered.gpu_watts,
+        Some(SensorBound { min: 160, max: 190 })
+    );
+    // Even a reused reading ID must not merge chip- and board-power extremes.
+    let chip = take(22, 13, 60., "GPU Power", 55.);
+    assert_eq!(chip.gpu_temp, reordered.gpu_temp);
+    assert_eq!(chip.gpu_watts, Some(SensorBound { min: 55, max: 55 }));
+    let other_temp = take(22, 14, 75., "GPU Power", 77.);
+    assert_eq!(other_temp.gpu_temp, Some(SensorBound { min: 75, max: 75 }));
+    assert_eq!(other_temp.gpu_watts, Some(SensorBound { min: 55, max: 77 }));
+}
+
 // Labels associate a secondary measurement with the speed channel, never with
 // an unrelated temperature or a fan of the same name on another provider/device.
 #[cfg(any(windows, test))]

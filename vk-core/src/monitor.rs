@@ -85,6 +85,81 @@ pub struct HwinfoAlertSample {
     pub gpu_temp_id: Option<(u64, u32)>,
 }
 
+/// Bounds observed in the daemon's current run, not the OS boot session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorBound {
+    pub min: i32,
+    pub max: i32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorExtrema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp: Option<SensorBound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_watts: Option<SensorBound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp: Option<SensorBound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_watts: Option<SensorBound>,
+}
+
+/// The selected device's identity stays in the acquisition pipeline, never in status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalProvider {
+    Demo,
+    Hwinfo,
+    Lhm,
+    Nvml,
+    Adlx,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThermalChannel {
+    /// The provider has a single known endpoint for this metric on the selected device.
+    Fixed,
+    Hwinfo {
+        sensor: u64,
+        reading: u32,
+        kind: &'static str,
+    },
+    Lhm {
+        sensor_id: String,
+        kind: &'static str,
+    },
+    AdlxBoardPower,
+    AdlxChipPower,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThermalOrigin {
+    pub provider: ThermalProvider,
+    pub device: String,
+    pub temperature: Option<ThermalChannel>,
+    pub power: Option<ThermalChannel>,
+}
+
+impl ThermalOrigin {
+    pub fn new(provider: ThermalProvider, device: impl Into<String>) -> Self {
+        Self {
+            provider,
+            device: device.into(),
+            temperature: None,
+            power: None,
+        }
+    }
+
+    pub fn with_channels(
+        mut self,
+        temperature: Option<ThermalChannel>,
+        power: Option<ThermalChannel>,
+    ) -> Self {
+        self.temperature = temperature;
+        self.power = power;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertTemperatures {
     pub cpu: Option<i16>,
@@ -121,6 +196,12 @@ pub struct Reading {
     /// When displayed temperatures were corrected, the safety alerts still use these raw readings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert_raw_temperatures: Option<AlertTemperatures>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_sensor_extrema: Option<SensorExtrema>,
+    #[serde(skip)]
+    pub cpu_origin: Option<ThermalOrigin>,
+    #[serde(skip)]
+    pub gpu_origin: Option<ThermalOrigin>,
     /// Private baseline for reapplying new display coefficients to the current sample.
     #[serde(skip)]
     pub calibration_input: Option<crate::calibration::Input>,
@@ -200,6 +281,9 @@ impl Reading {
             fans: self.fan_channels().map(FanReading::for_status).collect(),
             hwinfo_alert: self.hwinfo_alert,
             alert_raw_temperatures: self.alert_raw_temperatures,
+            run_sensor_extrema: self.run_sensor_extrema,
+            cpu_origin: None,
+            gpu_origin: None,
             calibration_input: None,
             system_watts: self.system_watts,
             cpu_cores: self.cpu_cores,
