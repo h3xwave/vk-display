@@ -322,6 +322,23 @@ impl SensorPage {
         }
     }
 }
+/// The last measured stage for a real frame, before window presentation or USB output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStageTime {
+    pub frame_no: u64,
+    pub elapsed_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameTiming {
+    /// Last published image drawn by the renderer; excludes a blank clear frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<FrameStageTime>,
+    /// Last real USB-path pixel conversion, whether or not its transfer succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode: Option<FrameStageTime>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
@@ -330,6 +347,9 @@ pub struct Response {
     pub frame_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensors: Option<SensorPage>,
+    /// Included with status only after a sample. The two stages can lag independently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_timing: Option<FrameTiming>,
 }
 impl Response {
     pub fn ok() -> Self {
@@ -339,6 +359,7 @@ impl Response {
             state: None,
             frame_id: None,
             sensors: None,
+            frame_timing: None,
         }
     }
     pub fn err(msg: impl ToString) -> Self {
@@ -349,6 +370,37 @@ impl Response {
         }
     }
 }
+#[cfg(test)]
+#[test]
+fn frame_timing_is_optional_and_keeps_independent_frame_numbers() {
+    let old: Response =
+        serde_json::from_str(r#"{"ok":true,"error":null,"state":null,"frame_id":null}"#).unwrap();
+    assert!(old.frame_timing.is_none());
+    let mut reply = Response::ok();
+    assert!(
+        serde_json::to_value(&reply)
+            .unwrap()
+            .get("frame_timing")
+            .is_none()
+    );
+    reply.frame_timing = Some(FrameTiming {
+        render: Some(FrameStageTime {
+            frame_no: 9,
+            elapsed_us: 600,
+        }),
+        encode: Some(FrameStageTime {
+            frame_no: 7,
+            elapsed_us: 0,
+        }),
+    });
+    let wire = serde_json::to_value(&reply).unwrap();
+    assert_eq!(wire["frame_timing"]["render"]["frame_no"], 9);
+    assert_eq!(wire["frame_timing"]["encode"]["frame_no"], 7);
+    assert_eq!(wire["frame_timing"]["encode"]["elapsed_us"], 0);
+    let decoded: Response = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.frame_timing, reply.frame_timing);
+}
+
 pub struct Endpoint {
     root: PathBuf,
     key: String,

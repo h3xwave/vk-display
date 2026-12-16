@@ -4,12 +4,16 @@ use std::{
     thread::JoinHandle,
     time::Instant,
 };
-use vk_core::{RGBA_BYTES, ipc::Doctor};
+use vk_core::{
+    RGBA_BYTES,
+    ipc::{Doctor, FrameStageTime},
+};
 #[derive(Clone, Debug)]
 pub struct Health {
     pub desc: String,
     pub doctor: Doctor,
     pub count: u64,
+    pub last_encode: Option<FrameStageTime>,
     pub fault: Option<&'static str>,
     pub cooldown_until: Option<Instant>,
 }
@@ -25,6 +29,7 @@ impl Default for Health {
                 ..Doctor::default()
             },
             count: 0,
+            last_encode: None,
             fault: None,
             cooldown_until: None,
         }
@@ -129,14 +134,18 @@ impl Reqs {
         rgba: &[u8],
         wire: &'a mut [u8],
         black: &'a [u8],
-    ) -> Result<&'a [u8], &'static str> {
+    ) -> Result<(&'a [u8], Option<u64>), &'static str> {
         if self.black {
-            return Ok(black);
+            return Ok((black, None));
         }
-        if refresh {
+        let elapsed_us = if refresh {
+            let started = Instant::now();
             vk_core::encode(rgba, wire, vk_core::Rotation::Cw90)?;
-        }
-        Ok(wire)
+            Some(started.elapsed().as_micros() as u64)
+        } else {
+            None
+        };
+        Ok((wire, elapsed_us))
     }
 
     pub fn should_send(&self, has_frame: bool, dirty: bool, resend_due: bool) -> bool {
@@ -149,7 +158,8 @@ impl Reqs {
 }
 pub struct Mail {
     pub requests: Reqs,
-    pub next: Option<Vec<u8>>,
+    /// The newest pending frame number and its pixels coalesce together.
+    pub next: Option<(u64, Vec<u8>)>,
     pub spare: Vec<u8>,
 }
 pub struct Sink {
@@ -215,21 +225,28 @@ impl Sink {
         }
         Ok(())
     }
-    pub fn latest(&self, rgba: &[u8]) {
+    pub fn latest(&self, number: u64, rgba: &[u8], blackout: bool) {
         if !self.hard {
             self.health.lock().unwrap().count += 1;
+            return;
+        }
+        // The USB worker sends its own pre-encoded black frame in response to
+        // control. Keep the normal RGB frame available if Resume wakes it before
+        // the renderer produces another image.
+        if blackout {
             return;
         }
         let mut q = self.mail.lock().unwrap();
         let mut v = q
             .next
             .take()
+            .map(|(_, pixels)| pixels)
             .unwrap_or_else(|| std::mem::take(&mut q.spare));
         if v.len() != RGBA_BYTES {
             v.resize(RGBA_BYTES, 0);
         }
         v.copy_from_slice(rgba);
-        q.next = Some(v);
+        q.next = Some((number, v));
         drop(q);
         let _ = self.notify(); // The failure is visible in device health.
     }
@@ -353,26 +370,90 @@ mod shutdown_tests {
         let mut black = wire.clone();
         encode(&vec![0; RGBA_BYTES], &mut black, Rotation::Cw90).unwrap();
         encode(&rgba, &mut expected, Rotation::Cw90).unwrap();
-        assert_eq!(
-            q.wire_frame(true, &rgba, &mut wire, &black).unwrap(),
-            expected
-        );
+        let (packet, elapsed) = q.wire_frame(true, &rgba, &mut wire, &black).unwrap();
+        assert_eq!(packet, expected);
+        assert!(elapsed.is_some());
         // An empty source would fail encoding, so this proves no conversion runs.
-        assert_eq!(
-            q.wire_frame(false, &[], &mut wire, &black).unwrap(),
-            expected
-        );
+        let (packet, elapsed) = q.wire_frame(false, &[], &mut wire, &black).unwrap();
+        assert_eq!(packet, expected);
+        assert_eq!(elapsed, None);
         q.black = true;
-        assert_eq!(q.wire_frame(true, &[], &mut wire, &black).unwrap(), black);
+        let (packet, elapsed) = q.wire_frame(true, &[], &mut wire, &black).unwrap();
+        assert_eq!(packet, black);
+        assert_eq!(elapsed, None);
         assert_eq!(wire, expected);
         q.black = false;
+        assert!(q.wire_frame(true, &[], &mut wire, &black).is_err());
         rgba[0] = 0;
-        assert_ne!(
-            q.wire_frame(true, &rgba, &mut wire, &black).unwrap(),
-            expected
-        );
+        let (packet, elapsed) = q.wire_frame(true, &rgba, &mut wire, &black).unwrap();
+        assert_ne!(packet, expected);
+        assert!(elapsed.is_some());
         encode(&rgba, &mut expected, Rotation::Cw90).unwrap();
         assert_eq!(wire, expected);
+    }
+
+    #[test]
+    fn mailbox_coalesces_pixels_and_frame_number_together_without_opening_usb() {
+        let mut sink = Sink::new(false).unwrap();
+        sink.hard = true; // Exercise only the producer's mailbox, without a device worker.
+        sink.latest(1, &vec![1; RGBA_BYTES], false);
+        sink.latest(4, &vec![4; RGBA_BYTES], false);
+        let (number, pixels) = sink.mail.lock().unwrap().next.take().unwrap();
+        assert_eq!(number, 4);
+        assert_eq!(pixels.len(), RGBA_BYTES);
+        assert!(pixels.iter().all(|&byte| byte == 4));
+    }
+
+    #[test]
+    fn resume_before_the_next_render_restores_the_last_normal_frame_and_timing_id() {
+        use vk_core::{FRAME_BYTES, Rotation, encode};
+
+        let mut sink = Sink::new(false).unwrap();
+        sink.hard = true; // Exercise the mailbox and encoder without starting USB.
+        sink.latest(3, &vec![128; RGBA_BYTES], false);
+        let (last_number, last_pixels) = sink.mail.lock().unwrap().next.take().unwrap();
+        let mut wire = vec![0; FRAME_BYTES];
+        let mut black_wire = vec![0; FRAME_BYTES];
+        let black_pixels = vec![0; RGBA_BYTES];
+        encode(&black_pixels, &mut black_wire, Rotation::Cw90).unwrap();
+        let (normal, _) = Reqs::default()
+            .wire_frame(true, &last_pixels, &mut wire, &black_wire)
+            .unwrap();
+        let normal_wire = normal.to_vec();
+
+        sink.control(|q| q.black = true).unwrap();
+        sink.latest(4, &black_pixels, true); // Published to preview, not the USB mailbox.
+        {
+            let mut mail = sink.mail.lock().unwrap();
+            assert!(mail.next.take().is_none());
+            let blackout = mail.requests.take_pending();
+            assert!(blackout.should_send(true, true, false));
+            let (packet, elapsed) = blackout
+                .wire_frame(true, &last_pixels, &mut wire, &black_wire)
+                .unwrap();
+            assert_eq!(packet, black_wire);
+            assert_eq!(elapsed, None);
+        }
+
+        sink.control(|q| {
+            q.pause = false;
+            q.black = false;
+        })
+        .unwrap();
+        let mut mail = sink.mail.lock().unwrap();
+        assert!(
+            mail.next.take().is_none(),
+            "worker woke before the next render"
+        );
+        let resume = mail.requests.take_pending();
+        assert!(resume.should_send(true, true, false));
+        let (packet, elapsed) = resume
+            .wire_frame(true, &last_pixels, &mut wire, &black_wire)
+            .unwrap();
+        assert_eq!(packet, normal_wire);
+        assert_ne!(packet, black_wire);
+        assert!(elapsed.is_some());
+        assert_eq!(last_number, 3); // Any measured re-encode is still for the normal frame.
     }
 
     #[test]
