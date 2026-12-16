@@ -52,8 +52,70 @@ def status_fixture():
 
 
 class StatusSnapshotTests(unittest.TestCase):
+    def output_of(self, state):
+        outcome, snapshot = ss.summarize_reply(json.dumps({"ok": True, "state": state}), {})
+        self.assertEqual(outcome, "ok")
+        return snapshot["output"]
+
+    def test_software_blackout_controls_legacy_unknown_and_frozen_pause(self):
+        for label, flags, expected in (
+            ("old daemon", {"black": False, "paused": False}, (False, None, None)),
+            ("old manual black", {"black": True}, (True, None, True)),
+            ("missing manual flag", {"paused": False, "session_lock": {"blanked": False}},
+             (None, False, None)),
+            ("missing pause flag", {"black": False, "session_lock": {"blanked": False}},
+             (False, False, None)),
+            ("policy off while locked", {
+                "black": False, "paused": False, "session_lock": {"state": "locked", "blanked": False},
+            }, (False, False, False)),
+            ("unknown session with opt-in", {
+                "black": False, "paused": False, "session_lock": {"state": "unknown", "blanked": True},
+            }, (False, True, True)),
+            ("confirmed locked", {
+                "black": False, "paused": True, "session_lock": {"state": "locked", "blanked": True},
+            }, (False, True, True)),
+            ("manual remains on after unlock", {
+                "black": True, "paused": False, "session_lock": {"state": "unlocked", "blanked": False},
+            }, (True, False, True)),
+            ("unlocked but paused frame may still be black", {
+                "black": False, "paused": True, "session_lock": {"state": "unlocked", "blanked": False},
+            }, (False, False, None)),
+            ("unlocked and unpaused", {
+                "black": False, "paused": False, "session_lock": {"state": "unlocked", "blanked": False},
+            }, (False, False, False)),
+            ("auto proven despite unknown manual", {"session_lock": {"blanked": True}},
+             (None, True, True)),
+        ):
+            with self.subTest(case=label):
+                output = self.output_of({"mock": False, **flags})
+                for field, value in zip(("manual_black", "session_blanked",
+                                         "effective_software_black"), expected):
+                    self.assertIs(output[field], value)
+                self.assertIs(output["black"], expected[0])
+
+    def test_software_blackout_does_not_infer_from_settings_or_export_session_details(self):
+        output = self.output_of({
+            "mock": False, "black": 0, "paused": "false",
+            "config": {"display": {"blank_on_lock": True}},
+            "session_lock": {"blanked": "false", "state": "private-state-fixture",
+                             "session_id": "private-id-fixture", "path": "private-path-fixture"},
+        })
+        for field in ("paused", "black", "manual_black", "session_blanked", "effective_software_black"):
+            self.assertIsNone(output[field])
+        self.assertNotIn("private", json.dumps(output))
+        for malformed in (None, [], {"state": "locked", "listening": True}, {"blanked": 1}):
+            with self.subTest(session_lock=malformed):
+                output = self.output_of({"mock": False, "black": False, "paused": False,
+                                         "session_lock": malformed})
+                self.assertIsNone(output["session_blanked"])
+                self.assertIsNone(output["effective_software_black"])
+
     def test_shell_free_live_status_invocation_and_sanitized_projection(self):
-        raw = json.dumps(status_fixture())
+        data = status_fixture()
+        data["state"]["session_lock"] = {
+            "blanked": True, "state": "locked", "session_id": "private-session-fixture",
+        }
+        raw = json.dumps(data)
         daemon, config = Path("/local test/vk-daemon"), Path("/copy/test config.json")
         with mock.patch.object(ss.subprocess, "run", return_value=subprocess.CompletedProcess(
                 [], 0, stdout=raw.encode("utf-8"))) as run:
@@ -70,6 +132,9 @@ class StatusSnapshotTests(unittest.TestCase):
         self.assertEqual(sample["output"]["mode"], "usb_configured")
         self.assertEqual(sample["output"]["usb_stage"], "submission_reported")
         self.assertEqual(sample["output"]["new_frame_fps"], 0)
+        self.assertIs(sample["output"]["manual_black"], False)
+        self.assertIs(sample["output"]["session_blanked"], True)
+        self.assertIs(sample["output"]["effective_software_black"], True)
         self.assertEqual(sample["display"], {"canvas_flip_180": True, "configured_fps": 5})
         self.assertEqual(sample["frame_timing"], status_fixture()["frame_timing"])
         self.assertEqual(sample["daemon_resources"], {"working_set_bytes": 1234, "cpu_percent_machine": 0})
@@ -281,6 +346,9 @@ class CliTests(unittest.TestCase):
         response = self.root / "private-input.json"
         fixture = status_fixture()
         fixture["state"].update(mock=True, demo=True)
+        fixture["state"]["session_lock"] = {
+            "blanked": True, "state": "unknown", "session_id": "private-session-fixture",
+        }
         fixture["frame_timing"].pop("encode")
         response.write_text(json.dumps(fixture, ensure_ascii=False), encoding="utf-8")
         self.run_tool("init", "worksheet.json", "--bench", "W11-A", "--build", "test-only")
@@ -293,7 +361,12 @@ class CliTests(unittest.TestCase):
         report = json.loads(written)
         self.assertEqual(report["schema"], ss.SCHEMA)
         self.assertEqual(report["source"], "replayed_reply")
-        self.assertEqual(report["samples"][0]["snapshot"]["output"]["mode"], "mock")
+        output = report["samples"][0]["snapshot"]["output"]
+        self.assertEqual(output["mode"], "mock")
+        self.assertIs(output["black"], False)
+        self.assertIs(output["manual_black"], False)
+        self.assertIs(output["session_blanked"], True)
+        self.assertIs(output["effective_software_black"], True)
         self.assertIsNone(report["samples"][0]["snapshot"]["frame_timing"]["encode"])
         self.assertNotIn(b"private", written)
         self.assertIn("already exists", self.run_tool(*args, code=2))

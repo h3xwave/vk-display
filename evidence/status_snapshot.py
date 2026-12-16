@@ -84,6 +84,16 @@ def summarize_reply(payload, instances):
     if fault is not None and fault not in FAULTS:
         fault = "unrecognized"
     diagnostic = state.get("diagnostic")
+    paused = flag(state.get("paused"))
+    manual_black = flag(state.get("black"))
+    session_blanked = flag(fields(state.get("session_lock")).get("blanked"))
+    # A known software blackout control is not a pixel or panel readback.
+    # After unlock, a paused output might still hold the black frame.
+    effective_software_black = None
+    if manual_black is True or session_blanked is True:
+        effective_software_black = True
+    elif manual_black is False and session_blanked is False and paused is False:
+        effective_software_black = False
     return "ok", {
         "instance_index": index,
         "daemon_version": match(state.get("daemon_version"), r"[0-9]+\.[0-9]+\.[0-9]+"),
@@ -92,8 +102,11 @@ def summarize_reply(payload, instances):
             "mode": "mock" if state["mock"] else "usb_configured",
             "demo": flag(state.get("demo")),
             "usb_stage": usb_stage(state.get("device"), state["mock"], fault),
-            "paused": flag(state.get("paused")),
-            "black": flag(state.get("black")),
+            "paused": paused,
+            "black": manual_black,  # v1 compatibility: manual only
+            "manual_black": manual_black,
+            "session_blanked": session_blanked,
+            "effective_software_black": effective_software_black,
             "frame_no": uint(state.get("frame_no")),
             "new_frame_fps": counter(state.get("new_frame_fps")),
             "effective_fps": counter(state.get("effective_fps")),
