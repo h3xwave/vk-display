@@ -1412,8 +1412,10 @@ mod tests {
 
     #[test]
     fn hidden_layer_keeps_its_slot_but_neither_draws_nor_triggers_redraw() {
-        let mut c = Config::default();
-        c.cards = vec![crate::config::Card::metric(Metric::Clock)];
+        let mut c = Config {
+            cards: vec![crate::config::Card::metric(Metric::Clock)],
+            ..Config::default()
+        };
         let before = Reading::default();
         let after = Reading {
             clock: Some((12, 0, 0)),
