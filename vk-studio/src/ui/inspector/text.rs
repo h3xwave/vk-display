@@ -192,13 +192,13 @@ mod tests {
 
     #[test]
     fn configured_sum_is_discoverable_in_workspace_and_keeps_real_draft_updates_valid() {
-        use super::super::super::{Job, Request};
+        use super::super::super::{Job, Output, Request};
         use std::time::{Duration, Instant};
 
         let ctx = egui::Context::default();
         Paint::from(true, 0).apply(&ctx, true);
         let (tx, jobs) = mpsc::sync_channel(8);
-        let (_, read) = mpsc::sync_channel(1);
+        let (backend, read) = mpsc::sync_channel(1);
         let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
         let mut state = super::super::super::tests::state("text-sum", 4);
         state.config.cards = vec![Card {
@@ -241,6 +241,23 @@ mod tests {
             frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
             frame(app, vec![button(false)]);
         };
+        let flush = |app: &mut App| {
+            if let Some(since) = &mut app.pending_since {
+                *since = Instant::now() - Duration::from_millis(100);
+            }
+            frame(app, vec![]);
+        };
+        let next_update = || {
+            jobs.try_iter().find_map(|job| match job {
+                Job::DraftUpdate(Request::Update {
+                    instance,
+                    base,
+                    config,
+                    ..
+                }) => Some((instance, base, config)),
+                _ => None,
+            })
+        };
         frame(&mut app, vec![]);
         assert!(locate(&mut app, "追加组合占位").is_none());
         click(&mut app, "不使用组合指标");
@@ -248,6 +265,13 @@ mod tests {
         click(&mut app, "追加组合占位");
         assert_eq!(app.draft.cards[0].text_template, "合计 #{sum}");
         assert!(locate(&mut app, "预览：合计 2.0").is_some());
+        // A slow frame can already submit a draft here. Exercise that order on
+        // every host, and hold its real draft receipt until the later edits.
+        flush(&mut app);
+        let (instance, base, earlier) = next_update().expect("earlier editor draft update");
+        assert_eq!((instance.as_str(), base), ("text-sum", 4));
+        assert!(!earlier.cards[0].text_tabular_digits);
+        assert!(earlier.validate().is_ok());
         click(&mut app, TextSum::NetworkTraffic.label());
         click(&mut app, TextSum::DiskThroughput.label());
         assert!(
@@ -295,17 +319,24 @@ mod tests {
             }],
         );
         assert_eq!(app.draft.cards[0], text_card);
-        app.pending_since = Some(Instant::now() - Duration::from_millis(100));
-        frame(&mut app, vec![]);
-        let saved = std::iter::from_fn(|| jobs.try_recv().ok())
-            .find_map(|job| match job {
-                Job::DraftUpdate(Request::Update {
-                    base: 4, config, ..
-                }) => Some(config),
-                _ => None,
-            })
-            .expect("normal editor draft update");
+        let expected_draft = app.draft.clone();
+        assert!(app.inflight && app.pending_since.is_some());
+        assert!(
+            next_update().is_none(),
+            "only one editor update may be in flight"
+        );
+        let mut receipt = app.state.as_ref().unwrap().clone();
+        receipt.revision = 5;
+        receipt.config = *earlier;
+        backend
+            .try_send(Output::DraftResult(Ok(Box::new(receipt))))
+            .ok()
+            .unwrap();
+        flush(&mut app);
+        let (instance, base, saved) = next_update().expect("updated draft after the receipt");
+        assert_eq!((instance.as_str(), base), ("text-sum", 5));
         assert_eq!(saved.cards[0], text_card);
+        assert_eq!(*saved, expected_draft);
         assert!(saved.validate().is_ok());
     }
 }
