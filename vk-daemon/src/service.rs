@@ -2942,6 +2942,53 @@ mod tests {
     }
 
     #[test]
+    fn configured_text_sum_reuses_sample_and_frame_deadlines() {
+        use vk_core::config::{Card, TextSum};
+
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "#{sum}".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        cfg.background.effect = Effect::Off;
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut current = Reading::default();
+        let start = plan.waiting_since;
+        let epoch = plan.epoch;
+        let tick = cfg.sensor.sample_interval();
+        let mut due = start + tick;
+        cfg.cards[0].text_sum = Some(TextSum::NetworkTraffic);
+        assert!(!plan.sync_and_reschedule(&cfg, &mut current, &mut due, start));
+        assert_eq!(plan.epoch, epoch);
+        assert_eq!(due, start + tick);
+        let mut cadence = FrameCadence::new(start, cfg.display.fps);
+        for (step, up, down, expected) in [
+            (0, Some(1024), Some(1024), true),
+            (1, Some(2048), Some(0), false),
+            (2, None, Some(0), true),
+            (3, Some(0), Some(0), true),
+            (4, Some(0), Some(0), false),
+        ] {
+            let at = start + tick * (step + 1);
+            let next = Reading {
+                up,
+                down,
+                ..Reading::default()
+            };
+            let changed = plan.apply(epoch, next, &mut current, &cfg, at, at);
+            let motion = FrameMotion::current(&cfg, &current, false, false, false, || false);
+            assert!(!motion.active());
+            assert_eq!(changed, expected);
+            assert_eq!(
+                cadence.frame(at, motion.fps(&cfg), changed, false),
+                expected.then_some(true)
+            );
+        }
+    }
+
+    #[test]
     fn combined_clock_date_and_music_progress_survive_sensor_reconfiguration() {
         use vk_core::{
             config::{Card, SensorSource},

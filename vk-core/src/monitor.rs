@@ -562,8 +562,7 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
         }
         let metric = card.metric;
         if metric == Metric::Text {
-            return template::expand(&card.text_template, a)
-                != template::expand(&card.text_template, b);
+            return template::expand_card(card, a) != template::expand_card(card, b);
         }
         if metric == Metric::Disk {
             let (a_capacity, a_io, a_usage) = disk_value(card.disk_letter, a);
@@ -1029,12 +1028,7 @@ impl Renderer {
             }
             let t = card.metric;
             if t == Metric::Text {
-                self.draw_template(
-                    b,
-                    &card.text_template,
-                    r,
-                    card.highlight.unwrap_or(main_ink),
-                );
+                self.draw_template(b, card, r, card.highlight.unwrap_or(main_ink));
                 continue;
             }
             let (main, mut detail, activity) = if t == Metric::Disk {

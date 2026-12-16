@@ -1,10 +1,11 @@
 use eframe::egui;
 use vk_core::{
-    config::{TEXT_TEMPLATE_LIMIT, is_template_char},
+    config::{Card, TEXT_TEMPLATE_LIMIT, TextSum, is_template_char},
     monitor::{Reading, template},
 };
 
-pub(super) fn edit(ui: &mut egui::Ui, text: &mut String, reading: Option<&Reading>) {
+pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>) {
+    let text = &mut card.text_template;
     if ui
         .add(
             egui::TextEdit::singleline(text)
@@ -44,27 +45,53 @@ pub(super) fn edit(ui: &mut egui::Ui, text: &mut String, reading: Option<&Readin
         "单行最多 {TEXT_TEMPLATE_LIMIT} 字，单位自行输入。未知或缺测显示 --。"
     ));
     ui.small("已在设备页授权的本地 JSON 键可写为 #{ext.load}；值只在后台实时画面中显示。");
+    ui.label("组合指标");
+    egui::ComboBox::from_id_salt("text_sum")
+        .selected_text(card.text_sum.map_or("不使用组合指标", TextSum::label))
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut card.text_sum, None, "不使用组合指标");
+            for choice in TextSum::ALL {
+                ui.selectable_value(&mut card.text_sum, Some(choice), choice.label());
+            }
+        });
+    if let Some(choice) = card.text_sum {
+        let token = format!("#{{{}}}", template::SUM_KEY);
+        ui.small(format!(
+            "用 {token} 显示合计，单位为 {}。两路缺一显示 --。",
+            choice.unit()
+        ));
+        if ui
+            .add_enabled(
+                text.chars().count() + token.len() <= TEXT_TEMPLATE_LIMIT,
+                egui::Button::new("追加组合占位"),
+            )
+            .on_disabled_hover_text("剩余字符不足")
+            .clicked()
+        {
+            text.push_str(&token);
+        }
+    }
     if let Some(r) = reading {
-        ui.add(egui::Label::new(format!("预览：{}", template::expand(text, r))).wrap());
+        ui.add(egui::Label::new(format!("预览：{}", template::expand_card(card, r))).wrap());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{App, Arc, Card, Metric, Paint, PathBuf, mpsc};
+    use super::super::{App, Arc, Metric, Paint, PathBuf, mpsc};
     use super::*;
+
+    fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.),
+            egui::Shape::Vec(parts) => parts.iter().find_map(|s| find(s, label)),
+            _ => None,
+        }
+    }
 
     #[test]
     fn text_inspector_edits_and_appends_a_real_field_to_the_draft_only() {
-        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
-            match shape {
-                egui::Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.pos + t.galley.size() / 2.)
-                }
-                egui::Shape::Vec(parts) => parts.iter().find_map(|s| find(s, label)),
-                _ => None,
-            }
-        }
         let ctx = egui::Context::default();
         let paint = Paint::from(true, 0);
         paint.apply(&ctx, true);
@@ -156,5 +183,107 @@ mod tests {
         assert!(jobs.try_recv().is_err());
         app.draft.cards[0].locked = true;
         assert!(locate(&mut app, "追加指标").is_none());
+    }
+
+    #[test]
+    fn configured_sum_is_discoverable_in_workspace_and_keeps_real_draft_updates_valid() {
+        use super::super::super::{Job, Request};
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        Paint::from(true, 0).apply(&ctx, true);
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let (_, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+        let mut state = super::super::super::tests::state("text-sum", 4);
+        state.config.cards = vec![Card {
+            text_template: "合计 ".into(),
+            ..Card::metric(Metric::Text)
+        }];
+        state.reading.up = Some(1536);
+        state.reading.down = Some(512);
+        state.reading.disk_read_bps = Some(0.);
+        app.apply_status(state);
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1340., 1120.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let locate = |app: &mut App, label: &str| {
+            frame(app, vec![])
+                .shapes
+                .iter()
+                .filter_map(|s| find(&s.shape, label).filter(|pos| s.clip_rect.contains(*pos)))
+                .filter(|pos| pos.x > 990.)
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+        };
+        let click = |app: &mut App, label: &str| {
+            let pos = locate(app, label).unwrap_or_else(|| panic!("missing {label}"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(app, vec![button(false)]);
+        };
+        frame(&mut app, vec![]);
+        assert!(locate(&mut app, "追加组合占位").is_none());
+        click(&mut app, "不使用组合指标");
+        click(&mut app, TextSum::NetworkTraffic.label());
+        click(&mut app, "追加组合占位");
+        assert_eq!(app.draft.cards[0].text_template, "合计 #{sum}");
+        assert!(locate(&mut app, "预览：合计 2.0").is_some());
+        click(&mut app, TextSum::NetworkTraffic.label());
+        click(&mut app, TextSum::DiskThroughput.label());
+        assert!(
+            locate(&mut app, "预览：合计 --").is_some(),
+            "disk write is missing"
+        );
+        click(&mut app, TextSum::DiskThroughput.label());
+        click(&mut app, "不使用组合指标");
+        assert!(locate(&mut app, "预览：合计 --").is_some());
+        assert!(!app.draft.to_toml().unwrap().contains("text_sum"));
+
+        click(&mut app, "不使用组合指标");
+        click(&mut app, TextSum::NetworkTraffic.label());
+        let text_card = app.draft.cards[0].clone();
+        click(&mut app, Metric::Text.label());
+        click(&mut app, Metric::Cpu.label());
+        assert_eq!(app.draft.cards[0].metric, Metric::Cpu);
+        assert!(app.draft.cards[0].text_sum.is_none());
+        assert!(app.draft.validate().is_ok());
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(app.draft.cards[0], text_card);
+        app.pending_since = Some(Instant::now() - Duration::from_millis(100));
+        frame(&mut app, vec![]);
+        let saved = std::iter::from_fn(|| jobs.try_recv().ok())
+            .find_map(|job| match job {
+                Job::DraftUpdate(Request::Update {
+                    base: 4, config, ..
+                }) => Some(config),
+                _ => None,
+            })
+            .expect("normal editor draft update");
+        assert_eq!(saved.cards[0], text_card);
+        assert!(saved.validate().is_ok());
     }
 }

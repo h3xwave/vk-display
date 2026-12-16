@@ -1,11 +1,12 @@
 //! Single-pass substitution of numeric readings; never evaluates expressions.
 use super::{Reading, Renderer, Tile, bytes_to_gb, ratio};
-use crate::config::is_template_char;
+use crate::config::{Card, TextSum, is_template_char};
 use std::fmt::Display;
 
 type Field = (&'static str, &'static str, fn(&Reading) -> Option<String>);
 
 pub const CPU_GPU_WATTS_KEY: &str = "cpu_gpu_watts";
+pub const SUM_KEY: &str = "sum";
 
 fn number(value: Option<impl Display>) -> Option<String> {
     value.map(|n| n.to_string())
@@ -15,10 +16,32 @@ fn gib(value: Option<u64>) -> Option<String> {
     value.map(|n| format!("{:.1}", bytes_to_gb(n)))
 }
 
+fn rate(value: Option<f64>) -> Option<f64> {
+    value.filter(|n| n.is_finite() && *n >= 0.)
+}
+
 fn kib_s(value: Option<f64>) -> Option<String> {
-    value
-        .filter(|n| n.is_finite() && *n >= 0.)
-        .map(|n| format!("{:.1}", n / 1024.))
+    rate(value).map(|n| format!("{:.1}", n / 1024.))
+}
+
+fn cpu_gpu_watts(r: &Reading) -> Option<u32> {
+    Some(u32::from(r.cpu_watts?) + u32::from(r.gpu_watts?))
+}
+
+fn sum_value(sum: TextSum, r: &Reading) -> Option<String> {
+    match sum {
+        TextSum::CpuGpuPower => number(cpu_gpu_watts(r)),
+        TextSum::NetworkTraffic => {
+            // Add integer bytes/s before rounding to one decimal KiB/s. Keep
+            // the same nearest, ties-to-even display as the individual rates.
+            let scaled = (u128::from(r.up?) + u128::from(r.down?)) * 10;
+            let (whole_tenths, remainder) = (scaled / 1024, scaled % 1024);
+            let round_up = remainder > 512 || remainder == 512 && !whole_tenths.is_multiple_of(2);
+            let tenths = whole_tenths + u128::from(round_up);
+            Some(format!("{}.{}", tenths / 10, tenths % 10))
+        }
+        TextSum::DiskThroughput => kib_s(Some(rate(r.disk_read_bps)? + rate(r.disk_write_bps)?)),
+    }
 }
 
 // The inspector and the renderer share this allowlist. Values have no suffix:
@@ -28,11 +51,7 @@ const FIELDS: &[Field] = &[
     ("cpu_temp", "CPU 温度 (°C)", |r| number(r.cpu_temp)),
     ("cpu_watts", "CPU 功耗 (W)", |r| number(r.cpu_watts)),
     (CPU_GPU_WATTS_KEY, "CPU + GPU 功耗估算 (W)", |r| {
-        number(
-            r.cpu_watts
-                .zip(r.gpu_watts)
-                .map(|(cpu, gpu)| u32::from(cpu) + u32::from(gpu)),
-        )
+        number(cpu_gpu_watts(r))
     }),
     ("cpu_mhz", "CPU 频率 (MHz)", |r| number(r.cpu_mhz)),
     ("gpu_pct", "GPU 负载 (%)", |r| number(r.gpu_pct)),
@@ -110,17 +129,29 @@ pub(crate) fn strip_local_json_bindings(template: &mut String) {
 
 /// Unknown keys and unavailable readings use the same placeholder as other cards.
 /// Leave an unfinished token visible while the user is still typing it.
-pub fn expand(mut text: &str, reading: &Reading) -> String {
+pub fn expand(text: &str, reading: &Reading) -> String {
+    expand_with_sum(text, reading, None)
+}
+
+pub fn expand_card(card: &Card, reading: &Reading) -> String {
+    expand_with_sum(&card.text_template, reading, card.text_sum)
+}
+
+fn expand_with_sum(mut text: &str, reading: &Reading, sum: Option<TextSum>) -> String {
     let mut line = String::with_capacity(text.len());
     while let Some((literal, key)) = next_token(&mut text) {
         line.push_str(literal);
         if let Some(name) = key.strip_prefix("ext.") {
             line.push_str(reading.local_json.get(name).map_or("--", String::as_str));
         } else {
-            let value = FIELDS
-                .iter()
-                .find(|(id, _, _)| *id == key)
-                .and_then(|(_, _, read)| read(reading));
+            let value = if key == SUM_KEY {
+                sum.and_then(|choice| sum_value(choice, reading))
+            } else {
+                FIELDS
+                    .iter()
+                    .find(|(id, _, _)| *id == key)
+                    .and_then(|(_, _, read)| read(reading))
+            };
             line.push_str(value.as_deref().unwrap_or("--"));
         }
     }
@@ -134,11 +165,11 @@ impl Renderer {
     pub(super) fn draw_template(
         &mut self,
         tile: Tile,
-        text: &str,
+        card: &Card,
         reading: &Reading,
         ink: [u8; 4],
     ) {
-        let line = expand(text, reading);
+        let line = expand_card(card, reading);
         let width = tile.w - 20;
         let size = self.clock_text_size(&line, width, 2);
         let buffer = [&self.small, &self.medium, &self.big][usize::from(size)];
@@ -362,6 +393,163 @@ mod tests {
                 "CPU + GPU 144 W"
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn configured_sum_uses_only_the_chosen_complete_pair_and_rounds_once() {
+        let mut card = Card {
+            text_template: "#{sum} / #{cpu_gpu_watts} / #{system_watts}".into(),
+            ..Card::metric(Metric::Text)
+        };
+        let mut r = Reading {
+            cpu_watts: Some(u16::MAX),
+            gpu_watts: Some(u16::MAX),
+            system_watts: Some(298),
+            up: Some(1 << 63),
+            down: Some(1536),
+            disk_read_bps: Some(200.),
+            disk_write_bps: Some(200.),
+            ..Reading::default()
+        };
+        assert_eq!(expand_card(&card, &r), "-- / 131070 / 298");
+        assert_eq!(expand(&card.text_template, &r), expand_card(&card, &r));
+        card.text_sum = Some(TextSum::CpuGpuPower);
+        assert_eq!(expand_card(&card, &r), "131070 / 131070 / 298");
+        r.cpu_watts = None;
+        assert_eq!(expand_card(&card, &r), "-- / -- / 298");
+        card.text_sum = Some(TextSum::NetworkTraffic);
+        assert_eq!(expand_card(&card, &r), "9007199254740993.5 / -- / 298");
+        r.up = Some(200);
+        r.down = Some(200);
+        assert_eq!(expand_card(&card, &r), "0.4 / -- / 298");
+        r.up = Some(256);
+        r.down = Some(0);
+        assert_eq!(expand_card(&card, &r), "0.2 / -- / 298");
+        r.up = Some(0);
+        assert_eq!(expand_card(&card, &r), "0.0 / -- / 298");
+        r.down = None;
+        assert_eq!(expand_card(&card, &r), "-- / -- / 298");
+        card.text_sum = Some(TextSum::DiskThroughput);
+        assert_eq!(expand_card(&card, &r), "0.4 / -- / 298");
+        r.disk_read_bps = Some(0.);
+        r.disk_write_bps = Some(0.);
+        assert_eq!(expand_card(&card, &r), "0.0 / -- / 298");
+        for bad in [None, Some(-1.), Some(f64::NAN), Some(f64::INFINITY)] {
+            r.disk_write_bps = bad;
+            assert_eq!(expand_card(&card, &r), "-- / -- / 298");
+        }
+    }
+
+    #[test]
+    fn configured_sum_uses_same_pixels_and_dirty_value_as_live_text() {
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "合计 #{sum} KiB/s".into(),
+                text_sum: Some(TextSum::NetworkTraffic),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let reading = |up, down| Reading {
+            up,
+            down,
+            ..Reading::default()
+        };
+        let valid = reading(Some(1536), Some(512));
+        let same = reading(Some(1537), Some(513));
+        let missing = reading(Some(1536), None);
+        let zero = reading(Some(0), Some(0));
+        assert!(!visible_reading_changed(&cfg, &valid, &same));
+        assert!(visible_reading_changed(&cfg, &valid, &missing));
+        assert!(visible_reading_changed(&cfg, &missing, &zero));
+        let mut renderer = Renderer::new();
+        let root = Path::new(".");
+        let mut literal = cfg.clone();
+        for (sample, shown) in [
+            (&valid, "2.0"),
+            (&same, "2.0"),
+            (&missing, "--"),
+            (&zero, "0.0"),
+        ] {
+            let live = renderer
+                .render_live(&cfg, sample, root, 0, 0, None)
+                .to_vec();
+            assert_eq!(renderer.render(&cfg, sample, root, 0), live);
+            literal.cards[0].text_template = format!("合计 {shown} KiB/s");
+            assert_eq!(
+                renderer.render(&literal, &Reading::default(), root, 0),
+                live
+            );
+        }
+        // Old documents may already use an unknown literal token named sum.
+        // Leaving the new option off must neither add fields nor bind that token.
+        cfg.cards[0].text_sum = None;
+        assert!(!visible_reading_changed(&cfg, &valid, &zero));
+        let disabled = renderer.render(&cfg, &valid, root, 0).to_vec();
+        assert_eq!(renderer.render(&cfg, &missing, root, 0), disabled);
+        cfg.cards[0].text_sum = Some(TextSum::NetworkTraffic);
+        cfg.cards[0].visible = false;
+        assert!(!visible_reading_changed(&cfg, &valid, &zero));
+        cfg.cards[0].visible = true;
+        cfg.cards[0].text_template = "没有绑定的模板".into();
+        assert!(!visible_reading_changed(&cfg, &valid, &zero));
+    }
+
+    #[test]
+    fn configured_sum_roundtrips_in_work_config_and_portable_layout_without_private_values() {
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "网络 #{sum} / #{ext.local}".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let old = cfg.to_toml().unwrap();
+        assert!(!old.contains("text_sum"));
+        assert_eq!(toml::from_str::<Config>(&old).unwrap(), cfg);
+        cfg.cards[0].text_sum = Some(TextSum::NetworkTraffic);
+        let preset = Preset::capture("With sum".into(), &cfg);
+        cfg.presets.push(preset.clone());
+        assert_eq!(
+            toml::from_str::<Config>(&cfg.to_toml().unwrap()).unwrap(),
+            cfg
+        );
+        let mut non_text = cfg.clone();
+        non_text.cards[0].metric = Metric::Cpu;
+        non_text.cards[0].text_template.clear();
+        assert!(non_text.validate().is_err());
+        cfg.presets.pop();
+        let json = root.join("sum.json");
+        let package = root.join("sum.vktheme");
+        crate::theme_file::export(&json, preset.clone()).unwrap();
+        crate::theme_package::export(&package, &root, preset).unwrap();
+        let bytes = std::fs::read(&package).unwrap();
+        assert!(bytes.starts_with(b"VKTHEME1"));
+        let (from_theme, assets) = crate::theme_package::import(&package)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(assets.is_none());
+        let r = Reading {
+            up: Some(1024),
+            down: Some(2048),
+            local_json: [("local".into(), "480".into())].into(),
+            ..Reading::default()
+        };
+        for restored in [crate::theme_file::import(&json).unwrap(), from_theme] {
+            assert_eq!(restored.cards[0].text_sum, Some(TextSum::NetworkTraffic));
+            assert_eq!(expand_card(&restored.cards[0], &r), "网络 3.0 / --");
+        }
+        cfg.cards[0].text_sum = None;
+        assert_eq!(cfg.to_toml().unwrap(), old);
+        assert!(
+            !serde_json::to_string(&cfg.cards[0])
+                .unwrap()
+                .contains("text_sum")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

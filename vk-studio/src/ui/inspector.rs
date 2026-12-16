@@ -454,6 +454,7 @@ impl App {
                     }
                 } else {
                     card.text_template.clear();
+                    card.text_sum = None;
                 }
                 if matches!(card.metric, Metric::Disk | Metric::Text) {
                     card.instrument = None;
@@ -519,7 +520,7 @@ impl App {
                 ));
             } else if card.metric == Metric::Text {
                 u.push_id(("text_template", self.active), |u| {
-                    text::edit(u, &mut card.text_template, reading);
+                    text::edit(u, card, reading);
                 });
             } else if card.metric == Metric::Disk {
                 let selected = card

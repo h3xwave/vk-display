@@ -298,6 +298,38 @@ impl Default for TemperatureWarning {
     }
 }
 
+/// An opt-in sum of two related, same-unit values in a text card.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSum {
+    CpuGpuPower,
+    NetworkTraffic,
+    DiskThroughput,
+}
+
+impl TextSum {
+    pub const ALL: [Self; 3] = [
+        Self::CpuGpuPower,
+        Self::NetworkTraffic,
+        Self::DiskThroughput,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CpuGpuPower => "CPU + GPU 功耗估算 (W)",
+            Self::NetworkTraffic => "网络上传 + 下载 (KiB/s)",
+            Self::DiskThroughput => "全机磁盘读 + 写 (KiB/s)",
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::CpuGpuPower => "W",
+            Self::NetworkTraffic | Self::DiskThroughput => "KiB/s",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Card {
@@ -333,6 +365,8 @@ pub struct Card {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text_template: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_sum: Option<TextSum>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_letter: Option<char>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<crate::image_card::ImageCard>,
@@ -365,6 +399,7 @@ impl Default for Card {
             instrument: None,
             placement: None,
             text_template: String::new(),
+            text_sum: None,
             disk_letter: None,
             image: None,
         }
@@ -373,7 +408,7 @@ impl Default for Card {
 impl Card {
     fn valid_template(&self) -> bool {
         if self.metric != Metric::Text {
-            return self.text_template.is_empty();
+            return self.text_template.is_empty() && self.text_sum.is_none();
         }
         self.instrument.is_none()
             && self.text_template.chars().count() <= TEXT_TEMPLATE_LIMIT
