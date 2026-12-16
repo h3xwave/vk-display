@@ -115,7 +115,7 @@ impl SamplingPlan {
         true
     }
     fn timeout(&self) -> Duration {
-        Duration::from_millis((u64::from(self.sensors.interval_ms) * 3).max(5000))
+        self.sensors.stale_after()
     }
 
     fn expire(&mut self, now: Instant, current: &mut Reading) -> bool {
@@ -442,6 +442,12 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         controls_changed |= sampling.expire(now, &mut reading);
         if let Ok((epoch, started, mut v)) = read_rx.try_recv() {
             sensor_busy = false;
+            if epoch == sampling.epoch {
+                // A worker can start after its request was queued. Keep normal
+                // collections at least one configured interval apart from the
+                // worker's actual start, not from the earlier send time.
+                sensor_due = sensor_due.max(started + sampling.sensors.sample_interval());
+            }
             #[cfg(windows)]
             if !opts.demo {
                 media.apply(&mut v);
@@ -464,13 +470,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             sensor_busy = tx
                 .try_send((sampling.epoch, sampling.sensors.clone(), sampling.music))
                 .is_ok();
-            sensor_due = now + Duration::from_millis(u64::from(sampling.sensors.interval_ms));
+            sensor_due = now + sampling.sensors.sample_interval();
         }
         #[cfg(windows)]
         if !opts.demo {
             if now >= media_due {
                 media.request(sampling.music);
-                media_due = now + Duration::from_millis(u64::from(sampling.sensors.interval_ms));
+                media_due = now + sampling.sensors.sample_interval();
             }
             // The media pump returns true only for changes that can reach the canvas.
             updated |= media.pump(&mut reading, &cfg);
@@ -1482,6 +1488,8 @@ mod tests {
         };
         let mut data = Reading {
             cpu_pct: Some(90),
+            disk_read_bps: Some(800.5),
+            disk_write_bps: Some(0.),
             ..Default::default()
         };
         data.raw("source", "group", "name", 90, "%");
@@ -1492,6 +1500,10 @@ mod tests {
         let end = t + Duration::from_secs(5);
         assert!(plan.expire(end, &mut current));
         assert!(plan.stale && current.cpu_pct.is_none());
+        assert_eq!(
+            (current.disk_read_bps, current.disk_write_bps),
+            (None, None)
+        );
         assert!(current.sensor_rows.is_empty() && current.trends[0].is_empty());
         assert_eq!(
             (current.clock, current.clock_date),
@@ -1504,6 +1516,10 @@ mod tests {
         plan.apply(plan.epoch, data, &mut current, &cfg, end, end);
         assert!(!plan.stale);
         assert_eq!(current.cpu_pct, Some(90));
+        assert_eq!(
+            (current.disk_read_bps, current.disk_write_bps),
+            (Some(800.5), Some(0.))
+        );
         assert_eq!(current.sensor_rows.len(), 1);
         assert_eq!(
             (current.clock, current.clock_date),

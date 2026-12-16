@@ -15,6 +15,8 @@ pub struct Basic {
     cpu_cores: Option<u16>,
     next_cpu_clock: Instant,
     #[cfg(windows)]
+    disk_io: Option<crate::disk_io::DiskIoSampler>,
+    #[cfg(windows)]
     nvml: Option<crate::nvml::Nvml>,
     #[cfg(windows)]
     retry_nvml: Instant,
@@ -70,6 +72,9 @@ impl Basic {
                 .filter(|&cores| cores != 0),
             next_cpu_clock: Instant::now(),
             #[cfg(windows)]
+            disk_io: (!demo)
+                .then(|| crate::disk_io::DiskIoSampler::new(Sensors::default().stale_after())),
+            #[cfg(windows)]
             nvml: None,
             #[cfg(windows)]
             retry_nvml: Instant::now(),
@@ -120,6 +125,8 @@ impl Basic {
                 ram_total: Some(32 << 30),
                 up: Some(73_216),
                 down: Some(2_400_000),
+                disk_read_bps: Some(6_291_456.),
+                disk_write_bps: Some(1_572_864.),
                 music: music.then(|| Music {
                     title: "霓虹轨道 · 演示".into(),
                     artist: "VK Display".into(),
@@ -138,6 +145,11 @@ impl Basic {
             finish_rows(&mut r, "演示", "演示", "演示");
             return r;
         }
+        #[cfg(windows)]
+        let disk = self.disk_io.as_mut().map(|sampler| {
+            sampler.set_max_gap(sensor.stale_after());
+            sampler.sample_at(now)
+        });
         self.sys.refresh_cpu_usage();
         // OS-reported current clocks can be comparatively expensive to refresh.
         if now >= self.next_cpu_clock {
@@ -170,6 +182,10 @@ impl Basic {
             ram_total: Some(self.sys.total_memory()),
             up: (!boot).then(|| rate(tx)),
             down: (!boot).then(|| rate(rx)),
+            #[cfg(windows)]
+            disk_read_bps: disk.and_then(|rates| rates.read_bytes_per_second),
+            #[cfg(windows)]
+            disk_write_bps: disk.and_then(|rates| rates.write_bytes_per_second),
             hwinfo: match source {
                 SensorSource::Basic => "仅基础采集",
                 _ => "HWiNFO 不可用",
@@ -342,7 +358,7 @@ fn clean_column(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
 fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
-    let mut rows = Vec::with_capacity(12 + r.sensor_rows.len());
+    let mut rows = Vec::with_capacity(18 + r.sensor_rows.len());
     let mut add = |source: &str, group: &str, name: &str, value: Option<String>, unit: &str| {
         rows.push(SensorRow {
             source: source.into(),
@@ -378,12 +394,57 @@ fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
     row!(system, "内存", "总计", ram_total, "B");
     row!(system, "网络", "上传", up, "B/s");
     row!(system, "网络", "下载", down, "B/s");
+    let disk_source = if system == "演示" {
+        system
+    } else if cfg!(windows) {
+        "Windows PDH"
+    } else {
+        "仅 Windows"
+    };
+    row!(
+        disk_source,
+        "物理磁盘合计",
+        "读取速率",
+        disk_read_bps,
+        "B/s"
+    );
+    row!(
+        disk_source,
+        "物理磁盘合计",
+        "写入速率",
+        disk_write_bps,
+        "B/s"
+    );
     // These values retain their provider labels in the raw or demo rows.
     if system == "演示" {
         row!(system, "整机", "电源读数", system_watts, "W");
     }
     rows.append(&mut r.sensor_rows);
     r.sensor_rows = rows;
+}
+#[cfg(test)]
+#[test]
+fn disk_rows_and_status_preserve_zero_and_independently_missing_rates() {
+    let mut reading = Reading {
+        disk_read_bps: Some(0.),
+        disk_write_bps: None,
+        ..Reading::default()
+    };
+    finish_rows(&mut reading, "系统 API", "未读取", "未读取");
+    let disk: Vec<_> = reading
+        .sensor_rows
+        .iter()
+        .filter(|row| row.group == "物理磁盘合计")
+        .map(|row| (row.name.as_str(), row.value.as_str(), row.unit.as_str()))
+        .collect();
+    assert_eq!(disk, [("读取速率", "0", "B/s"), ("写入速率", "--", "B/s")]);
+    let status = serde_json::to_value(reading.for_status()).unwrap();
+    assert_eq!(status["disk_read_bps"].as_f64(), Some(0.));
+    assert!(status.get("disk_write_bps").is_none());
+
+    let old: Reading =
+        serde_json::from_value(serde_json::to_value(Reading::default()).unwrap()).unwrap();
+    assert_eq!((old.disk_read_bps, old.disk_write_bps), (None, None));
 }
 impl SensorProvider for Basic {
     fn sample(&mut self) -> Reading {

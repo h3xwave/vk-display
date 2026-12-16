@@ -1,6 +1,6 @@
 use crate::{
     HEIGHT, WIDTH,
-    config::{Background, CardStyle, Config, Effect, Metric, layout},
+    config::{Background, BackgroundGradient, CardStyle, Config, Effect, Metric, layout},
 };
 use cosmic_text::{
     Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
@@ -101,6 +101,11 @@ pub struct Reading {
     pub ram_total: Option<u64>,
     pub up: Option<u64>,
     pub down: Option<u64>,
+    /// Aggregate physical-disk throughput, independently missing per direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_write_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fans: Vec<FanReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +165,8 @@ impl Reading {
             ram_total: self.ram_total,
             up: self.up,
             down: self.down,
+            disk_read_bps: self.disk_read_bps,
+            disk_write_bps: self.disk_write_bps,
             fans: self.fan_channels().map(FanReading::for_status).collect(),
             hwinfo_alert: self.hwinfo_alert,
             system_watts: self.system_watts,
@@ -471,12 +478,17 @@ impl Tile {
         }
     }
 }
+fn dim_channel(value: u8, dim: u8) -> u8 {
+    (u16::from(value) * u16::from(100 - dim) / 100) as u8
+}
+
 pub struct Renderer {
     frame: Pixmap,
     wallpaper: Option<Pixmap>,
     wallpaper_source: Option<Vec<u8>>,
     cached: Option<(PathBuf, Background)>,
     wallpaper_dim: Option<u8>,
+    gradient: Option<((BackgroundGradient, u8), Pixmap)>,
     font: FontSystem,
     swash: SwashCache,
     small: Buffer,
@@ -494,6 +506,7 @@ impl Renderer {
             wallpaper_source: None,
             cached: None,
             wallpaper_dim: None,
+            gradient: None,
             swash: SwashCache::new(),
             small: Buffer::new(&mut font, Metrics::new(14., 19.)),
             medium: Buffer::new(&mut font, Metrics::new(19., 24.)),
@@ -554,23 +567,21 @@ impl Renderer {
         }
     }
 
-    pub fn render(&mut self, c: &Config, r: &Reading, root: &Path, frame_no: u64) -> &[u8] {
-        self.render_with_instrument_phase(c, r, root, frame_no, frame_no)
-    }
-
-    pub fn render_with_instrument_phase(
-        &mut self,
-        c: &Config,
-        r: &Reading,
-        root: &Path,
-        frame_no: u64,
-        instrument_phase: u64,
-    ) -> &[u8] {
-        self.update_wallpaper(&c.background, root);
-        if let Some(b) = &self.wallpaper {
-            self.frame.data_mut().copy_from_slice(b.data());
-        } else if let Some([r, g, b]) = c.background.solid {
-            let shade = |v: u8| (u16::from(v) * u16::from(100 - c.background.dim) / 100) as u8;
+    fn paint_background(&mut self, background: &Background, root: &Path) {
+        self.update_wallpaper(background, root);
+        if let Some(wallpaper) = &self.wallpaper {
+            self.gradient = None;
+            self.frame.data_mut().copy_from_slice(wallpaper.data());
+            return;
+        }
+        if let Some(gradient) = background.gradient
+            && self.paint_gradient(gradient, background.dim)
+        {
+            return;
+        }
+        self.gradient = None;
+        if let Some([r, g, b]) = background.solid {
+            let shade = |v| dim_channel(v, background.dim);
             self.frame.fill(tiny_skia::Color::from_rgba8(
                 shade(r),
                 shade(g),
@@ -596,6 +607,51 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    fn paint_gradient(&mut self, gradient: BackgroundGradient, dim: u8) -> bool {
+        let key = (gradient, dim);
+        if self
+            .gradient
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != key)
+        {
+            let Some(raster) = gradient.raster() else {
+                return false;
+            };
+            let (cached, base) = self
+                .gradient
+                .get_or_insert_with(|| (key, Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap()));
+            raster.fill(base.as_mut());
+            if dim != 0 {
+                for [r, g, b, _] in base.data_mut().as_chunks_mut::<4>().0 {
+                    *r = dim_channel(*r, dim);
+                    *g = dim_channel(*g, dim);
+                    *b = dim_channel(*b, dim);
+                }
+            }
+            *cached = key;
+        }
+        if let Some((_, base)) = &self.gradient {
+            // Keep the cached base unchanged when overlays draw into the frame.
+            self.frame.data_mut().copy_from_slice(base.data());
+        }
+        true
+    }
+
+    pub fn render(&mut self, c: &Config, r: &Reading, root: &Path, frame_no: u64) -> &[u8] {
+        self.render_with_instrument_phase(c, r, root, frame_no, frame_no)
+    }
+
+    pub fn render_with_instrument_phase(
+        &mut self,
+        c: &Config,
+        r: &Reading,
+        root: &Path,
+        frame_no: u64,
+        instrument_phase: u64,
+    ) -> &[u8] {
+        self.paint_background(&c.background, root);
         effects(&mut self.frame, &c.background, frame_no);
         let bright = c.background.light_lcd;
         let main_ink = if bright {
@@ -1398,6 +1454,59 @@ mod tests {
         assert!(renderer.wallpaper_warning.is_none());
         assert!(renderer.wallpaper.is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_gradient_reuses_base_refreshes_edits_and_respects_wallpaper_precedence() {
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let mut renderer = Renderer::new();
+        let mut config = Config::default();
+        let background = &mut config.background;
+        background.solid = Some([70, 55, 10]);
+        let colors = [[20, 64, 110], [210, 122, 48]];
+        background.gradient = Some(BackgroundGradient::Linear {
+            colors,
+            start: [250, 500],
+            end: [750, 500],
+        });
+        background.dim = 0;
+        let sample = Reading::default();
+        let render = renderer.render(&config, &sample, &root, 0);
+        assert_eq!(&render[..4], &[20, 64, 110, 255]);
+        assert_eq!(&render[(WIDTH - 1) * 4..WIDTH * 4], &[210, 122, 48, 255]);
+        let old_base = renderer.gradient.as_ref().unwrap().1.data().as_ptr();
+        config.background.dim = 50;
+        let render = renderer.render(&config, &sample, &root, 1);
+        assert_eq!(&render[..4], &[10, 32, 55, 255]);
+        assert_eq!(
+            renderer.gradient.as_ref().unwrap().1.data().as_ptr(),
+            old_base
+        );
+
+        let wallpaper_path = root.join("fixture.png");
+        image::RgbaImage::from_pixel(24, 9, image::Rgba([16, 88, 120, 255]))
+            .save(&wallpaper_path)
+            .unwrap();
+        config.background.path = "fixture.png".into();
+        assert_eq!(
+            &renderer.render(&config, &sample, &root, 2)[..4],
+            &[8, 44, 60, 255]
+        );
+        assert!(renderer.gradient.is_none());
+        config.background.path = "missing.png".into();
+        assert_eq!(
+            &renderer.render(&config, &sample, &root, 3)[..4],
+            &[10, 32, 55, 255]
+        );
+        assert!(renderer.wallpaper_warning.is_some());
+        config.background.gradient = None;
+        assert_eq!(
+            &renderer.render(&config, &sample, &root, 4)[..4],
+            &[35, 27, 5, 255]
+        );
+        assert!(renderer.gradient.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

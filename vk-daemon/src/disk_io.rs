@@ -1,4 +1,4 @@
-//! Windows disk throughput inputs, not connected to the daemon's sampler yet.
+//! Local Windows physical-disk throughput for the daemon sensor worker.
 //!
 //! Counter definitions: [PhysicalDisk](https://learn.microsoft.com/en-us/previous-versions/aa394308(v=vs.85)).
 //! Sampling cadence: [Collecting Performance Data](https://learn.microsoft.com/en-us/windows/win32/perfctrs/collecting-performance-data).
@@ -224,6 +224,10 @@ mod windows {
         /// This is lazy: constructing it neither opens the query nor reads statistics.
         pub fn new(max_gap: Duration) -> Self {
             Self(Sampler::new(NativePdh, max_gap))
+        }
+
+        pub fn set_max_gap(&mut self, max_gap: Duration) {
+            self.0.max_gap = max_gap;
         }
 
         /// Return fresh rates only. Calls less than one second after the last real

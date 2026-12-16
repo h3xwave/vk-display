@@ -1,5 +1,5 @@
-//! Pure static canvas background rasterization. This module does not change
-//! the configuration schema, wallpaper handling, or the live renderer.
+//! Pure static canvas background rasterization. Configuration and wallpaper
+//! precedence belong to the caller; the live renderer caches this base layer.
 
 use tiny_skia::{
     BlendMode, Color, GradientStop, LinearGradient, Paint, PixmapMut, Point, RadialGradient, Rect,

@@ -202,10 +202,19 @@ mod tests {
         let id = crate::config::random_id().unwrap();
         let path = std::env::temp_dir().join(format!("vk-theme-test-{id}.json"));
         let mut theme = Preset::midnight_aurora();
-        theme.visual.as_mut().unwrap().background.path = "/private/wallpaper.png".into();
+        let background = &mut theme.visual.as_mut().unwrap().background;
+        background.path = "/private/wallpaper.png".into();
+        let gradient = Some(crate::config::BackgroundGradient::Linear {
+            colors: [[1, 20, 48], [42, 67, 81]],
+            start: [0, 500],
+            end: [1000, 500],
+        });
+        background.gradient = gradient;
         export(&path, theme.clone()).unwrap();
         let restored = import(&path).unwrap();
-        assert!(restored.visual.unwrap().background.path.is_empty());
+        let restored = restored.visual.unwrap().background;
+        assert!(restored.path.is_empty());
+        assert_eq!(restored.gradient, gradient);
         assert!(export(&path, theme).is_err());
         std::fs::remove_file(path).unwrap();
     }

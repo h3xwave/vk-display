@@ -140,6 +140,13 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         sensors = request("sensor_page", offset=0)["sensors"]
         assert sensors["total"] >= 12 and sensors["offset"] == 0
         assert all(row["source"] == "演示" for row in sensors["rows"])
+        assert base["reading"]["disk_read_bps"] == 6_291_456
+        assert base["reading"]["disk_write_bps"] == 1_572_864
+        disk_rows = {
+            row["name"]: (row["value"], row["unit"])
+            for row in sensors["rows"] if row["group"] == "物理磁盘合计"
+        }
+        assert disk_rows == {"读取速率": ("6291456", "B/s"), "写入速率": ("1572864", "B/s")}
         assert request("sensor_page", offset=999999)["sensors"]["offset"] == 0
         print("service discovery, mock sensor snapshot and status: PASS")
 
@@ -150,8 +157,14 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         config["cards"][1].update(border=[31,81,171,255],progress=[25,190,239,255],
                                   highlight=[240,204,88,200])
         config["display"]["flip"]=True
+        gradient_colors = [[23, 61, 137], [192, 119, 47]]
+        linear = {"kind": "linear", "colors": gradient_colors,
+                  "start": [250, 500], "end": [750, 500]}
+        radial = {"kind": "radial", "colors": gradient_colors,
+                  "center": [0, 0], "radius": 400}
+        config["background"].update(gradient=linear, dim=0, effect="off")
         config["presets"][0]["visual"]={
-            "background": {**config["background"], "dim": 42, "effect": "stars"},
+            "background": {**config["background"], "gradient": radial, "dim": 42, "effect": "stars"},
             "flip": True,
         }
         change=time.monotonic()
@@ -168,6 +181,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         with cfg.open("rb") as f:
             saved=tomllib.load(f)
         assert saved["cards"]==config["cards"] and saved["display"]["flip"]
+        assert saved["background"]["gradient"] == linear
         assert saved["presets"][0]["visual"]==config["presets"][0]["visual"]
         assert not list(d.glob(".vk-*.tmp"))
         print("debounced TOML save and atomic replace: PASS")
@@ -192,6 +206,34 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             assert (seq:=struct.unpack_from("<Q",data)[0]) != 0 and seq % 2 == 0
             return bytes(x for i,x in enumerate(data[8:]) if i%4!=3)
 
+        def rgb(data, x, y):
+            if a.daemon_only:  # the synthetic mmap is top-down RGB
+                offset = (y * 960 + x) * 3
+                return list(data[offset:offset+3])
+            offset = ((359-y) * 960 + x) * 3  # Studio's BMP is bottom-up BGR
+            return list(data[offset:offset+3][::-1])
+
+        line_frame = snap("linear.bmp")
+        assert rgb(line_frame, 0, 0) == gradient_colors[1]  # output is rotated 180°
+        assert rgb(line_frame, 959, 0) == gradient_colors[0]
+
+        original = state()
+        round_config = json.loads(json.dumps(config))
+        round_config["background"]["gradient"] = radial
+        assert request("update", instance=original["instance"], base=original["revision"],
+                       config=round_config)["ok"]
+        wait_until(lambda: state()["frame_no"] > original["frame_no"])
+        round_frame = snap("radial.bmp")
+        assert rgb(round_frame, 0, 0) == gradient_colors[1]
+        center = rgb(round_frame, 959, 359)
+        assert all(abs(a-b) <= 2 for a, b in zip(center, gradient_colors[0])), center
+        invalid_gradient = json.loads(json.dumps(round_config))
+        invalid_gradient["background"]["gradient"]["radius"] = 0
+        original = state()
+        assert not request("update", instance=original["instance"], base=original["revision"],
+                           config=invalid_gradient)["ok"]
+        print("live linear/radial gradient and invalid geometry rejection: PASS")
+
         # A provider change invalidates previously published GPU data before
         # the new sampling cycle starts, even if that provider is simulated.
         original = state()
@@ -200,6 +242,8 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         alternate["sensor"]["interval_ms"] = 1000
         switched = request("update",instance=original["instance"],base=original["revision"],config=alternate)
         assert switched["ok"] and switched["state"]["reading"]["gpu_pct"] is None
+        assert "disk_read_bps" not in switched["state"]["reading"]
+        assert "disk_write_bps" not in switched["state"]["reading"]
         wait_until(lambda: state()["reading"]["gpu_pct"] is not None)
         current = state()
         restored = request("update",instance=current["instance"],base=current["revision"],config=config)
@@ -270,6 +314,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
             assert restarted["mock"] and restarted["instance"] != base["instance"]
             assert restarted["config"]["cards"] == persisted["cards"]
             assert restarted["config"]["display"]["flip"] == persisted["display"]["flip"]
+            assert restarted["config"]["background"]["gradient"] == persisted["background"]["gradient"]
             assert restarted["config"]["presets"][0]["visual"] == persisted["presets"][0]["visual"]
             wait_until(lambda: state()["frame_no"])
             assert any(snap("reopened.bmp"))

@@ -1,9 +1,11 @@
+use crate::background_gradient::CanvasGradient;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 pub const MAX_CONFIG: usize = 32 * 1024;
@@ -368,6 +370,15 @@ pub struct Sensors {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub nvml_gpu_uuid: String,
 }
+impl Sensors {
+    pub fn sample_interval(&self) -> Duration {
+        Duration::from_millis(u64::from(self.interval_ms))
+    }
+
+    pub fn stale_after(&self) -> Duration {
+        (self.sample_interval() * 3).max(Duration::from_secs(5))
+    }
+}
 fn port_disabled(port: &u16) -> bool {
     *port == 0
 }
@@ -404,12 +415,42 @@ impl Default for Display {
         }
     }
 }
+/// Opt-in opaque background, with coordinates relative to the output canvas
+/// in thousandths. Radial radius is relative to the shorter side.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackgroundGradient {
+    Linear {
+        colors: [[u8; 3]; 2],
+        start: [u16; 2],
+        end: [u16; 2],
+    },
+    Radial {
+        colors: [[u8; 3]; 2],
+        center: [u16; 2],
+        radius: u16,
+    },
+}
+impl BackgroundGradient {
+    pub fn raster(self) -> Option<CanvasGradient> {
+        match self {
+            Self::Linear { colors, start, end } => CanvasGradient::linear(start, end, colors),
+            Self::Radial {
+                colors,
+                center,
+                radius,
+            } => CanvasGradient::radial(center, radius, colors),
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Background {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solid: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<BackgroundGradient>,
     #[serde(skip_serializing_if = "disabled")]
     pub light_lcd: bool,
     pub crop: [u16; 4],
@@ -426,6 +467,7 @@ impl Default for Background {
         Self {
             path: String::new(),
             solid: None,
+            gradient: None,
             light_lcd: false,
             crop: [0, 0, 10000, 10000],
             blur: 0,
@@ -712,6 +754,11 @@ impl Background {
         {
             return Err(invalid("配置数值超出范围"));
         }
+        if b.gradient
+            .is_some_and(|gradient| gradient.raster().is_none())
+        {
+            return Err(invalid("背景渐变坐标或半径无效"));
+        }
         if b.path.len() > 2048
             || b.path.contains("://")
             || b.path.starts_with("//")
@@ -951,10 +998,64 @@ mod tests {
         }
     }
     #[test]
+    fn gradient_is_optional_and_validated_for_live_config_and_presets() {
+        let mut config = Config::default();
+        let legacy = config.to_toml().unwrap();
+        assert!(!legacy.contains("gradient"));
+        assert_eq!(
+            toml::from_str::<Config>(&legacy)
+                .unwrap()
+                .background
+                .gradient,
+            None
+        );
+        let colors = [[3, 17, 91], [210, 12, 24]];
+        for gradient in [
+            BackgroundGradient::Linear {
+                colors,
+                start: [0, 500],
+                end: [1000, 500],
+            },
+            BackgroundGradient::Radial {
+                colors,
+                center: [500, 400],
+                radius: 600,
+            },
+        ] {
+            config.background.gradient = Some(gradient);
+            let wire = config.to_toml().unwrap();
+            assert_eq!(
+                toml::from_str::<Config>(&wire).unwrap().background.gradient,
+                Some(gradient)
+            );
+        }
+        let mut preset = Preset::capture("渐变".into(), &config);
+        preset.visual.as_mut().unwrap().background.gradient = Some(BackgroundGradient::Radial {
+            colors,
+            center: [500, 1001],
+            radius: 100,
+        });
+        config.presets.push(preset);
+        assert!(config.validate().is_err());
+        config.presets.pop();
+        config.background.gradient = Some(BackgroundGradient::Linear {
+            colors,
+            start: [500, 500],
+            end: [500, 500],
+        });
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn visual_preset_persists_and_applies_only_visual_fields() {
         let mut c = Config::default();
         c.background.crop = [20, 30, 9000, 8000];
         c.background.effect = Effect::Stars;
+        c.background.gradient = Some(BackgroundGradient::Radial {
+            colors: [[0, 40, 70], [25, 1, 32]],
+            center: [300, 250],
+            radius: 200,
+        });
         c.background.path = "wallpaper.png".into();
         c.cards[0].accent = [10, 20, 30, 255];
         c.display.flip = true;
