@@ -11,6 +11,7 @@ mod preview_mailbox;
 mod resize;
 mod runtime;
 mod safe_canvas;
+mod theme_io;
 mod theme_preview;
 mod transient_banner;
 mod wallpaper;
@@ -257,6 +258,7 @@ struct App {
     preferences: vk_core::theme_file::Preferences,
     thumbs: Vec<(Preset, TextureHandle)>,
     theme_preview: theme_preview::Preview,
+    theme_io: theme_io::ThemeIo,
     diagnostic_preview: Option<diagnostic_export::Preview>,
     safe_canvas: safe_canvas::Preview,
     history: History,
@@ -337,6 +339,7 @@ impl App {
             preferences,
             thumbs: Vec::new(),
             theme_preview: theme_preview::Preview::default(),
+            theme_io: theme_io::ThemeIo::default(),
             diagnostic_preview: None,
             safe_canvas: safe_canvas::Preview::default(),
             history: History::default(),
@@ -1537,6 +1540,7 @@ impl App {
             self.theme_preview.close();
         }
         let mut before = self.draft.clone();
+        self.poll_theme_file();
         let dark = match self.appearance {
             Appearance::Dark => true,
             Appearance::Light => false,

@@ -472,56 +472,32 @@ impl App {
             });
         });
         ui.menu_button("主题文件…", |u| {
-            u.label("导入／导出 VK Display JSON");
+            u.label("导入／导出 .vktheme 或 .json");
             u.add(
                 egui::TextEdit::singleline(&mut self.theme_path)
-                    .hint_text("本地 .json 路径")
-                    .desired_width(258.),
+                    .hint_text("本地 .vktheme 或 .json 路径")
+                    .desired_width(282.),
             );
-            u.small("只分享布局和视觉；不打包壁纸，不覆盖已有文件。");
+            u.small(".vktheme 包含壁纸像素；.json 只分享布局与视觉设置。都不会覆盖已有文件。");
+            let ready = !self.theme_io.busy() && !self.theme_path.trim().is_empty();
             u.horizontal(|u| {
-                if u.button("导入").clicked() {
-                    let result =
-                        vk_core::theme_file::import(std::path::Path::new(self.theme_path.trim()))
-                            .and_then(|preset| {
-                                if self.draft.presets.len() >= 12
-                                    || self
-                                        .draft
-                                        .presets
-                                        .iter()
-                                        .chain(Preset::reference_themes().iter())
-                                        .any(|p| p.name == preset.name)
-                                {
-                                    return Err(std::io::Error::other("名称已存在或预设已满"));
-                                }
-                                let mut next = self.draft.clone();
-                                next.presets.push(preset);
-                                next.to_toml()?;
-                                self.draft = next;
-                                self.theme_filter = 0;
-                                self.search.clear();
-                                Ok("已导入主题；请先预览，再应用到草稿。")
-                            });
-                    self.theme_notice = Some(
-                        result
-                            .map(str::to_owned)
-                            .unwrap_or_else(|e| format!("导入失败：{e}")),
-                    );
+                if u.add_enabled(ready, egui::Button::new("导入")).clicked() {
+                    let path = std::path::PathBuf::from(self.theme_path.trim());
+                    self.start_theme_file(super::theme_io::Action::Import(path), u.ctx());
                     u.close();
                 }
-                if u.button("导出当前主题").clicked() {
+                if u.add_enabled(ready, egui::Button::new("导出当前主题"))
+                    .clicked()
+                {
                     let name = self
                         .selected_theme
                         .clone()
                         .unwrap_or_else(|| "分享主题".to_owned());
-                    let p = Preset::capture(name, &self.draft);
-                    self.theme_notice = Some(
-                        vk_core::theme_file::export(
-                            std::path::Path::new(self.theme_path.trim()),
-                            p,
-                        )
-                        .map(|_| "主题已导出。".into())
-                        .unwrap_or_else(|e| format!("导出失败：{e}")),
+                    let preset = Preset::capture(name, &self.draft);
+                    let path = std::path::PathBuf::from(self.theme_path.trim());
+                    self.start_theme_file(
+                        super::theme_io::Action::Export(path, Box::new(preset)),
+                        u.ctx(),
                     );
                     u.close();
                 }

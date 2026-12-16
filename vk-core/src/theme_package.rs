@@ -1,0 +1,246 @@
+//! V1: an 8-byte magic, u32 little-endian JSON length, UTF-8 portable preset,
+//! then one optional PNG. There are no filenames or archive entries to extract.
+use crate::{
+    config::{Preset, random_id},
+    monitor::{load_wallpaper, wallpaper_limits},
+    theme_file::{local_theme_path, verify_portable},
+};
+use image::{ImageEncoder, ImageFormat, ImageReader, codecs::png::PngEncoder};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Cursor, Read, Write},
+    path::{Path, PathBuf},
+};
+
+const MAGIC: [u8; 8] = *b"VKTHEME1";
+const MAX_LAYOUT: usize = 64 * 1024;
+const MAX_IMAGE: usize = 32 * 1024 * 1024;
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+pub fn is_package(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("vktheme"))
+}
+
+pub fn export(path: &Path, root: &Path, mut theme: Preset) -> io::Result<()> {
+    local_theme_path(path, "vktheme")?;
+    let wallpaper = theme.visual.as_mut().map_or_else(String::new, |visual| {
+        std::mem::take(&mut visual.background.path)
+    });
+    verify_portable(&theme)?;
+    let json = serde_json::to_vec(&theme).map_err(io::Error::other)?;
+    if json.len() > MAX_LAYOUT {
+        return Err(invalid("主题配置超过 64 KiB"));
+    }
+    let png = if wallpaper.is_empty() {
+        Vec::new()
+    } else {
+        // A fresh encoding packages pixels only, not source paths or image metadata.
+        let image = load_wallpaper(&wallpaper, root)?.into_rgba8();
+        let mut out = BoundedImage(Vec::new());
+        PngEncoder::new(&mut out)
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(io::Error::other)?;
+        out.0
+    };
+    write_new(path, |file| {
+        file.write_all(&MAGIC)?;
+        file.write_all(&(json.len() as u32).to_le_bytes())?;
+        file.write_all(&json)?;
+        file.write_all(&png)
+    })
+}
+
+struct BoundedImage(Vec<u8>);
+impl Write for BoundedImage {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_IMAGE - self.0.len() {
+            return Err(invalid("主题背景打包后超过 32 MiB，请缩小原图"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct Package {
+    theme: Preset,
+    png: Vec<u8>,
+}
+
+pub fn import(path: &Path) -> io::Result<Package> {
+    local_theme_path(path, "vktheme")?;
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid("主题必须是普通本地文件"));
+    }
+    let mut file = File::open(path)?;
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)?;
+    if magic != MAGIC {
+        return Err(invalid("不支持这个主题包格式或版本"));
+    }
+    let mut layout_size = [0; 4];
+    file.read_exact(&mut layout_size)?;
+    let layout_size = u32::from_le_bytes(layout_size) as usize;
+    if layout_size > MAX_LAYOUT {
+        return Err(invalid("主题配置超过 64 KiB"));
+    }
+    let mut raw = vec![0; layout_size];
+    file.read_exact(&mut raw)?;
+    let theme: Preset = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    verify_portable(&theme)?;
+    let mut png = Vec::new();
+    file.take((MAX_IMAGE + 1) as u64).read_to_end(&mut png)?;
+    if png.len() > MAX_IMAGE {
+        return Err(invalid("主题背景超过 32 MiB"));
+    }
+    if !png.is_empty() {
+        if theme.visual.is_none() {
+            return Err(invalid("主题包带有背景，但缺少视觉配置"));
+        }
+        let mut reader = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
+        reader.limits(wallpaper_limits());
+        reader.decode().map_err(io::Error::other)?;
+    }
+    Ok(Package { theme, png })
+}
+
+/// An import proposes a fresh relative asset filename; validation of the draft
+/// can finish before the caller commits the only filesystem write.
+impl Package {
+    pub fn prepare(self, root: &Path) -> io::Result<(Preset, Option<Asset>)> {
+        let (mut preset, png) = (self.theme, self.png);
+        let asset = if png.is_empty() {
+            None
+        } else {
+            let name = format!("vk-theme-{}.png", random_id()?);
+            preset
+                .visual
+                .as_mut()
+                .expect("visual validated during import")
+                .background
+                .path = name.clone();
+            Some(Asset {
+                path: root.join(name),
+                png,
+            })
+        };
+        Ok((preset, asset))
+    }
+}
+
+pub struct Asset {
+    path: PathBuf,
+    png: Vec<u8>,
+}
+
+impl Asset {
+    pub fn save(self) -> io::Result<()> {
+        write_new(&self.path, |file| file.write_all(&self.png))
+    }
+}
+
+fn write_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn package_round_trips_pixels_without_paths_and_never_overwrites() {
+        let root = std::env::temp_dir().join(format!("vk-package-{}", random_id().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("private-source-name.png");
+        let img = image::RgbaImage::from_pixel(13, 7, image::Rgba([111, 67, 42, 255]));
+        img.save(&source).unwrap();
+        let path = root.join("theme.vktheme");
+        let mut original = Config::default();
+        original.background.path = source.to_str().unwrap().into();
+        original.background.crop = [500, 500, 9000, 9000];
+        original.background.dim = 0;
+        let preset = Preset::capture("Wall".into(), &original);
+        export(&path, &root, preset.clone()).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(!raw.windows(19).any(|v| v == b"private-source-name"));
+        assert!(export(&path, &root, preset.clone()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        fs::remove_file(source).unwrap();
+        let (restored, asset) = import(&path).unwrap().prepare(&root).unwrap();
+        let visual = restored.visual.as_ref().unwrap();
+        let background = root.join(&visual.background.path);
+        assert!(!background.exists());
+        assert_eq!(visual.background.crop, original.background.crop);
+        asset.unwrap().save().unwrap();
+        assert_eq!(
+            load_wallpaper(&visual.background.path, &root)
+                .unwrap()
+                .into_rgba8(),
+            img
+        );
+        let mut restored_cfg = Config::default();
+        restored.apply(&mut restored_cfg);
+        assert_eq!(restored_cfg.cards, original.cards);
+        let mut renderer = crate::monitor::Renderer::new();
+        let reading = crate::monitor::Reading::default();
+        let actual = renderer.render(&restored_cfg, &reading, &root, 0);
+        assert!(actual.as_chunks::<4>().0.contains(&[111, 67, 42, 255]));
+        assert!(renderer.wallpaper_warning.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn malformed_packages_do_not_extract_any_file() {
+        let root = std::env::temp_dir().join(format!("vk-package-{}", random_id().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("bad.vktheme");
+        let mut preset = Preset::midnight_aurora();
+        let encode = |p: &Preset, suffix: &[u8]| {
+            let json = serde_json::to_vec(p).unwrap();
+            [
+                MAGIC.as_slice(),
+                &(json.len() as u32).to_le_bytes(),
+                &json,
+                suffix,
+            ]
+            .concat()
+        };
+        fs::write(&path, encode(&preset, b"not a PNG")).unwrap();
+        assert!(import(&path).is_err());
+        preset.visual.as_mut().unwrap().background.path = "../../foreign.png".into();
+        fs::write(&path, encode(&preset, b"")).unwrap();
+        assert!(import(&path).is_err());
+        fs::write(&path, [MAGIC.as_slice(), &u32::MAX.to_le_bytes()].concat()).unwrap();
+        assert!(import(&path).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

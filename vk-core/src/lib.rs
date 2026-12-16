@@ -9,6 +9,7 @@ pub mod preview;
 mod protocol;
 pub mod recovery;
 pub mod theme_file;
+pub mod theme_package;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_commit() -> Option<&'static str> {

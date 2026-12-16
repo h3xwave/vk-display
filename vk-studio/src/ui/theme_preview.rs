@@ -452,6 +452,67 @@ mod tests {
     }
 
     #[test]
+    fn theme_file_menu_packs_background_and_imports_it_next_to_receiver_config() {
+        let (mut app, ctx, _) = studio();
+        let root = app.path.parent().unwrap().to_owned();
+        let source = root.join("sender");
+        let receiver = root.join("receiver");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&receiver).unwrap();
+        app.path = source.join("studio.toml");
+        let wallpaper = source.join("original.png");
+        let pixels = image::RgbaImage::from_pixel(12, 7, image::Rgba([65, 110, 218, 255]));
+        pixels.save(&wallpaper).unwrap();
+        let mut st = state("package", 12);
+        st.config.background.path = "original.png".into();
+        st.config.cards[0].accent = [1, 3, 5, 255];
+        app.apply_status(st.clone());
+
+        let package = root.join("shared.vktheme");
+        app.theme_path = package.to_str().unwrap().to_owned();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导出当前主题");
+        let settle = |app: &mut App| {
+            let start = Instant::now();
+            while app.theme_io.busy() {
+                draw(app, &ctx, DESKTOP, vec![]);
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(3));
+            }
+        };
+        settle(&mut app);
+        assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+        assert!(package.is_file());
+        std::fs::remove_file(wallpaper).unwrap();
+
+        app.path = receiver.join("studio.toml");
+        app.draft.background.path.clear();
+        app.draft.cards[0].accent = [3, 4, 6, 255];
+        let before = app.draft.clone();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导入");
+        settle(&mut app);
+        let restored = app.draft.presets.last().unwrap().clone();
+        assert_eq!(restored.cards[0].accent, [1, 3, 5, 255]);
+        let path = &restored.visual.as_ref().unwrap().background.path;
+        assert!(path.starts_with("vk-theme-") && path.ends_with(".png"));
+        assert_eq!(
+            image::open(receiver.join(path)).unwrap().into_rgba8(),
+            pixels
+        );
+        assert_eq!(app.draft.cards, before.cards);
+        assert_eq!(app.draft.background, before.background);
+
+        // A duplicate must not leave behind a second asset.
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导入");
+        settle(&mut app);
+        assert_eq!(app.draft.presets.last(), Some(&restored));
+        assert_eq!(std::fs::read_dir(&receiver).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn gallery_switch_cancel_and_apply_enter_history_and_ipc_only_once() {
         let (mut app, ctx, jobs) = studio();
         let mut st = state("preview", 8);
