@@ -1,8 +1,8 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 10:20 UTC。当前主线：[`master` 的 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 10:49 UTC。当前主线：`master` 的 [`e30e578`](https://github.com/h3xwave/vk-display/commit/e30e5781be734121bbec538a77ee24b7437a47ad24d62f04d5f711ed56fc5067)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
 
-合入顺序：传感器校准、VK03M 只读取证、传感器显示历史及本地静态 PNG 已合入。PNG 的独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052) 已通过。[文本卡 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5) 双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755) 已通过并合入。[手动画布页 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 已过双审与[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49772069097)，已合入。温度卡变色与慢呼吸[组合 `2f541b6`](https://github.com/h3xwave/vk-display/commit/2f541b6fe93c426527d551df2cd0b2fe64cebe9b5a14b8ff2fb97b5239e92626) 已过双审，[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49773069163) 待完成，尚未合入；输出校色基于该组合，独立复验后再合。
+合入顺序：传感器校准、VK03M 只读取证、传感器显示历史及本地静态 PNG 已合入。PNG 的独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052) 已通过。[文本卡 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5) 双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755) 已通过并合入。[手动画布页 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 已过双审与[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49772069097)，已合入。温度卡阈值变色与慢呼吸组合 [`2f541b6`](https://github.com/h3xwave/vk-display/commit/2f541b6fe93c426527d551df2cd0b2fe64cebe9b5a14b8ff2fb97b5239e92626) 已合入，[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49773069163) 通过。输出对比度／Gamma [`e30e578`](https://github.com/h3xwave/vk-display/commit/e30e5781be734121bbec538a77ee24b7437a47ad24d62f04d5f711ed56fc5067) 已合入，[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49774585462) 通过。本地 GIF 候选基于这条主线复验，未合入；定时画布轮播单独开发。
 
 ## 当前任务
 
@@ -21,18 +21,20 @@
 | P1：[本地静态 PNG 图片组件](evidence/PNG_COMPONENT.md)（缩放、不透明度、核对实例与配置版本后同路径重导；主题不附带组件原图或路径。精确版本已双审及原生 CI，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：自定义文本卡（绑定现有实时指标，未知和缺测显示 --，不执行公式；精确组合已双审及[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755)，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：数值阈值驱动切图和动画倍速 | — | — | 未开始 |
-| P1：其余图层操作、SVG/GIF/MP4 素材组件、字体/图标 | — | — | 未开始 |
+| P1：[本地 GIF 动图组件](evidence/PNG_COMPONENT.md)（沿用图片图层、文件时序与循环，GIF 自身不提高推流帧率；组合候选待双审、原生 CI，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：其余图层操作、SVG/MP4 素材组件、字体/图标 | — | — | 未开始 |
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警） | GPT‑6.3 Astra | persistent | 已完成 |
-| P1：CPU/GPU 温度阈值变色（默认关闭、只读显示温度；缺测或降温恢复原配色，不改系统告警和采样；组合双审已过，等待 CI 和合入） | GPT‑6.3 Astra | persistent | 进行中 |
-| P1：温度卡可选慢呼吸（达到阈值才平滑变色，每四秒一周期；缺测、降温、隐藏或关闭时不安排动画帧。组合双审已过，等待 CI 和合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：CPU/GPU 温度阈值变色（默认关闭、只读显示温度；缺测或降温恢复原配色，不改系统告警和采样；组合双审与原生 CI 通过，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
+| P1：温度卡可选慢呼吸（达到阈值才平滑变色，每四秒一周期；缺测、降温、隐藏或关闭时不安排动画帧。组合双审与原生 CI 通过，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：外部数据入口和组合指标 | — | — | 未开始 |
 | P2：原生 HID 触控、校准、全局手势、擦屏锁与组件详情 | — | — | 未开始 |
 | P2：手动画布页（用已有预设命名另存及切换；不改采样、画面方向和设备设置；重启恢复已保存画面，不持久化同画面的页名；[`7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 双审和原生 CI 通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
-| P2：按应用切页、自动轮播、锁屏/睡眠与夜间显示 | — | — | 未开始 |
+| P2：定时画布轮播（基于保存的画布页，独立开发，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P2：按应用切页、锁屏/睡眠与夜间显示 | — | — | 未开始 |
 | P3：系统事件横幅、受控快捷动作、分应用混音和 WASAPI 频谱 | — | — | 未开始 |
-| P3：推流前对比度／Gamma（默认原色；软件输出和实时／模拟预览同口径。基于温度卡组合，独立复验与 CI 后再合；未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P3：推流前对比度／Gamma（默认原色；软件输出和实时／模拟预览同口径。双审与原生 CI 通过，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P3：高速动态推流与像素偏移 | — | — | 未开始 |
 
 “已完成”用于已落地的流程、已通过准入且合入的功能，或有正式结果的实测。正在复审或等待 CI 的候选仍是“进行中”；被退回的版本不得合入。未派开发时标“—”，没有可确认的模型或 effort 时标“未确认”。 模型与 effort 按当前交付或复审配置记录，不追溯改写未确认的历史执行配置。
@@ -42,7 +44,7 @@
 | 优先级 | 依赖和验收 |
 |---|---|
 | P0 · 稳定基础 | 先保证现有模拟链路可复验；帧耗时区分实际渲染、实际编码、无样本和黑帧，不能把不同帧相加。布局和离线手势以回归测试验收。硬件验收单独固定构建、机型和驱动，记录点亮、方向、恢复及数据准确性。 |
-| P1 · 监控与素材 | 在现有稳定的数据和配置接口上添加。覆盖缺值、真实零值、旧配置、重复名称、导入导出和回退；素材缺失不能损坏配置，保存不能阻塞界面。当前素材仅支持本地静态 PNG，不含 SVG/GIF/MP4 或状态驱动切图。 |
+| P1 · 监控与素材 | 在现有稳定的数据和配置接口上添加。覆盖缺值、真实零值、旧配置、重复名称、导入导出和回退；素材缺失不能损坏配置，保存不能阻塞界面。本地静态 PNG 已支持；GIF 待验证时序、透明合成、暂停、停止后无刷新及主题路径隔离。SVG、MP4、状态驱动切图另列。 |
 | P2 · 真机交互与场景 | 先确认实体触控报告和坐标边界，再启用真实输入、手势或场景替换。验收包括不抢主屏焦点、合法操作只发生一次，以及断线、误触与锁定时都能安全退出。 |
 | P3 · 自动化与性能增强 | 等可控的输入和推流可观测后，再做系统事件、混音/频谱与突发帧率。用同一台架比较延迟、带宽和资源，再决定是否默认打开。 |
 

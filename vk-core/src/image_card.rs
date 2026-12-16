@@ -1,16 +1,18 @@
-//! A local static PNG widget. It never interprets the asset as a command.
+//! Local PNG and GIF widgets share layout, asset paths, and output composition.
+mod gif_animation;
 use crate::{HEIGHT, WIDTH, monitor::Tile};
 use image::{ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, BufReader},
+    io::{self, BufReader, Read},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tiny_skia::Pixmap;
 
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const PNG_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,27 +37,57 @@ impl ImageCard {
     pub(crate) fn valid(&self) -> bool {
         (10..=200).contains(&self.scale)
             && self.opacity <= 100
-            && (self.path.is_empty() || local_png(&self.path))
+            && (self.path.is_empty() || local_format(&self.path).is_some())
+    }
+
+    pub fn shows_gif(&self) -> bool {
+        self.opacity != 0 && local_format(&self.path) == Some(ImageFormat::Gif)
     }
 }
 
-fn local_png(name: &str) -> bool {
-    name.len() <= 2048
-        && !name.contains("://")
-        && !name.starts_with("//")
-        && !name.starts_with("\\\\")
-        && !name.contains('\0')
-        && Path::new(name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+fn local_format(name: &str) -> Option<ImageFormat> {
+    if name.len() > 2048
+        || name.contains("://")
+        || name.starts_with("//")
+        || name.starts_with("\\\\")
+        || name.contains('\0')
+    {
+        return None;
+    }
+    let ext = Path::new(name).extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some(ImageFormat::Png)
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Some(ImageFormat::Gif)
+    } else {
+        None
+    }
 }
 
-/// Validate a PNG before adding it to a card; the same decoder is used for output.
-pub fn load(name: &str, root: &Path) -> io::Result<RgbaImage> {
-    if !local_png(name) {
-        return Err(io::Error::other("仅支持本地 .png 文件"));
+enum Asset {
+    Png(RgbaImage),
+    Gif(gif_animation::Animation),
+}
+
+impl Asset {
+    fn for_canvas(self) -> Self {
+        match self {
+            Self::Png(source)
+                if source.width() > WIDTH as u32 || source.height() > HEIGHT as u32 =>
+            {
+                Self::Png(
+                    image::DynamicImage::ImageRgba8(source)
+                        .thumbnail(WIDTH as u32, HEIGHT as u32)
+                        .into_rgba8(),
+                )
+            }
+            asset => asset,
+        }
     }
+}
+
+fn decode(name: &str, root: &Path) -> io::Result<Asset> {
+    let format = local_format(name).ok_or_else(|| io::Error::other("仅支持本地 PNG 或 GIF"))?;
     let path = root.join(name);
     #[cfg(windows)]
     if let Some(std::path::Component::Prefix(p)) = path.components().next()
@@ -63,32 +95,85 @@ pub fn load(name: &str, root: &Path) -> io::Result<RgbaImage> {
     {
         return Err(io::Error::other("仅支持本地磁盘路径"));
     }
+    let max = if format == ImageFormat::Gif {
+        gif_animation::FILE_BYTES
+    } else {
+        PNG_FILE_BYTES
+    };
     let meta = std::fs::metadata(&path)?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return Err(io::Error::other("PNG 必须是 32 MiB 以下的普通文件"));
+    if !meta.is_file() || meta.len() > max {
+        return Err(io::Error::other(format!(
+            "图片必须是普通文件，大小不得超过 {} MiB",
+            max / (1024 * 1024)
+        )));
     }
-    let mut reader = ImageReader::with_format(BufReader::new(File::open(path)?), ImageFormat::Png);
+    let file = File::open(path)?;
+    if format == ImageFormat::Gif {
+        return gif_animation::decode(file.take(max)).map(Asset::Gif);
+    }
+    let mut reader = ImageReader::with_format(BufReader::new(file), ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
-    Ok(reader.decode().map_err(io::Error::other)?.into_rgba8())
+    Ok(Asset::Png(
+        reader.decode().map_err(io::Error::other)?.into_rgba8(),
+    ))
+}
+
+/// Fully validate the same asset used for output; the inspector displays its first frame.
+pub fn load(name: &str, root: &Path) -> io::Result<RgbaImage> {
+    Ok(match decode(name, root)? {
+        Asset::Png(pixels) => pixels,
+        Asset::Gif(animation) => animation.first(),
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    items: HashMap<PathBuf, Option<RgbaImage>>,
+    items: HashMap<PathBuf, Option<Asset>>,
+    elapsed: Duration,
 }
 
 impl Cache {
     pub fn retain<'a>(&mut self, root: &Path, names: impl Iterator<Item = &'a str>) {
-        let active: Vec<_> = names.map(|name| root.join(name)).collect();
-        self.items.retain(|path, _| active.contains(path));
+        if !self.items.is_empty() {
+            let active: Vec<_> = names.map(|name| root.join(name)).collect();
+            self.items.retain(|path, _| active.contains(path));
+        }
     }
 
-    pub fn invalidate(&mut self, root: &Path, name: &str) -> bool {
-        self.items.remove(&root.join(name)).is_some()
+    pub fn refresh(&mut self, root: &Path, name: &str) -> io::Result<bool> {
+        if let Some(cached) = self.items.get_mut(&root.join(name)) {
+            // Keep the last good pixels if the file was changed or removed after UI validation.
+            *cached = Some(decode(name, root)?.for_canvas());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn next_frame(&self) -> Option<Duration> {
+        self.items
+            .values()
+            .filter_map(|item| match item {
+                Some(Asset::Gif(animation)) => animation.next_frame(),
+                _ => None,
+            })
+            .min()
+    }
+
+    pub fn set_time(&mut self, now: Duration, advance: bool) {
+        self.elapsed = now;
+        if !advance {
+            return;
+        }
+        for item in self.items.values_mut() {
+            if let Some(Asset::Gif(animation)) = item {
+                animation.advance(now);
+            }
+        }
     }
 
     pub fn paint(&mut self, frame: &mut Pixmap, tile: Tile, card: &ImageCard, root: &Path) -> bool {
@@ -98,19 +183,14 @@ impl Cache {
         if card.path.is_empty() {
             return false;
         }
-        let item = self.items.entry(root.join(&card.path)).or_insert_with(|| {
-            load(&card.path, root).ok().map(|source| {
-                if source.width() > WIDTH as u32 || source.height() > HEIGHT as u32 {
-                    image::DynamicImage::ImageRgba8(source)
-                        .thumbnail(WIDTH as u32, HEIGHT as u32)
-                        .into_rgba8()
-                } else {
-                    source
-                }
-            })
-        });
-        let Some(source) = item else {
-            return false;
+        let asset = self
+            .items
+            .entry(root.join(&card.path))
+            .or_insert_with(|| decode(&card.path, root).ok().map(Asset::for_canvas));
+        let source = match asset {
+            Some(Asset::Png(pixels)) => pixels,
+            Some(Asset::Gif(animation)) => animation.pixels(self.elapsed),
+            None => return false,
         };
         // Preserve aspect ratio; over 100% zoom crops symmetrically to the card.
         let (iw, ih) = (f64::from(source.width()), f64::from(source.height()));
@@ -263,11 +343,19 @@ mod tests {
         assert_eq!(center(&mut renderer, &cfg), red);
         save(blue);
         assert_eq!(center(&mut renderer, &cfg), red);
-        assert!(renderer.reload_image(&root, cfg.cards[0].image.as_ref().unwrap()));
+        assert!(
+            renderer
+                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap())
+                .unwrap()
+        );
         assert_eq!(center(&mut renderer, &cfg), blue);
         cfg.cards[0].visible = false;
         assert_ne!(center(&mut renderer, &cfg), blue);
-        assert!(!renderer.reload_image(&root, cfg.cards[0].image.as_ref().unwrap()));
+        assert!(
+            !renderer
+                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap())
+                .unwrap()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -361,6 +449,91 @@ mod tests {
         assert_eq!(
             image::open(root.join(background)).unwrap().into_rgba8(),
             wallpaper
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gif_uses_live_image_cache_and_keeps_last_good_pixels_on_failed_refresh() {
+        use std::{borrow::Cow, time::Duration};
+
+        let root = std::env::temp_dir().join(format!("vk-gif-{}", random_id().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("animated.GiF");
+        let (red, blue, backdrop) = ([126, 4, 8, 255], [2, 4, 122, 255], [1, 6, 10, 255]);
+        {
+            let file = File::create(&path).unwrap();
+            let mut encoder =
+                gif::Encoder::new(file, 2, 1, &[0, 0, 0, 251, 2, 6, 4, 2, 235, 0, 0, 0]).unwrap();
+            for index in [1, 2] {
+                encoder
+                    .write_frame(&gif::Frame {
+                        width: 2,
+                        height: 1,
+                        delay: 30,
+                        dispose: gif::DisposalMethod::Background,
+                        transparent: Some(0),
+                        buffer: Cow::Owned(vec![index, 0]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+        }
+        let mut cfg = Config {
+            cards: vec![Card {
+                placement: Some(CardPlacement {
+                    x: 50,
+                    y: 60,
+                    width: 160,
+                    height: 100,
+                }),
+                image: Some(ImageCard {
+                    path: "animated.GiF".into(),
+                    opacity: 50,
+                    ..Default::default()
+                }),
+                ..Card::metric(Metric::Image)
+            }],
+            ..Default::default()
+        };
+        cfg.background.solid = Some([1, 6, 10]);
+        cfg.background.dim = 0;
+        cfg.validate().unwrap();
+        let mut renderer = Renderer::new();
+        let check = |renderer: &mut Renderer, cfg: &Config, now: Duration| -> [[u8; 4]; 2] {
+            renderer.set_image_time(now, false);
+            let pixels = renderer
+                .render_live(cfg, &Reading::default(), &root, 0, 0, None)
+                .as_chunks::<4>()
+                .0;
+            [pixels[110 * WIDTH + 100], pixels[110 * WIDTH + 160]]
+        };
+        let time = Duration::from_millis;
+        assert_eq!(check(&mut renderer, &cfg, time(0)), [red, backdrop]);
+        assert_eq!(renderer.next_image_frame(), Some(time(300)));
+        assert_eq!(
+            check(&mut renderer, &cfg, time(1000)),
+            [red, backdrop],
+            "control renders alone do not advance playback"
+        );
+        renderer.set_image_time(time(1000), true);
+        assert_eq!(check(&mut renderer, &cfg, time(1000)), [blue, backdrop]);
+        assert_eq!(
+            renderer.next_image_frame(),
+            None,
+            "finite animation stops on last frame"
+        );
+        std::fs::write(&path, b"GIF89a").unwrap();
+        let image = cfg.cards[0].image.as_ref().unwrap();
+        assert!(renderer.reload_image(&root, image).is_err());
+        assert_eq!(check(&mut renderer, &cfg, time(1000)), [blue, backdrop]);
+        cfg.cards[0].visible = false;
+        assert_eq!(check(&mut renderer, &cfg, time(1000)), [backdrop; 2]);
+        assert_eq!(renderer.next_image_frame(), None);
+        assert!(
+            !renderer
+                .reload_image(&root, cfg.cards[0].image.as_ref().unwrap())
+                .unwrap()
         );
         std::fs::remove_dir_all(root).unwrap();
     }

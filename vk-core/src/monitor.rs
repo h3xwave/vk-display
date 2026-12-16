@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 mod clock;
 mod instruments;
@@ -697,9 +698,23 @@ impl Renderer {
         self.cached = None;
     }
 
-    /// Discard only the cached pixels for the selected file, including failed loads.
-    pub fn reload_image(&mut self, root: &Path, image: &crate::image_card::ImageCard) -> bool {
-        self.image_cards.invalidate(root, &image.path)
+    /// Refresh the selected file only after decoding its replacement successfully.
+    pub fn reload_image(
+        &mut self,
+        root: &Path,
+        image: &crate::image_card::ImageCard,
+    ) -> io::Result<bool> {
+        self.image_cards.refresh(root, &image.path)
+    }
+
+    pub fn next_image_frame(&self) -> Option<Duration> {
+        self.image_cards.next_frame()
+    }
+
+    /// Update the picture playback time before drawing a live frame.
+    /// Immediate control redraws do not advance an animation.
+    pub fn set_image_time(&mut self, elapsed: Duration, advance: bool) {
+        self.image_cards.set_time(elapsed, advance);
     }
 
     fn update_wallpaper(&mut self, background: &Background, root: &Path) {
@@ -885,7 +900,9 @@ impl Renderer {
             c.cards
                 .iter()
                 .filter(|card| card.visible)
-                .filter_map(|card| card.image.as_ref().map(|image| image.path.as_str())),
+                .filter_map(|card| card.image.as_ref())
+                .filter(|image| image.opacity != 0)
+                .map(|image| image.path.as_str()),
         );
         for (index, (card, b)) in c.cards.iter().zip(tiles(c)).enumerate() {
             if !card.visible {
@@ -903,7 +920,7 @@ impl Renderer {
                         b.x + 8,
                         b.y + 8,
                         0,
-                        "PNG 图片",
+                        "图片素材",
                         b.w.saturating_sub(12),
                         sub_ink,
                     );

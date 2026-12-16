@@ -226,11 +226,13 @@ struct FrameMotion {
     background: bool,
     instrument: bool,
     temperature: bool,
+    image: bool,
 }
 impl FrameMotion {
     fn current(
         cfg: &Config,
         reading: &Reading,
+        animated_image: bool,
         paused: bool,
         black: bool,
         fullscreen: impl FnOnce() -> bool,
@@ -242,6 +244,7 @@ impl FrameMotion {
             background: cfg.background.effect != Effect::Off,
             instrument: has_animated_instruments(cfg, reading),
             temperature: has_breathing_temperature_warnings(cfg, reading),
+            image: animated_image,
         };
         if motion.active() && cfg.background.pause_fullscreen && fullscreen() {
             return Self::default();
@@ -250,7 +253,7 @@ impl FrameMotion {
     }
 
     fn active(&self) -> bool {
-        self.background || self.instrument || self.temperature
+        self.background || self.instrument || self.temperature || self.image
     }
 
     fn fps(&self, cfg: &Config) -> u8 {
@@ -262,6 +265,31 @@ impl FrameMotion {
             cfg.display.fps.max(4)
         } else {
             cfg.display.fps
+        }
+    }
+}
+
+/// Playback uses display time, excluding paused, black and suppressed intervals.
+#[derive(Default)]
+struct ImageTime {
+    elapsed: Duration,
+    running_since: Option<Instant>,
+}
+
+impl ImageTime {
+    fn at(&mut self, now: Instant, running: bool) -> Duration {
+        if running {
+            self.elapsed + now.saturating_duration_since(*self.running_since.get_or_insert(now))
+        } else {
+            self.stop(now);
+            self.elapsed
+        }
+    }
+
+    // Called at the control boundary, even when no render tick is due.
+    fn stop(&mut self, now: Instant) {
+        if let Some(start) = self.running_since.take() {
+            self.elapsed += now.saturating_duration_since(start);
         }
     }
 }
@@ -397,8 +425,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut controls_changed = true;
     let mut motion = FrameMotion::default();
     let mut fullscreen_retry = Instant::now();
+    let mut was_fullscreen = false;
     let mut background_phase = 0u64;
     let mut instrument_phase = 0u64;
+    let mut image_clock = ImageTime::default();
+    let mut image_time = Duration::ZERO;
     let mut rate_start = Instant::now();
     let mut health_due = rate_start + Duration::from_secs(1);
     let mut health_last = 0u64;
@@ -436,6 +467,9 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Event::Pause => {
                     paused = !paused && !black;
+                    if paused {
+                        image_clock.stop(Instant::now());
+                    }
                     frozen = (paused && frame_no != 0).then(|| frame.clone());
                     frozen_map = None;
                     if !paused {
@@ -566,25 +600,37 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             save_due = None;
         }
         let next_frame = if controls_changed || cadence.is_due(now) {
-            let next_motion = FrameMotion::current(&cfg, &reading, paused, black, || {
-                // Once fullscreen stops animation, don't query Windows on every idle loop.
-                if now < fullscreen_retry {
-                    true
-                } else if is_fullscreen() {
-                    fullscreen_retry = now + Duration::from_millis(100);
-                    true
-                } else {
-                    false
-                }
-            });
+            let next_image = renderer.next_image_frame();
+            let animated_image = next_image.is_some()
+                || controls_changed
+                    && cfg.cards.iter().any(|card| {
+                        card.visible && card.image.as_ref().is_some_and(|image| image.shows_gif())
+                    });
+            let next_motion =
+                FrameMotion::current(&cfg, &reading, animated_image, paused, black, || {
+                    // Long GIF frames can leave the render deadline elapsed. Cache
+                    // both results with GIFs; preserve the old check otherwise.
+                    if now >= fullscreen_retry || !animated_image && !was_fullscreen {
+                        was_fullscreen = is_fullscreen();
+                        fullscreen_retry = now + Duration::from_millis(100);
+                    }
+                    was_fullscreen
+                });
             if motion.temperature && !next_motion.temperature {
                 renderer.hold_temperature_breathing();
             }
             motion = next_motion;
+            image_time = image_clock.at(Instant::now(), motion.image);
+            let image_due = motion.image && next_image.is_some_and(|due| image_time >= due);
             cadence.frame(
                 now,
                 motion.fps(&cfg),
-                motion.active() || updated || !cfg.display.dirty_check,
+                motion.background
+                    || motion.instrument
+                    || motion.temperature
+                    || image_due
+                    || updated
+                    || !cfg.display.dirty_check,
                 controls_changed,
             )
         } else {
@@ -604,6 +650,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 None
             } else {
+                renderer.set_image_time(image_time, tick && motion.image);
                 let started = Instant::now();
                 let pixels = renderer.render_live(
                     &cfg,
@@ -751,7 +798,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     if req != instance || base != version.number {
                         response = Response::err("后台或配置已变更，请重新导入图片");
                     } else if let Some(image) = cfg.cards.get(card).and_then(|c| c.image.as_ref()) {
-                        controls_changed |= renderer.reload_image(profile_root, image);
+                        match renderer.reload_image(profile_root, image) {
+                            Ok(reloaded) => controls_changed |= reloaded,
+                            Err(e) => response = Response::err(format!("图片未重新导入：{e}")),
+                        }
                     } else {
                         response = Response::err("图片组件已变更，请重新选择");
                     }
@@ -819,6 +869,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         frozen_map = None;
                     }
                     paused = true;
+                    image_clock.stop(Instant::now());
                     if let Err(e) = sink.control(|q| q.pause = true) {
                         response = Response::err(e);
                     }
@@ -839,6 +890,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Request::Black => {
                     black = true;
+                    image_clock.stop(Instant::now());
                     if let Err(e) = sink.control(|q| q.black = true) {
                         response = Response::err(e);
                     }
@@ -1829,27 +1881,27 @@ mod tests {
             }],
             ..Reading::default()
         };
-        let motion = FrameMotion::current(&cfg, &reading, false, false, || false);
+        let motion = FrameMotion::current(&cfg, &reading, false, false, false, || false);
         assert!(motion.instrument && !motion.background);
         assert_eq!(motion.fps(&cfg), 3);
         for effect in [Effect::Off, Effect::Grid] {
             cfg.background.effect = effect;
-            assert!(!FrameMotion::current(&cfg, &reading, true, false, || false).active());
-            assert!(!FrameMotion::current(&cfg, &reading, false, true, || false).active());
-            assert!(!FrameMotion::current(&cfg, &reading, false, false, || true).active());
+            assert!(!FrameMotion::current(&cfg, &reading, false, true, false, || false).active());
+            assert!(!FrameMotion::current(&cfg, &reading, false, false, true, || false).active());
+            assert!(!FrameMotion::current(&cfg, &reading, false, false, false, || true).active());
         }
         cfg.background.pause_fullscreen = false;
-        let resumed = FrameMotion::current(&cfg, &reading, false, false, || true);
+        let resumed = FrameMotion::current(&cfg, &reading, false, false, false, || true);
         assert!(resumed.instrument && resumed.background);
         assert_eq!(resumed.fps(&cfg), 12);
 
         reading.fans[0].rpm = Some(0);
-        let stopped = FrameMotion::current(&cfg, &reading, false, false, || false);
+        let stopped = FrameMotion::current(&cfg, &reading, false, false, false, || false);
         assert!(!stopped.instrument && stopped.background);
         cfg.background.effect = Effect::Off;
         for rpm in [Some(0), None, Some(1200)] {
             reading.fans[0].rpm = rpm;
-            let motion = FrameMotion::current(&cfg, &reading, false, false, || false);
+            let motion = FrameMotion::current(&cfg, &reading, false, false, false, || false);
             assert_eq!(motion.active(), rpm == Some(1200));
         }
     }
@@ -1876,9 +1928,10 @@ mod tests {
         let at = |ms| initial + Duration::from_millis(ms);
         let mut cadence = FrameCadence::new(initial, cfg.display.fps);
         let off = |cfg: &Config, temperature, at, cadence: &mut FrameCadence| {
-            let motion = FrameMotion::current(cfg, &reading(temperature), false, false, || {
-                panic!("no motion to suppress")
-            });
+            let motion =
+                FrameMotion::current(cfg, &reading(temperature), false, false, false, || {
+                    panic!("no motion to suppress")
+                });
             assert!(!motion.active());
             assert_eq!(
                 cadence.frame(at, motion.fps(cfg), motion.active(), false),
@@ -1896,7 +1949,7 @@ mod tests {
         off(&cfg, Some(96), at(4000), &mut cadence);
         cfg.cards[0].temperature_warning = Some(rule);
         let hot = reading(Some(96));
-        let motion = FrameMotion::current(&cfg, &hot, false, false, || false);
+        let motion = FrameMotion::current(&cfg, &hot, false, false, false, || false);
         assert!(motion.temperature && !motion.background && !motion.instrument);
         assert_eq!(motion.fps(&cfg), 4);
         assert_eq!(
@@ -1912,7 +1965,7 @@ mod tests {
             Some(true)
         );
         let cool = reading(Some(84));
-        let quiet = FrameMotion::current(&cfg, &cool, false, false, || false);
+        let quiet = FrameMotion::current(&cfg, &cool, false, false, false, || false);
         let changed = visible_reading_changed(&cfg, &hot, &cool);
         assert!(!quiet.active() && changed);
         assert_eq!(
@@ -1920,18 +1973,144 @@ mod tests {
             Some(true)
         );
         off(&cfg, cool.gpu_temp, at(6500), &mut cadence);
-        assert!(!FrameMotion::current(&cfg, &hot, true, false, || false).active());
-        assert!(!FrameMotion::current(&cfg, &hot, false, true, || false).active());
-        assert!(!FrameMotion::current(&cfg, &hot, false, false, || true).active());
+        assert!(!FrameMotion::current(&cfg, &hot, false, true, false, || false).active());
+        assert!(!FrameMotion::current(&cfg, &hot, false, false, true, || false).active());
+        assert!(!FrameMotion::current(&cfg, &hot, false, false, false, || true).active());
         cfg.background.effect = Effect::Grid;
         cfg.background.effect_fps = 2;
-        let animated = FrameMotion::current(&cfg, &hot, false, false, || false);
+        let animated = FrameMotion::current(&cfg, &hot, false, false, false, || false);
         assert!(animated.temperature && animated.background);
         assert_eq!(
             animated.fps(&cfg),
             2,
             "preserve existing background motion rate"
         );
+    }
+
+    #[test]
+    fn gif_uses_display_cadence_without_advancing_during_suppressed_intervals() {
+        let mut cfg = Config::default();
+        cfg.background.effect = Effect::Off;
+        cfg.background.pause_fullscreen = true;
+        cfg.display.fps = 4;
+        let reading = Reading::default();
+        let gif = FrameMotion::current(&cfg, &reading, true, false, false, || false);
+        assert!(gif.image && !gif.background && !gif.instrument);
+        assert_eq!(gif.fps(&cfg), 4);
+        assert!(!FrameMotion::current(&cfg, &reading, true, true, false, || false).image);
+        assert!(!FrameMotion::current(&cfg, &reading, true, false, true, || false).image);
+        assert!(!FrameMotion::current(&cfg, &reading, true, false, false, || true).image);
+        let mut timer = ImageTime::default();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(timer.at(start, true), Duration::ZERO);
+        assert_eq!(timer.at(start + ms(300), true), ms(300));
+        // The next calls can all occur before the next render. A Pause followed
+        // by Resume in the same IPC drain has no intermediate motion evaluation.
+        timer.stop(start + ms(350));
+        timer.stop(start + ms(400)); // repeated Pause or Black is idempotent
+        assert_eq!(timer.at(start + ms(650), true), ms(350));
+        assert_eq!(timer.at(start + ms(950), true), ms(650));
+        timer.stop(start + ms(1000));
+        assert_eq!(timer.at(start + ms(1400), false), ms(700));
+        assert_eq!(timer.at(start + ms(3400), true), ms(700));
+    }
+
+    #[test]
+    fn gif_and_hot_card_share_the_calibrated_live_frame_with_independent_timing() {
+        use vk_core::{
+            WIDTH,
+            config::{Card, CardPlacement, DisplayColor, TemperatureWarning},
+            image_card::ImageCard,
+            monitor::tiles,
+        };
+        let root = std::env::temp_dir().join(random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        // A normal GIF with two palette colors and a 300 ms delay per frame.
+        std::fs::write(root.join("two-colors.gif"), b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xf5\x14\x07\x04\x3a\xef\x21\xf9\x04\x04\
+            \x1e\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x21\xf9\x04\x04\
+            \x1e\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b").unwrap();
+        let warning = Card {
+            border: Some([30, 50, 80, 255]),
+            temperature_warning: Some(TemperatureWarning {
+                threshold_c: 85,
+                high_color: [252, 24, 193],
+                breathe: true,
+            }),
+            ..Card::metric(Metric::Cpu)
+        };
+        let gif = Card {
+            image: Some(ImageCard {
+                path: "two-colors.gif".into(),
+                ..Default::default()
+            }),
+            placement: Some(CardPlacement {
+                x: 600,
+                y: 60,
+                width: 160,
+                height: 100,
+            }),
+            ..Card::metric(Metric::Image)
+        };
+        let mut cfg = Config {
+            cards: vec![warning, gif],
+            ..Default::default()
+        };
+        cfg.background.effect = Effect::Off;
+        cfg.display.color = DisplayColor {
+            contrast_pct: 75,
+            gamma_pct: 150,
+        };
+        cfg.display.fps = 1;
+        let hot = Reading {
+            cpu_temp: Some(95),
+            ..Default::default()
+        };
+        let motion = FrameMotion::current(&cfg, &hot, true, false, false, || false);
+        assert!(motion.temperature && motion.image);
+        assert_eq!(motion.fps(&cfg), 4);
+        let cold = Reading {
+            cpu_temp: Some(70),
+            ..Default::default()
+        };
+        let motion = FrameMotion::current(&cfg, &cold, true, false, false, || false);
+        assert!(motion.image && !motion.temperature);
+        assert_eq!(
+            motion.fps(&cfg),
+            1,
+            "GIF alone does not request pulse cadence"
+        );
+
+        let mut frame = vec![0; RGBA_BYTES];
+        let mut renderer = Renderer::new();
+        let mut correction = crate::output_color::OutputColor::default();
+        let start = Instant::now();
+        let tile = tiles(&cfg)[0];
+        let edge = tile.y as usize * WIDTH + tile.x as usize + 30;
+        let color = 110 * WIDTH + 680;
+        let mut get = |ms, renderer: &mut Renderer| {
+            let now = Duration::from_millis(ms);
+            renderer.set_image_time(now, ms != 0);
+            let raw = renderer.render_live(&cfg, &hot, &root, 0, 0, Some(start + now));
+            correction.copy_frame(cfg.display.color, raw, &mut frame);
+            let pixels = frame.as_chunks::<4>().0;
+            (pixels[edge], pixels[color])
+        };
+        let (cold_edge, red) = get(0, &mut renderer);
+        let (rising_edge, unchanged) = get(250, &mut renderer);
+        let (warm_edge, blue) = get(500, &mut renderer);
+        let (peak_edge, terminal) = get(2000, &mut renderer);
+        assert_eq!(red, [228, 82, 71, 255]);
+        assert_eq!(
+            unchanged, red,
+            "a pulse tick cannot advance a GIF before its deadline"
+        );
+        assert_eq!(blue, [68, 113, 225, 255]);
+        assert_eq!(terminal, blue);
+        assert_eq!(renderer.next_image_frame(), None);
+        assert_ne!(cold_edge, rising_edge);
+        assert_ne!(warm_edge, peak_edge, "pulse continues after GIF stops");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

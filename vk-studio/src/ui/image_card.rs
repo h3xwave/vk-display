@@ -1,4 +1,4 @@
-//! Local PNG selection and thumbnail for a draft picture card.
+//! PNG and GIF selection and first-frame thumbnail for a draft picture card.
 use super::{
     App, Card, ColorImage, DraftBase, Metric, Paint, TextureHandle, TextureOptions, egui, inspector,
 };
@@ -29,7 +29,7 @@ impl App {
         let image = match pending.receiver.try_recv() {
             Ok(Ok(image)) => image,
             Ok(Err(e)) => {
-                self.image_import.notice = Some(format!("PNG 未导入：{e}"));
+                self.image_import.notice = Some(format!("图片未导入：{e}"));
                 return;
             }
             Err(mpsc::TryRecvError::Empty) => {
@@ -37,7 +37,7 @@ impl App {
                 return;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.image_import.notice = Some("PNG 载入中断，请重试。".into());
+                self.image_import.notice = Some("图片载入中断，请重试。".into());
                 return;
             }
         };
@@ -75,21 +75,22 @@ impl App {
         if self.image_import.path.trim() == pending.path {
             self.image_import.path.clear();
         }
-        let tex = ctx.load_texture("png-card-preview", image, TextureOptions::LINEAR);
+        let tex = ctx.load_texture("asset-card-preview", image, TextureOptions::LINEAR);
         self.image_import.preview = Some((pending.path, tex));
         self.image_import.notice = None;
     }
 
     pub(super) fn image_card_controls(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        inspector::title(ui, "PNG 图片设置", paint);
+        inspector::title(ui, "图片素材设置", paint);
         inspector::section(ui, paint, |ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.image_import.path).hint_text("本地 PNG 路径"),
+                egui::TextEdit::singleline(&mut self.image_import.path)
+                    .hint_text("本地 PNG 或 GIF 路径"),
             );
             ui.horizontal_wrapped(|ui| {
                 #[cfg(windows)]
-                if ui.button("选择 PNG…").clicked()
-                    && let Some(path) = super::win::choose_png()
+                if ui.button("选择图片…").clicked()
+                    && let Some(path) = super::win::choose_card_image()
                 {
                     self.image_import.path = path;
                 }
@@ -100,9 +101,9 @@ impl App {
                 let entered = self.image_import.path.trim();
                 let source = if entered.is_empty() { current } else { entered };
                 let label = if !current.is_empty() && current == source {
-                    "重新导入 PNG"
+                    "重新导入图片"
                 } else {
-                    "导入 PNG"
+                    "导入图片"
                 };
                 if ui
                     .add_enabled(
@@ -126,9 +127,9 @@ impl App {
                     .text("不透明度")
                     .suffix("%"),
             );
-            ui.small("保留宽高比；放大部分裁在组件内。");
+            ui.small("保留宽高比；放大部分裁在组件内。GIF 的动画见实时预览。");
             if self.image_import.pending.is_some() {
-                ui.small("正在检查 PNG…");
+                ui.small("正在检查图片…");
             }
             if let Some(notice) = &self.image_import.notice {
                 ui.colored_label(paint.warning, notice);
@@ -159,7 +160,7 @@ impl App {
         let (result, receiver) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
         match thread::Builder::new()
-            .name("vk-png-card".into())
+            .name("vk-image-card".into())
             .spawn(move || {
                 let decoded = vk_core::image_card::load(&source, &root).map(|rgba| {
                     let thumbnail = if rgba.width() > 360 || rgba.height() > 180 {
@@ -199,7 +200,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn studio_inspector_imports_png_and_preserves_picture_on_invalid_replacement() {
+    fn studio_inspector_imports_png_and_gif_and_preserves_good_images_on_failure() {
         let root = std::env::temp_dir().join(vk_core::config::random_id().unwrap());
         std::fs::create_dir(&root).unwrap();
         image::RgbaImage::from_pixel(14, 8, image::Rgba([10, 90, 147, 255]))
@@ -236,9 +237,9 @@ mod tests {
             app.image_import.path = path.into();
             let out = frame(app, vec![]);
             let label = if path.is_empty() {
-                "重新导入 PNG"
+                "重新导入图片"
             } else {
-                "导入 PNG"
+                "导入图片"
             };
             let pos = out
                 .shapes
@@ -249,7 +250,7 @@ mod tests {
                     }
                     _ => None,
                 })
-                .expect("real image inspector displays PNG import");
+                .expect("real inspector displays image import");
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 pressed,
@@ -334,16 +335,54 @@ mod tests {
                 .notice
                 .as_deref()
                 .unwrap()
-                .starts_with("PNG 未导入")
+                .starts_with("图片未导入")
         );
         assert_eq!(app.draft.cards[0].image.as_ref().unwrap().path, "good.png");
+        // A complete GIF uses the same inspector, draft, and layer lock.
+        let gif = [b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xf5\x14\x07\x04\x3a\xef".as_slice(),
+            b"\x21\xf9\x04\x04\x1e\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00".as_slice(),
+            b"\x21\xf9\x04\x04\x1e\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00".as_slice(),
+            b"\x3b".as_slice()].concat();
+        std::fs::write(root.join("moving.gif"), &gif).unwrap();
+        run_import(&mut app, "moving.gif");
+        assert_eq!(
+            app.draft.cards[0].image.as_ref().unwrap().path,
+            "moving.gif"
+        );
+        let preview = &app.image_import.preview.as_ref().unwrap().1;
+        assert_eq!(preview.size(), [1, 1]);
+        let gif_texture = preview.id();
+        assert!(
+            jobs.try_recv().is_err(),
+            "new GIF path uses the draft pipeline"
+        );
+        app.state.as_mut().unwrap().config = app.draft.clone();
+        // A valid first frame does not mean the whole file may replace a good import.
+        std::fs::write(root.join("moving.gif"), &gif[..gif.len() - 1]).unwrap();
+        run_import(&mut app, "");
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(
+            app.image_import.preview.as_ref().unwrap().1.id(),
+            gif_texture
+        );
+        assert_eq!(
+            app.draft.cards[0].image.as_ref().unwrap().path,
+            "moving.gif"
+        );
+        assert!(
+            app.image_import
+                .notice
+                .as_deref()
+                .unwrap()
+                .starts_with("图片未导入")
+        );
         app.draft.cards[0].locked = true;
         let locked = frame(&mut app, vec![]);
         assert!(
             !locked
                 .shapes
                 .iter()
-                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "导入 PNG"))
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if matches!(t.galley.text(), "导入图片" | "重新导入图片")))
         );
         std::fs::remove_dir_all(root).unwrap();
     }

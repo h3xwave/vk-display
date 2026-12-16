@@ -58,8 +58,8 @@ pub fn choose_image() -> Option<String> {
     choose_with_filter("图像\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0\0")
 }
 
-pub fn choose_png() -> Option<String> {
-    choose_with_filter("PNG 图片\0*.png\0\0")
+pub fn choose_card_image() -> Option<String> {
+    choose_with_filter("PNG / GIF 图片\0*.png;*.gif\0\0")
 }
 
 fn choose_with_filter(filter: &str) -> Option<String> {

@@ -512,7 +512,7 @@ impl App {
                 .iter()
                 .any(|card| card.metric == Metric::Image)
             {
-                u.small("图片组件仅分享布局和参数，不包含 PNG 文件或本地路径。");
+                u.small("图片组件仅分享布局和参数，不包含原图或本地路径。");
             }
             let ready = !self.theme_io.busy() && !self.theme_path.trim().is_empty();
             u.horizontal(|u| {
@@ -938,7 +938,7 @@ const DOCK_ENTRIES: [DockEntry; 15] = [
     DockEntry::instrument(Metric::Network, InstrumentShape::Asymmetric, "自定义异形"),
     DockEntry::metric(Metric::Text, "自定义文本"),
     DockEntry::metric(Metric::Disk, "磁盘容量"),
-    DockEntry::metric(Metric::Image, "PNG 图片"),
+    DockEntry::metric(Metric::Image, "图片素材"),
 ];
 
 impl DockEntry {

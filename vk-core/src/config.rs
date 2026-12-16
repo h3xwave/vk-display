@@ -62,7 +62,7 @@ impl Metric {
             Self::Disk => "磁盘容量",
             Self::Music => "正在播放",
             Self::Clock => "数字时钟",
-            Self::Image => "PNG 图片",
+            Self::Image => "图片素材",
         }
     }
 }

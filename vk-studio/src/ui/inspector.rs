@@ -951,7 +951,7 @@ fn metric_info(metric: Metric) -> (&'static str, &'static str) {
         Metric::Clock => ("时间", "显示本机时间，可在显示选项里隐藏日期和星期。"),
         Metric::Fan => ("硬件监控", "读取当前可用风扇遥测，不控制硬件。"),
         Metric::SystemPower => ("硬件监控", "显示可用的系统功耗读数。"),
-        Metric::Image => ("自定义素材", "显示本地 PNG，可调缩放与不透明度。"),
+        Metric::Image => ("自定义素材", "显示本地 PNG 或 GIF，可调缩放与不透明度。"),
     }
 }
 fn rgba_hex(rgba: [u8; 4]) -> String {

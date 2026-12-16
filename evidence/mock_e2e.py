@@ -98,32 +98,36 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
                     raise EOFError("incomplete IPC response")
                 buf.extend(b)
             return buf
-        def request(op, **fields):
+        def connect():
             if win:
                 for i in range(15):
                     try:
-                        conn = open(path,"r+b",buffering=0)
-                        break
+                        return open(path,"r+b",buffering=0)
                     except OSError:
                         if i == 14:
                             raise
                         time.sleep(.02)
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.settimeout(2.0)
+            conn.connect(path)
+            return conn
+        def send_command(conn, op, **fields):
+            obj = json.dumps({"key": key, "cmd": {"op":op, **fields}}).encode()
+            pkt = struct.pack("<I",len(obj))+obj
+            if win:
+                while pkt:
+                    written = conn.write(pkt)
+                    assert written
+                    pkt = pkt[written:]
             else:
-                conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                conn.settimeout(2.0)
-                conn.connect(path)
-            with conn:
-                obj = json.dumps({"key": key, "cmd": {"op":op, **fields}}).encode()
-                pkt = struct.pack("<I",len(obj))+obj
-                if win:
-                    while pkt:
-                        written = conn.write(pkt)
-                        assert written
-                        pkt = pkt[written:]
-                else:
-                    conn.sendall(pkt)
-                length = struct.unpack("<I", exact(conn,4))[0]
-                return json.loads(exact(conn,length))
+                conn.sendall(pkt)
+        def response(conn):
+            length = struct.unpack("<I", exact(conn,4))[0]
+            return json.loads(exact(conn,length))
+        def request(op, **fields):
+            with connect() as conn:
+                send_command(conn, op, **fields)
+                return response(conn)
         def state():
             return request("state")["state"]
         def wait_until(check, sleep=.025, limit=5.0):
@@ -303,6 +307,94 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         wait_until(lambda: state()["frame_no"] > refresh["state"]["frame_no"])
         assert rgb(snap("png-replaced.bmp"), 130, 110) == blue
         print("picture card reload updates actual pixels without a config revision: PASS")
+
+        # Ordinary two-frame GIF: one-pixel screen, two palette colors and
+        # GIF centisecond delays. No image library is needed on CI runners.
+        gif_file = d / "motion.gif"
+
+        def gif_data(loop, first_delay=None):
+            screen = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0) + bytes(red + blue)
+            repeat = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00" if loop else b""
+
+            def frame(index, delay):
+                graphic = b"\x21\xf9\x04\x04" + struct.pack("<H", delay) + b"\0\0"
+                image = b"\x2c" + struct.pack("<HHHHB", 0, 0, 1, 1, 0)
+                data = (4 | (index << 3) | (5 << 6)).to_bytes(2, "little")
+                return graphic + image + b"\x02\x02" + data + b"\0"
+
+            first = first_delay if first_delay is not None else (55 if loop else 140)
+            return screen + repeat + frame(0, first) + frame(1, 25) + b"\x3b"
+
+        gif_file.write_bytes(gif_data(False))
+        gif_config = json.loads(json.dumps(image_config))
+        gif_config["display"]["dirty_check"] = True
+        gif_config["display"]["fps"] = 5
+        gif_config["display"]["color"] = {"contrast_pct": 75, "gamma_pct": 150}
+        gif_red, gif_blue = [228, 82, 71], [68, 113, 225]
+        gif_config["cards"][0]["image"]["path"] = gif_file.name
+        st = state()
+        gif = request("update", instance=st["instance"], base=st["revision"], config=gif_config)
+        assert gif["ok"]
+        wait_until(lambda: state()["frame_no"] > gif["state"]["frame_no"])
+        assert rgb(snap("gif-initial.bmp"), 130, 110) == gif_red
+        wait_until(lambda: rgb(snap("gif-final.bmp"), 130, 110) == gif_blue, sleep=.05)
+        terminal = state()
+        time.sleep(.35)
+        assert state()["frame_no"] == terminal["frame_no"], "GIF without loop extension must stop"
+        gif_file.write_bytes(gif_data(True)[:-1])
+        rejected = request("reload_image", instance=terminal["instance"], base=terminal["revision"], card=0)
+        assert not rejected["ok"]
+        assert rgb(snap("gif-kept.bmp"), 130, 110) == gif_blue
+
+        gif_file.write_bytes(gif_data(True))
+        reset = request("reload_image", instance=terminal["instance"], base=terminal["revision"], card=0)
+        assert reset["ok"] and reset["state"]["revision"] == terminal["revision"]
+        wait_until(lambda: rgb(snap("gif-replayed.bmp"), 130, 110) == gif_red, sleep=.05)
+        assert request("pause")["ok"]
+        frozen_gif = snap("gif-paused.bmp", output=True)
+        time.sleep(.7)
+        assert snap("gif-paused-still.bmp", output=True) == frozen_gif
+        assert request("resume")["ok"]
+        wait_until(lambda: rgb(snap("gif-loop-blue.bmp"), 130, 110) == gif_blue, sleep=.05)
+        wait_until(lambda: rgb(snap("gif-loop-red.bmp"), 130, 110) == gif_red, sleep=.05)
+        visible = state()
+        gif_config["cards"][0]["visible"] = False
+        hidden = request("update", instance=visible["instance"], base=visible["revision"], config=gif_config)
+        assert hidden["ok"]
+        wait_until(lambda: state()["frame_no"] > hidden["state"]["frame_no"])
+        hidden_frame = state()["frame_no"]
+        time.sleep(.85)
+        assert state()["frame_no"] == hidden_frame
+        # Separate the freeze from the sampling tick: at 1 FPS a short pause and
+        # resume can both precede the next scheduled frame. The pause interval
+        # must not advance the GIF when the window asks for fresh thumbnails.
+        gif_file.write_bytes(gif_data(False, first_delay=90))
+        gif_config["cards"][0]["visible"] = True
+        gif_config["display"]["fps"] = 1
+        present = state()
+        slow = request("update", instance=present["instance"], base=present["revision"], config=gif_config)
+        assert slow["ok"]
+        wait_until(lambda: state()["frame_no"] > slow["state"]["frame_no"])
+        started_at = time.monotonic()
+        # Queue two normal control requests before awaiting either response.
+        # The same IPC drain can observe both without a render in between.
+        with connect() as pausing, connect() as resuming:
+            send_command(pausing, "pause")
+            send_command(resuming, "resume")
+            in_batch_pause = response(pausing)
+            in_batch_resume = response(resuming)
+        assert in_batch_pause["ok"] and in_batch_pause["state"]["paused"]
+        assert in_batch_resume["ok"] and not in_batch_resume["state"]["paused"]
+        assert in_batch_pause["state"]["frame_no"] == in_batch_resume["state"]["frame_no"]
+        paused = request("pause")
+        assert paused["ok"] and paused["state"]["paused"]
+        assert rgb(snap("gif-slow-paused.bmp"), 130, 110) == gif_red
+        time.sleep(max(0, started_at + .62 - time.monotonic()))
+        assert not request("resume")["state"]["paused"]
+        time.sleep(max(0, started_at + 1.18 - time.monotonic()))
+        assert rgb(snap("gif-resume-not-early.bmp"), 130, 110) == gif_red
+        wait_until(lambda: rgb(snap("gif-resume-on-time.bmp"), 130, 110) == gif_blue, sleep=.05)
+        print("GIF calibrates shared pixels, holds its final frame and keeps good pixels on failed reload: PASS")
 
         # A provider change invalidates previously published GPU data before
         # the new sampling cycle starts, even if that provider is simulated.
