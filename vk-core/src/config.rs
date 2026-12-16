@@ -33,6 +33,10 @@ pub enum Metric {
     Image,
 }
 impl Metric {
+    pub const fn supports_temperature_warning(self) -> bool {
+        matches!(self, Self::Cpu | Self::Gpu)
+    }
+
     pub const ALL: [Self; 11] = [
         Self::Fan,
         Self::Cpu,
@@ -256,6 +260,25 @@ impl CardPlacement {
     }
 }
 
+/// Optional on-screen tint; unrelated to Studio's safe-temperature notifications.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TemperatureWarning {
+    pub threshold_c: i16,
+    pub high_color: [u8; 3],
+}
+impl TemperatureWarning {
+    pub const RANGE_C: std::ops::RangeInclusive<i16> = 20..=150;
+}
+impl Default for TemperatureWarning {
+    fn default() -> Self {
+        Self {
+            threshold_c: 85,
+            high_color: [249, 92, 73],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Card {
@@ -282,6 +305,8 @@ pub struct Card {
     pub progress: Option<[u8; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight: Option<[u8; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature_warning: Option<TemperatureWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instrument: Option<Instrument>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -317,6 +342,7 @@ impl Default for Card {
             border: None,
             progress: None,
             highlight: None,
+            temperature_warning: None,
             instrument: None,
             placement: None,
             text_template: String::new(),
@@ -853,6 +879,19 @@ impl Config {
         }
         if !self.sensor.nvml_gpu_uuid.is_empty() && !nvml_uuid_valid(&self.sensor.nvml_gpu_uuid) {
             return Err(invalid("NVIDIA NVML 显卡 UUID 无效"));
+        }
+        if self
+            .cards
+            .iter()
+            .chain(self.presets.iter().flat_map(|p| &p.cards))
+            .any(|card| {
+                card.temperature_warning.is_some_and(|rule| {
+                    !card.metric.supports_temperature_warning()
+                        || !TemperatureWarning::RANGE_C.contains(&rule.threshold_c)
+                })
+            })
+        {
+            return Err(invalid("副屏高温变色仅用于 CPU/GPU 卡片，阈值为 20–150 °C"));
         }
         let valid_cards = |c: &[Card]| {
             !c.is_empty()

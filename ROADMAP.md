@@ -1,8 +1,8 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 10:08 UTC。当前主线：[`master` 的 `b224e0a`](https://github.com/h3xwave/vk-display/commit/b224e0ae3b66a90e2698c7f0f1caa69fdd86ab6858e762d169d1a4d38e83ea6e)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 10:12 UTC。当前主线：[`master` 的 `b224e0a`](https://github.com/h3xwave/vk-display/commit/b224e0ae3b66a90e2698c7f0f1caa69fdd86ab6858e762d169d1a4d38e83ea6e)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
 
-合入顺序：传感器校准、VK03M 只读取证、传感器显示历史及本地静态 PNG 已合入。PNG 的独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052) 已通过。[文本卡组合 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5) 已通过双审，等待[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755)。手动画布页组合以该精确文本提交为前置；即使提前启动 CI，仍须等文本合入、并对精确画布页组合通过双审与原生 CI，才能合入。
+合入顺序：传感器校准、VK03M 只读取证、传感器显示历史及本地静态 PNG 已合入。PNG 的独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052) 已通过。[文本卡组合 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5) 已通过双审，等待[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755)。[手动画布页候选 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 以该精确文本提交为前置，等待组合双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49772069097)。温度卡在文本和画布页合入后再按各自门槛合入。
 
 ## 当前任务
 
@@ -25,9 +25,10 @@
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警） | GPT‑6.3 Astra | persistent | 已完成 |
-| P1：外部数据入口、组合指标和副屏阈值告警 | — | — | 未开始 |
+| P1：CPU/GPU 温度阈值变色（默认关闭、只读显示温度；缺测或降温恢复原配色，不改系统告警和采样。待整合双审及 CI） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：外部数据入口和组合指标 | — | — | 未开始 |
 | P2：原生 HID 触控、校准、全局手势、擦屏锁与组件详情 | — | — | 未开始 |
-| P2：手动画布页（用已有预设命名另存及切换；不改采样、画面方向和设备设置；重启恢复已保存画面，不持久化同画面的页名；组合待审和原生 CI，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P2：手动画布页（用已有预设命名另存及切换；不改采样、画面方向和设备设置；重启恢复已保存画面，不持久化同画面的页名；[精确候选 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 待双审和原生 CI，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P2：按应用切页、自动轮播、锁屏/睡眠与夜间显示 | — | — | 未开始 |
 | P3：系统事件横幅、受控快捷动作、分应用混音和 WASAPI 频谱 | — | — | 未开始 |
 | P3：高速动态推流、色彩/Gamma 校准与像素偏移 | — | — | 未开始 |

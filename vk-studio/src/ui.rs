@@ -3,6 +3,7 @@ mod background;
 mod calibration;
 mod canvas_pages;
 mod canvas_stage;
+mod card_temperature;
 mod diagnostic_export;
 mod dual_fan;
 mod image_card;

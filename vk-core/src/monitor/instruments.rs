@@ -601,7 +601,9 @@ pub(super) fn draw(
     } else {
         [113, 138, 166, 150]
     };
-    let edge = card.border.unwrap_or([106, 138, 166, 180]);
+    let edge = super::temperature_warning::border(card, r)
+        .or(card.border)
+        .unwrap_or([106, 138, 166, 180]);
     let main = card.highlight.unwrap_or(ink);
     match meter.shape {
         InstrumentShape::Dial | InstrumentShape::Ring => {

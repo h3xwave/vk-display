@@ -13,6 +13,7 @@ use std::{
 mod clock;
 mod instruments;
 mod music;
+mod temperature_warning;
 pub mod template;
 pub use clock::ClockDate;
 pub use music::MusicProgress;
@@ -532,6 +533,9 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
         if !card.visible || card.metric == Metric::Image {
             return false;
         }
+        if temperature_warning::border(card, a) != temperature_warning::border(card, b) {
+            return true;
+        }
         let new_history = match chart_history(card, tile) {
             Some(ChartHistory::Single(slot)) => a.trends[slot] != b.trends[slot],
             Some(ChartHistory::NetworkBoth) => {
@@ -882,6 +886,7 @@ impl Renderer {
                 CardStyle::Classic
             };
             let soft = c.background.effect == Effect::Aurora || style == CardStyle::Glass;
+            let border = temperature_warning::border(card, r).or(card.border);
             if soft {
                 if style != CardStyle::Minimal {
                     rect(
@@ -909,7 +914,7 @@ impl Renderer {
                         y,
                         w,
                         h,
-                        card.border.unwrap_or([142, 161, 186, 120]),
+                        border.unwrap_or([142, 161, 186, 120]),
                     );
                 }
             } else if style != CardStyle::Minimal {
@@ -926,7 +931,7 @@ impl Renderer {
                     },
                 );
             }
-            if let Some(color) = card.border {
+            if let Some(color) = border {
                 for (x, y, w, h) in [
                     (b.x, b.y, b.w, 2),
                     (b.x, b.y + b.h - 2, b.w, 2),
