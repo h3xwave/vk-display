@@ -10,7 +10,7 @@ use vk_core::{theme_file, theme_package};
 
 pub(super) enum Action {
     Import(PathBuf),
-    Export(PathBuf, Box<Preset>),
+    Export(PathBuf, Box<Preset>, Vec<usize>),
 }
 
 enum Finished {
@@ -23,11 +23,24 @@ enum Finished {
 #[derive(Default)]
 pub(super) struct ThemeIo {
     pending: Option<mpsc::Receiver<io::Result<Finished>>>,
+    import_root: Option<PathBuf>,
+    cancelled: bool,
+    pub(super) selected_images: Vec<(usize, String)>,
 }
 
 impl ThemeIo {
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(super) fn can_cancel_import(&self) -> bool {
+        self.busy() && self.import_root.is_some() && !self.cancelled
+    }
+
+    pub(super) fn cancel_import(&mut self) {
+        if self.can_cancel_import() {
+            self.cancelled = true;
+        }
     }
 
     fn run(
@@ -64,6 +77,8 @@ impl App {
 
     pub(super) fn start_theme_file(&mut self, action: Action, ctx: &egui::Context) {
         let root = self.theme_asset_root().to_owned();
+        self.theme_io.import_root = matches!(&action, Action::Import(_)).then(|| root.clone());
+        self.theme_io.cancelled = false;
         self.theme_notice = Some(
             self.theme_io
                 .run(ctx.clone(), move || match action {
@@ -75,12 +90,14 @@ impl App {
                     Action::Import(path) => {
                         theme_file::import(&path).map(Box::new).map(Finished::Json)
                     }
-                    Action::Export(path, theme) if theme_package::is_package(&path) => {
-                        theme_package::export(&path, &root, *theme).map(|()| Finished::Exported)
+                    Action::Export(path, theme, selected) if theme_package::is_package(&path) => {
+                        theme_package::export_with_components(&path, &root, *theme, &selected)
+                            .map(|()| Finished::Exported)
                     }
-                    Action::Export(path, theme) => {
+                    Action::Export(path, theme, selected) if selected.is_empty() => {
                         theme_file::export(&path, *theme).map(|()| Finished::Exported)
                     }
+                    Action::Export(..) => Err(io::Error::other("图片素材只可打包到 .vktheme")),
                 })
                 .map(|()| "正在处理主题文件…".into())
                 .unwrap_or_else(|e| format!("无法处理主题文件：{e}")),
@@ -89,12 +106,27 @@ impl App {
 
     pub(super) fn poll_theme_file(&mut self, ctx: &egui::Context) {
         if let Some(result) = self.theme_io.poll() {
+            let output = if self.theme_io.cancelled {
+                Ok("已取消主题导入。")
+            } else if self
+                .theme_io
+                .import_root
+                .as_deref()
+                .is_some_and(|root| root != self.theme_asset_root())
+            {
+                Err(io::Error::other("配置目录已变更，未导入主题"))
+            } else {
+                result.and_then(|done| self.finish_theme_file(done, ctx))
+            };
             self.theme_notice = Some(
-                result
-                    .and_then(|done| self.finish_theme_file(done, ctx))
+                output
                     .map(str::to_owned)
                     .unwrap_or_else(|e| format!("主题文件操作失败：{e}")),
             );
+            if !self.theme_io.busy() {
+                self.theme_io.import_root = None;
+                self.theme_io.cancelled = false;
+            }
         }
     }
 
@@ -109,10 +141,15 @@ impl App {
             Finished::Package(preset, Some(asset)) => {
                 // Restore a missing asset even when its preset is already present.
                 self.draft_with_theme(&preset)?;
+                let components = has_components(&preset);
                 self.theme_io.run(ctx.clone(), move || {
                     asset.save().map(|saved| Finished::Asset(preset, saved))
                 })?;
-                Ok("正在保存主题壁纸…")
+                Ok(if components {
+                    "正在保存主题素材…"
+                } else {
+                    "正在保存主题壁纸…"
+                })
             }
             Finished::Package(preset, None) => {
                 let has_asset = preset
@@ -166,12 +203,22 @@ impl App {
         self.draft = next;
         self.theme_filter = 0;
         self.search.clear();
-        Ok(if has_asset {
+        Ok(if has_components(preset) {
+            "已导入主题与组件素材；请应用到工作画布查看实图。"
+        } else if has_asset {
             "已导入主题与壁纸；示例预览不显示壁纸，应用后可在工作画布查看。"
         } else {
             "已导入主题；请先预览，再应用到草稿。"
         })
     }
+}
+
+fn has_components(preset: &Preset) -> bool {
+    preset.cards.iter().any(|card| {
+        card.image
+            .as_ref()
+            .is_some_and(|image| !image.path.is_empty())
+    })
 }
 
 fn suffixed_name(name: &str, n: usize) -> String {

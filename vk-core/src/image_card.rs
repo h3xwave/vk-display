@@ -9,7 +9,7 @@ use crate::{
     config::TemperatureWarning,
     monitor::{Reading, Tile},
 };
-use image::{ImageFormat, ImageReader, RgbaImage};
+use image::{ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -86,6 +86,11 @@ impl ImageCard {
     pub fn clear_local_assets(&mut self) {
         self.path.clear();
         self.temperature_swap = None;
+    }
+
+    pub fn can_pack_main_image(&self) -> bool {
+        let format = local_format(&self.path);
+        format == Some(Format::Png) || cfg!(windows) && format == Some(Format::Svg)
     }
 
     pub fn shows_gif(&self) -> bool {
@@ -235,15 +240,40 @@ fn decode(name: &str, root: &Path, slot: ImageSlot) -> io::Result<Asset> {
     if format == Format::Gif {
         return gif_animation::decode(file.take(max)).map(Asset::Gif);
     }
-    let mut reader = ImageReader::with_format(BufReader::new(file), ImageFormat::Png);
+    decode_card_png(BufReader::new(file)).map(|image| Asset::Still(image.into_rgba8()))
+}
+
+fn decode_card_png(source: impl io::BufRead + io::Seek) -> io::Result<image::DynamicImage> {
+    let mut reader = ImageReader::with_format(source, ImageFormat::Png);
+    reader.limits(card_png_limits());
+    reader.decode().map_err(io::Error::other)
+}
+
+pub(crate) fn portable_png(bytes: &[u8]) -> io::Result<image::DynamicImage> {
+    let mut limits = card_png_limits();
+    let mut decoder =
+        image::codecs::png::PngDecoder::with_limits(io::Cursor::new(bytes), limits.clone())
+            .map_err(io::Error::other)?;
+    if decoder.is_apng().map_err(io::Error::other)? {
+        return Err(io::Error::other(
+            "主题素材只支持静态 PNG，不能打包 APNG 动画",
+        ));
+    }
+    // Match ImageReader::decode's two allocation checks; loading an explicit
+    // PNG decoder here must not relax the ordinary card's pixel budget.
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(io::Error::other)?;
+    decoder.set_limits(limits).map_err(io::Error::other)?;
+    image::DynamicImage::from_decoder(decoder).map_err(io::Error::other)
+}
+
+fn card_png_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(96 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(Asset::Still(
-        reader.decode().map_err(io::Error::other)?.into_rgba8(),
-    ))
+    limits
 }
 
 #[cfg(windows)]
@@ -260,6 +290,11 @@ fn read_local_svg(_path: &Path) -> io::Result<Asset> {
     Err(io::Error::other(
         "静态 SVG 文件导入目前仅支持 Windows 本地固定磁盘",
     ))
+}
+
+#[cfg(windows)]
+pub(crate) fn portable_svg(raw: &[u8]) -> io::Result<Vec<u8>> {
+    svg::portable(raw)
 }
 
 /// Fully validate the same asset used for output; the inspector displays its first frame.

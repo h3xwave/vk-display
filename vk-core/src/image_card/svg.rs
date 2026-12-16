@@ -1,11 +1,14 @@
 //! Static SVG input for picture cards, without resource loading or a browser.
 use crate::{HEIGHT, WIDTH};
 use image::RgbaImage;
-use resvg::{tiny_skia, usvg};
+use resvg::tiny_skia;
 use roxmltree::{Document, ParsingOptions};
-use std::io::{self, Read};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+};
 
-const FILE_BYTES: u64 = 512 * 1024;
+pub(super) const FILE_BYTES: u64 = 512 * 1024;
 const MAX_EDGE: f32 = 4096.;
 const XML_NODES: u32 = 2048;
 const XML_DEPTH: usize = 24;
@@ -13,6 +16,10 @@ const ISOLATED_LAYERS: usize = 2;
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 pub(super) fn decode(reader: impl Read) -> io::Result<RgbaImage> {
+    rasterize(&static_tree(reader)?)
+}
+
+fn static_tree(reader: impl Read) -> io::Result<usvg::Tree> {
     let mut source = String::new();
     reader.take(FILE_BYTES + 1).read_to_string(&mut source)?;
     if source.len() as u64 > FILE_BYTES {
@@ -47,6 +54,10 @@ pub(super) fn decode(reader: impl Read) -> io::Result<RgbaImage> {
         return Err(io::Error::other("SVG 没有可渲染的静态路径或图形"));
     }
     check_layers(tree.root(), 0)?;
+    Ok(tree)
+}
+
+fn rasterize(tree: &usvg::Tree) -> io::Result<RgbaImage> {
     let (w, h) = (tree.size().width(), tree.size().height());
     let scale = (WIDTH as f32 / w).min(HEIGHT as f32 / h);
     if w > MAX_EDGE || h > MAX_EDGE || !scale.is_finite() || scale <= 0. {
@@ -57,13 +68,81 @@ pub(super) fn decode(reader: impl Read) -> io::Result<RgbaImage> {
     let mut raster =
         tiny_skia::Pixmap::new(rw, rh).ok_or_else(|| io::Error::other("无法创建 SVG 图像"))?;
     resvg::render(
-        &tree,
+        tree,
         tiny_skia::Transform::from_scale(scale, scale),
         &mut raster.as_mut(),
     );
     // The existing PNG/GIF compositor receives straight, not premultiplied, alpha.
     RgbaImage::from_raw(rw, rh, raster.take_demultiplied())
         .ok_or_else(|| io::Error::other("无法读取 SVG 像素"))
+}
+
+/// Store normalized vector geometry only. The graphics tree contains no editor
+/// metadata; its remaining user-supplied IDs are replaced along with local references.
+pub(super) fn portable(reader: impl Read) -> io::Result<Vec<u8>> {
+    let tree = static_tree(reader)?;
+    let before = rasterize(&tree)?;
+    let text = tree.to_string(&usvg::WriteOptions {
+        indent: usvg::Indent::None,
+        ..Default::default()
+    });
+    if text.len() as u64 > FILE_BYTES {
+        return Err(io::Error::other("净化后的 SVG 超过 512 KiB，请先简化素材"));
+    }
+
+    // Positions refer to writer output, not the raw source. Replace only whole
+    // XML attribute values, leaving geometry and presentation untouched.
+    let doc = Document::parse(&text).map_err(io::Error::other)?;
+    let mut ids = BTreeMap::new();
+    for id in doc.descendants().filter_map(|node| node.attribute("id")) {
+        let next = ids.len() + 1;
+        ids.entry(id).or_insert_with(|| format!("v{next}"));
+    }
+    let local = |id: &str| {
+        ids.get(id)
+            .ok_or_else(|| io::Error::other("净化后的 SVG 有无法重命名的内部引用"))
+    };
+    let mut edits = Vec::new();
+    for node in doc.descendants().filter(|node| node.is_element()) {
+        for attr in node.attributes() {
+            let value = attr.value();
+            let replacement = match attr.name() {
+                "id" => Some(local(value)?.clone()),
+                "fill" | "stroke" if value.starts_with("url(") => {
+                    let id = value
+                        .strip_prefix("url(#")
+                        .and_then(|v| v.strip_suffix(')'))
+                        .ok_or_else(|| io::Error::other("净化后的 SVG 有无法重命名的内部引用"))?;
+                    Some(format!("url(#{})", local(id)?))
+                }
+                "href" => {
+                    let id = value
+                        .strip_prefix('#')
+                        .ok_or_else(|| io::Error::other("净化后的 SVG 有无法重命名的内部引用"))?;
+                    Some(format!("#{}", local(id)?))
+                }
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                edits.push((attr.range_value(), replacement));
+            }
+        }
+    }
+    drop(doc);
+    edits.sort_unstable_by_key(|(range, _)| range.start);
+    let mut portable = text;
+    for (range, replacement) in edits.into_iter().rev() {
+        portable.replace_range(range, &replacement);
+    }
+
+    // If serialization cannot faithfully represent this ordinary drawing in
+    // our supported static subset, don't offer a downgraded/silent export.
+    if decode(portable.as_bytes())? != before {
+        return Err(io::Error::other(
+            "净化后的 SVG 不能保持原画面，请先简化 SVG 再打包",
+        ));
+    }
+    Ok(portable.into_bytes())
 }
 
 fn validate(doc: &Document<'_>) -> io::Result<()> {
@@ -187,6 +266,27 @@ mod tests {
         let green = picture.get_pixel(660, 180).0;
         assert!(blue[2] > blue[1] && green[1] > green[2]);
         assert_eq!((blue[3], green[3]), (255, 255));
+    }
+
+    #[test]
+    fn portable_svg_retains_vector_geometry_gradient_and_alpha_without_author_names() {
+        let original = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+          <title>fixture-author-title</title><desc>fixture-original-description</desc>
+          <metadata>fixture-private-metadata</metadata>
+          <!-- fixture-private-comment -->
+          <defs><linearGradient id="author-gradient"><stop stop-color="#f04020"/>
+            <stop offset="1" stop-color="#3050d0"/></linearGradient></defs>
+          <path id="author-path" d="M0 0H8V8H0Z" fill="url(#author-gradient)" fill-opacity=".5"/>
+        </svg>"##;
+        let safe = portable(original.as_slice()).unwrap();
+        let text = std::str::from_utf8(&safe).unwrap();
+        assert!(text.contains("<linearGradient") && text.contains("<path"));
+        assert!(!text.contains("fixture-") && !text.contains("author-"));
+        assert_eq!(
+            decode(original.as_slice()).unwrap(),
+            decode(safe.as_slice()).unwrap()
+        );
+        assert_eq!(portable(safe.as_slice()).unwrap(), safe);
     }
 
     #[test]

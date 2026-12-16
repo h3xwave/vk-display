@@ -466,7 +466,10 @@ mod tests {
         for extension in ["json", "vktheme"] {
             let path = dir.join(format!("legacy-compatible.{extension}"));
             let preset = Preset::capture("兼容主题".into(), &app.draft);
-            app.start_theme_file(Action::Export(path.clone(), Box::new(preset)), &ctx);
+            app.start_theme_file(
+                Action::Export(path.clone(), Box::new(preset), Vec::new()),
+                &ctx,
+            );
             let start = Instant::now();
             while app.theme_io.busy() {
                 assert!(start.elapsed() < TIMEOUT);

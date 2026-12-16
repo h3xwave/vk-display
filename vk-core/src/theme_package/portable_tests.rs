@@ -1,0 +1,314 @@
+use super::*;
+use crate::{
+    WIDTH,
+    config::{Card, CardPlacement, Config, Effect, Metric, random_id},
+    image_card::{ImageCard, TemperatureSwap},
+    monitor::{Reading, Renderer},
+};
+use std::path::PathBuf;
+
+const MAIN: [u8; 4] = [240, 20, 60, 255];
+const BACKUP: [u8; 4] = [0, 211, 22, 255];
+const SECOND: [u8; 4] = [22, 74, 235, 255];
+
+fn profile_pair() -> (PathBuf, PathBuf, PathBuf) {
+    let parent = std::env::temp_dir().join(format!("vk-theme-graphics-{}", random_id().unwrap()));
+    let source = parent.join("sender-directory");
+    let clean = parent.join("clean-config");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&clean).unwrap();
+    (parent, source, clean)
+}
+
+fn picture(path: &str, x: u16) -> Card {
+    Card {
+        image: Some(ImageCard {
+            path: path.into(),
+            ..Default::default()
+        }),
+        placement: Some(CardPlacement {
+            x,
+            y: 60,
+            width: 160,
+            height: 100,
+        }),
+        ..Card::metric(Metric::Image)
+    }
+}
+
+fn png(path: &Path, color: [u8; 4]) {
+    image::RgbaImage::from_pixel(4, 2, image::Rgba(color))
+        .save(path)
+        .unwrap();
+}
+
+fn template(cards: Vec<Card>) -> Config {
+    let mut cfg = Config {
+        cards,
+        ..Default::default()
+    };
+    cfg.background.effect = Effect::Off;
+    cfg.background.dim = 0;
+    cfg.background.solid = Some([8, 11, 13]);
+    cfg
+}
+
+fn pixels(cfg: &Config, root: &Path, r: &Reading) -> ([u8; 4], [u8; 4]) {
+    let mut renderer = Renderer::new();
+    let out = renderer.render(cfg, r, root, 0).as_chunks::<4>().0;
+    (out[110 * WIDTH + 130], out[110 * WIDTH + 410])
+}
+
+fn expected_private(bytes: &[u8], words: &[&str]) {
+    for word in words {
+        assert!(
+            !bytes
+                .windows(word.len())
+                .any(|chunk| chunk == word.as_bytes()),
+            "{word}"
+        );
+    }
+}
+
+#[test]
+fn only_marked_primary_png_roundtrips_on_clean_profile_not_spare_or_rule() {
+    let (parent, source, clean) = profile_pair();
+    let source_main = source.join("source-primary-name.png");
+    png(&source_main, MAIN);
+    // An ordinary PNG Author text chunk: valid on input but not in the package.
+    let mut data = fs::read(&source_main).unwrap();
+    let chunk = b"\x00\x00\x00!tEXtAuthor\x00fixture-author-never-share\x1f\xd1\xb4Z";
+    data.splice(33..33, chunk.iter().copied());
+    fs::write(&source_main, data).unwrap();
+    png(&source.join("source-backup-name.png"), BACKUP);
+    png(&source.join("source-second-name.png"), SECOND);
+    png(&source.join("source-wall-name.png"), [8, 11, 13, 255]);
+    let mut cfg = template(vec![
+        picture("source-primary-name.png", 50),
+        picture("source-second-name.png", 330),
+        Card {
+            text_template: "T #{ext.secret} · #{cpu_temp}".into(),
+            placement: Some(CardPlacement {
+                x: 640,
+                y: 60,
+                width: 230,
+                height: 100,
+            }),
+            ..Card::metric(Metric::Text)
+        },
+        Card {
+            disk_letter: Some('R'),
+            placement: Some(CardPlacement {
+                x: 640,
+                y: 200,
+                width: 230,
+                height: 100,
+            }),
+            ..Card::metric(Metric::Disk)
+        },
+    ]);
+    cfg.background.path = "source-wall-name.png".into();
+    cfg.cards[0].image.as_mut().unwrap().temperature_swap = Some(TemperatureSwap {
+        threshold_c: 80,
+        alternate_path: "source-backup-name.png".into(),
+        ..Default::default()
+    });
+    let hot = Reading {
+        cpu_temp: Some(95),
+        ..Default::default()
+    };
+    assert_eq!(pixels(&cfg, &source, &hot), (BACKUP, SECOND));
+
+    let preset = Preset::capture("Local artwork".into(), &cfg);
+    let default_v1 = parent.join("default.vktheme");
+    let also_v1 = parent.join("empty-selection.vktheme");
+    export(&default_v1, &source, preset.clone()).unwrap();
+    export_with_components(&also_v1, &source, preset.clone(), &[]).unwrap();
+    assert_eq!(fs::read(default_v1).unwrap(), fs::read(also_v1).unwrap());
+
+    let package = parent.join("selected.vktheme");
+    export_with_components(&package, &source, preset, &[0]).unwrap();
+    let encoded = fs::read(&package).unwrap();
+    assert_eq!(&encoded[..8], &portable::MAGIC);
+    expected_private(
+        &encoded,
+        &[
+            "sender-directory",
+            "source-primary-name.png",
+            "source-backup-name.png",
+            "source-second-name.png",
+            "source-wall-name.png",
+            "fixture-author-never-share",
+            "ext.secret",
+            "temperature_swap",
+            "disk_letter",
+        ],
+    );
+    fs::remove_dir_all(&source).unwrap();
+
+    let (theme, pending) = import(&package).unwrap().prepare(&clean).unwrap();
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    for (index, card) in theme.cards.iter().take(2).enumerate() {
+        let image = card.image.as_ref().unwrap();
+        assert_eq!(image.path.starts_with("vk-theme-art-"), index == 0);
+        assert!(image.temperature_swap.is_none());
+    }
+    let saved = pending.unwrap().save().unwrap();
+    saved.keep();
+    let mut receiver = Config::default();
+    theme.apply(&mut receiver);
+    let expected = pixels(&receiver, &clean, &hot);
+    assert_eq!(expected.0, MAIN);
+    assert_ne!(expected.1, SECOND);
+    assert!(!receiver.cards[2].text_template.contains("ext.secret"));
+    assert_eq!(receiver.cards[3].disk_letter, None);
+    #[cfg(windows)]
+    {
+        let before = fs::read(clean.join(&receiver.cards[0].image.as_ref().unwrap().path)).unwrap();
+        let (again, held) = import(&package).unwrap().prepare(&clean).unwrap();
+        assert_eq!(again, theme);
+        // Cancelling after the save phase must only release the reuse leases.
+        drop(held.unwrap().save().unwrap());
+        let (again, held) = import(&package).unwrap().prepare(&clean).unwrap();
+        assert_eq!(again, theme);
+        held.unwrap().save().unwrap().keep();
+        assert_eq!(
+            fs::read(clean.join(&receiver.cards[0].image.as_ref().unwrap().path)).unwrap(),
+            before,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(matches!(
+            import(&package).unwrap().prepare(&clean),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(pixels(&receiver, &clean, &hot), expected);
+    }
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 2);
+    assert!(clean.join(&receiver.background.path).is_file());
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn ordinary_late_collision_or_cancellation_leaves_no_partial_theme_assets() {
+    let (parent, source, clean) = profile_pair();
+    png(&source.join("one.png"), MAIN);
+    png(&source.join("two.png"), SECOND);
+    let cfg = template(vec![picture("one.png", 50), picture("two.png", 330)]);
+    let preset = Preset::capture("Two pictures".into(), &cfg);
+    let package = parent.join("two.vktheme");
+    export_with_components(&package, &source, preset, &[0, 1]).unwrap();
+    let (layout, assets) = import(&package).unwrap().prepare(&clean).unwrap();
+    let dest = |n: usize| clean.join(&layout.cards[n].image.as_ref().unwrap().path);
+    fs::write(dest(1), b"an ordinary file from another save").unwrap();
+    assert!(assets.unwrap().save().is_err());
+    assert!(!dest(0).exists());
+    assert_eq!(
+        fs::read(dest(1)).unwrap(),
+        b"an ordinary file from another save"
+    );
+
+    fs::remove_file(dest(1)).unwrap();
+    let (_, assets) = import(&package).unwrap().prepare(&clean).unwrap();
+    let staged = assets.unwrap().save().unwrap();
+    assert!(dest(0).is_file() && dest(1).is_file());
+    drop(staged);
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn invalid_selected_file_and_incomplete_package_do_not_create_a_partial_output() {
+    let (parent, source, clean) = profile_pair();
+    png(&source.join("fine.png"), MAIN);
+    fs::write(source.join("damaged.png"), b"ordinary damaged PNG").unwrap();
+    let make = |second| {
+        Preset::capture(
+            "Pictures".into(),
+            &template(vec![picture("fine.png", 50), picture(second, 330)]),
+        )
+    };
+    let path = parent.join("invalid.vktheme");
+    assert!(export_with_components(&path, &source, make("damaged.png"), &[0, 1]).is_err());
+    assert!(export_with_components(&path, &source, make("not-a-static.gif"), &[1]).is_err());
+    let animation = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x08acTL\x00\x00\x00\x02\x00\x00\x00\x00\xf3\x8d\x93p\x00\x00\x00\x1afcTL\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05\x00\x00Q#w\xed\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x1afcTL\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05\x00\x00\xcaP\x9d9\x00\x00\x00\x10fdAT\x00\x00\x00\x02x\x9cc`\xf8\xcf\x00\x00\x02\x02\x01\x00\x1b?\xae`\x00\x00\x00\x00IEND\xaeB`\x82";
+    fs::write(source.join("animated.png"), animation).unwrap();
+    let error = export_with_components(&path, &source, make("animated.png"), &[1]).unwrap_err();
+    assert!(error.to_string().contains("APNG"), "{error}");
+    assert!(!path.exists());
+    export_with_components(&path, &source, make("damaged.png"), &[0]).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.pop();
+    fs::write(&path, bytes).unwrap();
+    assert!(import(&path).is_err());
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn v2_export_write_failure_rolls_back_and_existing_destination_is_not_replaced() {
+    let (parent, _, clean) = profile_pair();
+    let output = clean.join("ordinary.vktheme");
+    let error = portable::commit_export(&output, |file| {
+        file.write_all(b"start of an ordinary package")?;
+        Err(io::Error::other("fixture: writer could not finish"))
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("writer could not finish"));
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+
+    portable::commit_export(&output, |file| file.write_all(b"complete theme file")).unwrap();
+    assert_eq!(fs::read(&output).unwrap(), b"complete theme file");
+    assert!(portable::commit_export(&output, |file| file.write_all(b"another theme")).is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"complete theme file");
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 1);
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_clean_profile_restores_the_selected_vector_as_a_real_svg() {
+    let (parent, source, clean) = profile_pair();
+    fs::write(
+        source.join("sender-outline.svg"),
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+          <title>fixture-author-vector</title>
+          <path id="fixture-vector-layer" fill="red" d="M0 0H8V8H0Z"/>
+        </svg>"#,
+    )
+    .unwrap();
+    let cfg = template(vec![picture("sender-outline.svg", 50)]);
+    let expected = pixels(&cfg, &source, &Reading::default());
+    let pkg = parent.join("vectors.vktheme");
+    export_with_components(
+        &pkg,
+        &source,
+        Preset::capture("Outlines".into(), &cfg),
+        &[0],
+    )
+    .unwrap();
+    expected_private(
+        &fs::read(&pkg).unwrap(),
+        &[
+            "sender-outline.svg",
+            "fixture-author-vector",
+            "fixture-vector-layer",
+        ],
+    );
+    fs::remove_dir_all(source).unwrap();
+    let (restored, asset) = import(&pkg).unwrap().prepare(&clean).unwrap();
+    let name = &restored.cards[0].image.as_ref().unwrap().path;
+    assert!(name.starts_with("vk-theme-art-") && name.ends_with(".svg"));
+    asset.unwrap().save().unwrap().keep();
+    assert!(
+        fs::read_to_string(clean.join(name))
+            .unwrap()
+            .contains("<path")
+    );
+    let mut cfg = Config::default();
+    restored.apply(&mut cfg);
+    assert_eq!(pixels(&cfg, &clean, &Reading::default()), expected);
+    fs::remove_dir_all(parent).unwrap();
+}

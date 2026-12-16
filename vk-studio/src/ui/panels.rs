@@ -510,46 +510,103 @@ impl App {
                     });
             });
         });
-        ui.menu_button("主题文件…", |u| {
-            u.label("导入／导出 .vktheme 或 .json");
-            u.add(
-                egui::TextEdit::singleline(&mut self.theme_path)
-                    .hint_text("本地 .vktheme 或 .json 路径")
-                    .desired_width(282.),
-            );
-            u.small(".vktheme 包含壁纸；.json 只分享布局与视觉设置。都不覆盖已有文件。");
-            if self
-                .draft
-                .cards
-                .iter()
-                .any(|card| card.metric == Metric::Image)
-            {
-                u.small("图片组件仅分享布局和参数，不包含原图或本地路径。");
-            }
-            let ready = !self.theme_io.busy() && !self.theme_path.trim().is_empty();
-            u.horizontal(|u| {
-                if u.add_enabled(ready, egui::Button::new("导入")).clicked() {
-                    let path = std::path::PathBuf::from(self.theme_path.trim());
-                    self.start_theme_file(super::theme_io::Action::Import(path), u.ctx());
+        let mut menu_open = false;
+        egui::Popup::menu(&ui.button("主题文件…"))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|u| {
+                menu_open = true;
+                u.label("导入／导出 .vktheme 或 .json");
+                u.add(
+                    egui::TextEdit::singleline(&mut self.theme_path)
+                        .hint_text("本地 .vktheme 或 .json 路径")
+                        .desired_width(282.),
+                );
+                u.small(".vktheme 包含壁纸；.json 只分享布局与视觉设置。都不覆盖已有文件。");
+                let package = vk_core::theme_package::is_package(std::path::Path::new(
+                    self.theme_path.trim(),
+                ));
+                let chosen = &mut self.theme_io.selected_images;
+                if package {
+                    let candidates: Vec<_> = self
+                        .draft
+                        .cards
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, card)| card.metric == Metric::Image)
+                        .filter_map(|(index, card)| {
+                            card.image
+                                .as_ref()
+                                .filter(|image| image.can_pack_main_image())
+                                .map(|image| (index, image.path.clone()))
+                        })
+                        .collect();
+                    chosen.retain(|item| candidates.contains(item));
+                    if !candidates.is_empty() {
+                        u.small(
+                            "可勾选静态组件的可见图案。未勾选时仍为 V1，只有壁纸，没有组件素材。",
+                        );
+                        egui::ScrollArea::vertical().max_height(125.).show(u, |u| {
+                            for item in candidates {
+                                let filename = std::path::Path::new(&item.1)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("静态图片");
+                                let mut enabled = chosen.contains(&item);
+                                if u.checkbox(
+                                    &mut enabled,
+                                    format!("打包组件 {:02} · {filename}", item.0 + 1),
+                                )
+                                .changed()
+                                {
+                                    if enabled {
+                                        chosen.push(item);
+                                    } else {
+                                        chosen.retain(|choice| choice != &item);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                } else {
+                    chosen.clear();
+                }
+                if self.theme_io.can_cancel_import() && u.button("取消导入").clicked() {
+                    self.theme_io.cancel_import();
                     u.close();
                 }
-                if u.add_enabled(ready, egui::Button::new("导出当前主题"))
-                    .clicked()
-                {
-                    let name = self
-                        .selected_theme
-                        .clone()
-                        .unwrap_or_else(|| "分享主题".to_owned());
-                    let preset = Preset::capture(name, &self.draft);
-                    let path = std::path::PathBuf::from(self.theme_path.trim());
-                    self.start_theme_file(
-                        super::theme_io::Action::Export(path, Box::new(preset)),
-                        u.ctx(),
-                    );
-                    u.close();
-                }
+                let ready = !self.theme_io.busy() && !self.theme_path.trim().is_empty();
+                u.horizontal(|u| {
+                    if u.add_enabled(ready, egui::Button::new("导入")).clicked() {
+                        let path = std::path::PathBuf::from(self.theme_path.trim());
+                        self.start_theme_file(super::theme_io::Action::Import(path), u.ctx());
+                        u.close();
+                    }
+                    if u.add_enabled(ready, egui::Button::new("导出当前主题"))
+                        .clicked()
+                    {
+                        let name = self
+                            .selected_theme
+                            .clone()
+                            .unwrap_or_else(|| "分享主题".to_owned());
+                        let preset = Preset::capture(name, &self.draft);
+                        let path = std::path::PathBuf::from(self.theme_path.trim());
+                        let mut selected: Vec<_> =
+                            std::mem::take(&mut self.theme_io.selected_images)
+                                .into_iter()
+                                .map(|(index, _)| index)
+                                .collect();
+                        selected.sort_unstable();
+                        self.start_theme_file(
+                            super::theme_io::Action::Export(path, Box::new(preset), selected),
+                            u.ctx(),
+                        );
+                        u.close();
+                    }
+                });
             });
-        });
+        if !menu_open {
+            self.theme_io.selected_images.clear();
+        }
     }
     pub(super) fn themes(&mut self, ui: &mut egui::Ui, paint: Paint) {
         self.dual_fan_theme(ui, paint);

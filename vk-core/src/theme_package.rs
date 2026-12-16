@@ -1,15 +1,19 @@
-//! V1: an 8-byte magic, u32 little-endian JSON length, UTF-8 portable preset,
-//! then one optional PNG. There are no filenames or archive entries to extract.
+//! Versioned portable layouts with optional static graphics, never archive paths.
+mod assets;
+mod portable;
+#[cfg(test)]
+mod portable_tests;
 use crate::{
     config::Preset,
     monitor::{load_wallpaper, wallpaper_limits},
     theme_file::{local_theme_path, strip_local_bindings, strip_local_paths, verify_portable},
 };
+pub use assets::{Asset, SavedAsset};
 use image::{ImageEncoder, ImageFormat, ImageReader, codecs::png::PngEncoder};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Cursor, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 const MAGIC: [u8; 8] = *b"VKTHEME1";
@@ -44,6 +48,40 @@ pub fn export(path: &Path, root: &Path, mut theme: Preset) -> io::Result<()> {
         file.write_all(&(json.len() as u32).to_le_bytes())?;
         file.write_all(&json)?;
         file.write_all(&png)
+    })
+}
+
+/// V2 is opt-in for a snapshot's selected static primary picture cards.
+/// An empty selection deliberately produces the exact V1 format.
+pub fn export_with_components(
+    path: &Path,
+    root: &Path,
+    mut theme: Preset,
+    selected: &[usize],
+) -> io::Result<()> {
+    if selected.is_empty() {
+        return export(path, root, theme);
+    }
+    local_theme_path(path, "vktheme")?;
+    let sources = theme.clone();
+    let wallpaper = strip_local_paths(&mut theme);
+    portable::strip_hardware(&mut theme);
+    verify_portable(&theme)?;
+    let json = serde_json::to_vec(&theme).map_err(io::Error::other)?;
+    if json.len() > MAX_LAYOUT {
+        return Err(invalid("主题配置超过 64 KiB"));
+    }
+    let artwork = portable::collect(root, &sources, selected)?;
+    let png = if wallpaper.is_empty() {
+        Vec::new()
+    } else {
+        encode_png(&load_wallpaper(&wallpaper, root)?, MAX_IMAGE)?
+    };
+    portable::commit_export(path, |file| {
+        file.write_all(&portable::MAGIC)?;
+        file.write_all(&(json.len() as u32).to_le_bytes())?;
+        file.write_all(&json)?;
+        portable::write(file, &png, &artwork)
     })
 }
 
@@ -94,6 +132,7 @@ impl Write for BoundedImage {
 pub struct Package {
     theme: Preset,
     png: Vec<u8>,
+    artwork: Vec<portable::Artwork>,
 }
 
 pub fn import(path: &Path) -> io::Result<Package> {
@@ -104,7 +143,8 @@ pub fn import(path: &Path) -> io::Result<Package> {
     let mut file = File::open(path)?;
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
-    if magic != MAGIC {
+    let v2 = magic == portable::MAGIC;
+    if magic != MAGIC && !v2 {
         return Err(invalid("不支持这个主题包格式或版本"));
     }
     let mut layout_size = [0; 4];
@@ -118,91 +158,63 @@ pub fn import(path: &Path) -> io::Result<Package> {
     let mut theme: Preset = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     verify_portable(&theme)?;
     strip_local_bindings(&mut theme);
-    let mut png = Vec::new();
-    file.take((MAX_IMAGE + 1) as u64).read_to_end(&mut png)?;
-    if png.len() > MAX_IMAGE {
-        return Err(invalid("主题背景超过 32 MiB"));
-    }
+    let (mut png, artwork) = if v2 {
+        portable::strip_hardware(&mut theme);
+        portable::read(file, &theme)?
+    } else {
+        let mut png = Vec::new();
+        file.take((MAX_IMAGE + 1) as u64).read_to_end(&mut png)?;
+        if png.len() > MAX_IMAGE {
+            return Err(invalid("主题背景超过 32 MiB"));
+        }
+        (png, Vec::new())
+    };
     if !png.is_empty() {
         if theme.visual.is_none() {
             return Err(invalid("主题包带有背景，但缺少视觉配置"));
         }
         let mut reader = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
         reader.limits(wallpaper_limits());
-        reader.decode().map_err(io::Error::other)?;
+        let pixels = reader.decode().map_err(io::Error::other)?;
+        if v2 {
+            png = encode_png(&pixels, MAX_IMAGE)?;
+        }
     }
-    Ok(Package { theme, png })
+    Ok(Package {
+        theme,
+        png,
+        artwork,
+    })
 }
 
-/// An import proposes a fresh relative asset filename; validation of the draft
-/// can finish before the caller commits the only filesystem write.
+/// Prepare every local filename and validate collisions before the caller
+/// commits any writes. The V1 wallpaper keeps its original filename scheme.
 impl Package {
     pub fn prepare(self, root: &Path) -> io::Result<(Preset, Option<Asset>)> {
-        let (mut preset, png) = (self.theme, self.png);
-        let asset = if png.is_empty() {
-            None
-        } else {
-            // The fingerprint is only a lookup key. Byte equality, not the
-            // hash, decides whether an existing file is safe to reuse.
-            let fingerprint = png.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x00000100000001b3)
-            });
-            let name = format!("vk-theme-{fingerprint:016x}.png");
-            let path = root.join(&name);
-            let reuse = match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_file() && meta.len() == png.len() as u64 => {
-                    let mut bytes = Vec::new();
-                    File::open(&path)?
-                        .take((png.len() + 1) as u64)
-                        .read_to_end(&mut bytes)?;
-                    if bytes != png {
-                        return Err(invalid("同名本地壁纸内容不匹配，未覆盖原文件"));
-                    }
-                    true
-                }
-                Ok(_) => return Err(invalid("同名本地壁纸不是匹配的普通文件，未覆盖")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
+        let Self {
+            theme: mut preset,
+            png,
+            artwork,
+        } = self;
+        let workspace = !artwork.is_empty();
+        let mut assets = Asset::default();
+        if !png.is_empty() {
             preset
                 .visual
                 .as_mut()
                 .expect("visual validated during import")
                 .background
-                .path = name;
-            (!reuse).then_some(Asset { path, png })
-        };
-        Ok((preset, asset))
-    }
-}
-
-pub struct Asset {
-    path: PathBuf,
-    png: Vec<u8>,
-}
-
-impl Asset {
-    pub fn save(self) -> io::Result<SavedAsset> {
-        write_new(&self.path, |file| file.write_all(&self.png))?;
-        Ok(SavedAsset(Some(self.path)))
-    }
-}
-
-/// A successfully written file belongs to the import until the preset is
-/// accepted. Dropping an abandoned import removes only that newly created file.
-pub struct SavedAsset(Option<PathBuf>);
-
-impl SavedAsset {
-    pub fn keep(mut self) {
-        self.0.take();
-    }
-}
-
-impl Drop for SavedAsset {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
+                .path = assets.plan_file(root, "", "png", png, workspace)?;
         }
+        for asset in artwork {
+            let path = assets.plan_file(root, "art-", asset.extension(), asset.bytes, true)?;
+            preset.cards[asset.card]
+                .image
+                .as_mut()
+                .expect("card validated during import")
+                .path = path;
+        }
+        Ok((preset, assets.pending()))
     }
 }
 

@@ -596,6 +596,88 @@ mod tests {
     }
 
     #[test]
+    fn theme_menu_shares_only_checked_static_picture_and_can_cancel_packaged_import() {
+        use vk_core::image_card::ImageCard;
+
+        let (mut app, ctx, _) = studio();
+        let root = app.path.parent().unwrap().to_owned();
+        let source = root.join("source");
+        let receiver = root.join("receiver");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&receiver).unwrap();
+        let pixels = image::RgbaImage::from_pixel(10, 4, image::Rgba([190, 27, 84, 143]));
+        pixels.save(source.join("selected.png")).unwrap();
+        pixels.save(source.join("unselected.png")).unwrap();
+        app.path = source.join("studio.toml");
+        let mut st = state("component-package", 12);
+        st.config.cards = ["selected.png", "unselected.png"]
+            .map(|path| Card {
+                image: Some(ImageCard {
+                    path: path.into(),
+                    ..Default::default()
+                }),
+                ..Card::metric(Metric::Image)
+            })
+            .to_vec();
+        app.apply_status(st);
+
+        let settle = |app: &mut App| {
+            let start = Instant::now();
+            while app.theme_io.busy() {
+                draw(app, &ctx, DESKTOP, vec![]);
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let package = root.join("artwork.vktheme");
+        app.theme_path = package.to_str().unwrap().to_owned();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        assert!(
+            app.theme_io.selected_images.is_empty(),
+            "V1 is still the default"
+        );
+        click(&mut app, &ctx, DESKTOP, "打包组件 01 · selected.png");
+        assert_eq!(
+            app.theme_io.selected_images,
+            vec![(0, "selected.png".into())]
+        );
+        click(&mut app, &ctx, DESKTOP, "导出当前主题");
+        settle(&mut app);
+        assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+        assert!(app.theme_io.selected_images.is_empty());
+        std::fs::remove_dir_all(source).unwrap();
+
+        app.path = receiver.join("studio.toml");
+        app.draft.presets.clear();
+        let previous = app.draft.clone();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导入");
+        app.theme_io.cancel_import();
+        settle(&mut app);
+        assert_eq!(app.theme_notice.as_deref(), Some("已取消主题导入。"));
+        assert_eq!(app.draft, previous);
+        assert_eq!(std::fs::read_dir(&receiver).unwrap().count(), 0);
+
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导入");
+        settle(&mut app);
+        let restored = app.draft.presets.last().unwrap();
+        let path = &restored.cards[0].image.as_ref().unwrap().path;
+        assert!(path.starts_with("vk-theme-art-"));
+        assert_eq!(
+            image::open(receiver.join(path)).unwrap().into_rgba8(),
+            pixels
+        );
+        assert!(restored.cards[1].image.as_ref().unwrap().path.is_empty());
+        assert_eq!(std::fs::read_dir(&receiver).unwrap().count(), 1);
+        assert_eq!(
+            app.draft.cards, previous.cards,
+            "import adds a preset, not an automatic apply"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn theme_menu_reimport_finds_high_suffix_after_earlier_copies_are_deleted() {
         let (mut app, ctx, _) = studio();
         let root = app.path.parent().unwrap().to_owned();

@@ -5,6 +5,8 @@
 mod windows;
 #[cfg(windows)]
 pub use windows::AnchoredFile;
+#[cfg(windows)]
+pub(crate) use windows::StagedFile;
 
 #[cfg(not(windows))]
 mod unsupported {
