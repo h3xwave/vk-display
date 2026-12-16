@@ -262,6 +262,76 @@ fn partial_registration_does_not_hide_the_working_counter_and_owns_one_close() {
 }
 
 #[test]
+fn a_missing_direction_retries_without_interrupting_the_other_and_primes_independently() {
+    for (missing, working, partial) in [
+        (Direction::Read, Direction::Write, rates(None, Some(20.))),
+        (Direction::Write, Direction::Read, rates(Some(10.), None)),
+    ] {
+        let pdh = FakePdh::default();
+        pdh.0.borrow_mut().register[missing.index()] = false;
+        let mut sampler = Sampler::new(pdh.clone(), GAP);
+        let start = Instant::now();
+        let retry = start + MISSING_COUNTER_RETRY_INTERVAL;
+        let recovered = retry + MISSING_COUNTER_RETRY_INTERVAL;
+
+        assert_eq!(sampler.sample_at(start), rates(None, None));
+        assert_eq!(sampler.sample_at(start + MIN_SAMPLE_INTERVAL), partial);
+        assert_eq!(sampler.sample_at(retry), partial); // Registration still fails here.
+        pdh.0.borrow_mut().register[missing.index()] = true;
+        assert_eq!(sampler.sample_at(retry + MIN_SAMPLE_INTERVAL), partial);
+
+        let before = pdh.0.borrow().attempts.len();
+        assert_eq!(sampler.sample_at(recovered), partial); // New counter is only priming.
+        assert_eq!(
+            pdh.0.borrow().attempts[before..],
+            [
+                Call::Add(1, missing),
+                Call::Collect(1),
+                Call::Format(1, working)
+            ],
+        );
+        assert_eq!(
+            sampler.sample_at(recovered + MIN_SAMPLE_INTERVAL),
+            rates(Some(10.), Some(20.)),
+        );
+        drop(sampler);
+        let state = pdh.0.borrow();
+        assert_eq!(
+            state
+                .attempts
+                .iter()
+                .filter(|call| **call == Call::Add(1, missing))
+                .count(),
+            3,
+        );
+        assert_eq!(
+            state
+                .attempts
+                .iter()
+                .filter(|call| **call == Call::Add(1, working))
+                .count(),
+            1,
+        );
+        assert_eq!(
+            state
+                .attempts
+                .iter()
+                .filter(|call| **call == Call::Open)
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .attempts
+                .iter()
+                .filter(|call| matches!(call, Call::Close(_)))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn failed_query_setup_drops_the_opened_handle_exactly_once() {
     let pdh = FakePdh::default();
     let start = Instant::now();

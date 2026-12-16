@@ -40,27 +40,58 @@ trait PdhApi: Clone {
     fn close(&self, query: Self::Query);
 }
 
+struct Counter<H> {
+    handle: H,
+    primed: bool,
+}
+impl<H> Counter<H> {
+    fn new(handle: H) -> Self {
+        Self {
+            handle,
+            primed: false,
+        }
+    }
+}
+
+const MISSING_COUNTER_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
 struct Query<P: PdhApi> {
     pdh: P,
     handle: P::Query,
-    read: Option<P::Counter>,
-    write: Option<P::Counter>,
-    primed: bool,
+    read: Option<Counter<P::Counter>>,
+    write: Option<Counter<P::Counter>>,
+    retry_missing_at: Instant,
 }
 
 impl<P: PdhApi> Query<P> {
-    fn open(pdh: P) -> Option<Self> {
+    fn open(pdh: P, now: Instant) -> Option<Self> {
         let handle = pdh.open()?;
         let mut query = Self {
             pdh,
             handle,
             read: None,
             write: None,
-            primed: false,
+            retry_missing_at: now,
         };
-        query.read = query.pdh.add(handle, Direction::Read);
-        query.write = query.pdh.add(handle, Direction::Write);
+        query.register_missing(now);
         (query.read.is_some() || query.write.is_some()).then_some(query)
+    }
+
+    fn register_missing(&mut self, now: Instant) {
+        if now < self.retry_missing_at || (self.read.is_some() && self.write.is_some()) {
+            return;
+        }
+        // An unavailable direction must not restart a healthy counter or lose its baseline.
+        if self.read.is_none() {
+            self.read = self.pdh.add(self.handle, Direction::Read).map(Counter::new);
+        }
+        if self.write.is_none() {
+            self.write = self
+                .pdh
+                .add(self.handle, Direction::Write)
+                .map(Counter::new);
+        }
+        self.retry_missing_at = now + MISSING_COUNTER_RETRY_INTERVAL;
     }
 }
 
@@ -108,28 +139,30 @@ impl<P: PdhApi> Sampler<P> {
         // Early calls above don't move it and can never postpone a real collection.
         self.last_attempt = Some(now);
         if self.query.is_none() {
-            self.query = Query::open(self.pdh.clone());
+            self.query = Query::open(self.pdh.clone(), now);
         }
         let Some(query) = &mut self.query else {
             return DiskIoRates::default();
         };
+        query.register_missing(now);
         if !query.pdh.collect(query.handle) {
             self.query = None;
             return DiskIoRates::default();
         }
-        if !query.primed {
-            // PhysicalDisk byte rates require two raw collections per query.
-            query.primed = true;
-            return DiskIoRates::default();
-        }
-        let rate = |counter: Option<P::Counter>| {
-            counter
-                .and_then(|handle| query.pdh.formatted(handle))
+        let pdh = &query.pdh;
+        let rate = |counter: &mut Option<Counter<P::Counter>>| {
+            let counter = counter.as_mut()?;
+            // Two collections are needed after a counter joins, even in a live query.
+            if !counter.primed {
+                counter.primed = true;
+                return None;
+            }
+            pdh.formatted(counter.handle)
                 .and_then(valid_bytes_per_second)
         };
         DiskIoRates {
-            read_bytes_per_second: rate(query.read),
-            write_bytes_per_second: rate(query.write),
+            read_bytes_per_second: rate(&mut query.read),
+            write_bytes_per_second: rate(&mut query.write),
         }
     }
 }
