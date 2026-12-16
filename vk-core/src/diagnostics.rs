@@ -242,6 +242,7 @@ mod tests {
             frame_no: 1,
             page_rotation: None,
             app_pages_ready: None,
+            banner_supported: false,
             paused: false,
             black: false,
             session_lock: None,

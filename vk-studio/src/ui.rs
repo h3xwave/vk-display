@@ -1208,6 +1208,7 @@ impl App {
     fn device(&mut self, ui: &mut egui::Ui, paint: Paint) {
         self.page_rotation_settings(ui, paint);
         self.app_page_settings(ui, paint);
+        self.live_banner_test_button(ui, paint);
         ui.horizontal(|u| {
             u.label(RichText::new("一键环境自检").strong());
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
@@ -2775,6 +2776,7 @@ mod tests {
             frame_no: 0,
             page_rotation: None,
             app_pages_ready: None,
+            banner_supported: false,
             paused: false,
             black: false,
             session_lock: None,

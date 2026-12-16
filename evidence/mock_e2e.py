@@ -227,6 +227,54 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert rgb(line_frame, 0, 0) == gradient_colors[1]  # output is rotated 180°
         assert rgb(line_frame, 959, 0) == gradient_colors[0]
 
+        # Exercise the user-facing ctl path and the actual shared output without USB.
+        before_banner = state()
+        baseline_pixel = rgb(line_frame, 560, 315)
+        notify = subprocess.run(
+            [daemon, "ctl", *config_args, "banner", "Local build finished"],
+            check=True, capture_output=True, timeout=5,
+        )
+        receipt = json.loads(notify.stdout.decode("utf-8"))
+        assert receipt["ok"] and receipt["state"] is None and receipt["frame_id"] is None
+        assert b"Local build finished" not in notify.stdout
+
+        def banner_pixel():
+            # Real Studio snapshots are exclusive-create. Each probe gets a new path.
+            with tempfile.TemporaryDirectory(dir=d, prefix="banner-pixel-") as sample:
+                return rgb(snap(Path(sample) / "probe.bmp"), 560, 315)
+
+        def show_banner(text):
+            current = state()
+            return request("show_banner", instance=current["instance"],
+                           base=current["revision"], text=text)["ok"]
+
+        capsule = [18, 28, 47]
+        wait_until(lambda: banner_pixel() == capsule, sleep=.05)
+        assert not request("show_banner", instance=before_banner["instance"],
+                           base=before_banner["revision"] - 1, text="stale request")["ok"]
+        wait_until(lambda: banner_pixel() == baseline_pixel, sleep=.05)
+        assert state()["revision"] == before_banner["revision"]
+
+        assert show_banner("Active during pause")
+        wait_until(lambda: banner_pixel() == capsule, sleep=.05)
+        assert request("pause")["ok"] and not show_banner("paused request")
+        frozen_rgb = snap("banner-frozen.bmp", output=True)  # raw top-down RGB
+        pixel_at = (315 * 960 + 560) * 3
+        assert list(frozen_rgb[pixel_at:pixel_at+3]) == capsule, "pause preserves the actual frozen pixels"
+        assert request("resume")["ok"]
+        wait_until(lambda: banner_pixel() == baseline_pixel, sleep=.05)
+
+        assert show_banner("Active before black")
+        wait_until(lambda: banner_pixel() == capsule, sleep=.05)
+        black = request("black")["state"]
+        wait_until(lambda: state()["frame_no"] > black["frame_no"])
+        assert not show_banner("manual black request")
+        assert not any(snap("banner-manual-black.bmp", output=True))
+        assert request("resume")["ok"]
+        wait_until(lambda: banner_pixel() == baseline_pixel, sleep=.05)
+        assert state()["revision"] == before_banner["revision"]
+        print("local ctl banner affects the live frame, expires without edits, and never replays: PASS")
+
         original = state()
         colored_config = json.loads(json.dumps(config))
         colored_config["display"]["color"] = {"contrast_pct": 75, "gamma_pct": 150}
@@ -263,6 +311,9 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         # Enabling the policy without reliable evidence must not expose a frame.
         assert state()["session_lock"]["state"] == "unknown"
         assert not state()["session_lock"]["blanked"]
+        night_baseline = rgb(night, 560, 315)
+        assert show_banner("Active before unknown lock policy")
+        wait_until(lambda: banner_pixel() != night_baseline, sleep=.05)
         lock_config = json.loads(json.dumps(colored_config))
         lock_config["display"]["blank_on_lock"] = True
         original = state()
@@ -272,16 +323,21 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         wait_until(lambda: state()["session_lock"]["blanked"])
         assert state()["session_lock"]["state"] == "unknown"
         assert not any(snap("session-state-unknown.bmp", output=True))
+        assert not show_banner("unconfirmed session request")
         pending_frame = state()["frame_no"]
         signal_session(False)
         wait_until(lambda: state()["frame_no"] > pending_frame)
         assert rgb(snap("session-state-confirmed.bmp"), 0, 0) == [100, 78, 53]
+        assert banner_pixel() == night_baseline, "pending unknown-session banner must not replay"
+        assert show_banner("Active before confirmed lock")
+        wait_until(lambda: banner_pixel() != night_baseline, sleep=.05)
         saved_lock_config = cfg.read_bytes()
         saved_lock_revision = state()["revision"]
         prior_frame = state()["frame_no"]
         signal_session(True)
         wait_until(lambda: state()["frame_no"] > prior_frame)
         assert not any(snap("session-lock.bmp", output=True))
+        assert not show_banner("locked session request")
         automatic_frame = state()["frame_no"]
         assert not state()["black"] and not state()["paused"]
         time.sleep(.25)
@@ -289,6 +345,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         signal_session(False)
         wait_until(lambda: state()["frame_no"] > automatic_frame)
         assert rgb(snap("session-unlocked.bmp"), 0, 0) == [100, 78, 53]
+        assert banner_pixel() == night_baseline, "locked banner must not replay"
         assert cfg.read_bytes() == saved_lock_config and state()["revision"] == saved_lock_revision
 
         assert request("pause")["state"]["paused"]

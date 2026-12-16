@@ -1,6 +1,7 @@
 #[cfg(windows)]
 use crate::desktop::is_fullscreen;
 use crate::{
+    live_banner::{LiveBanner, authorized_text},
     page_rotation::Rotation,
     sensor_extrema::RunExtrema,
     sensors::{Basic, DisplaySmoothing, HealthSampler, set_demo_media},
@@ -462,6 +463,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     #[cfg(windows)]
     let mut media_due = Instant::now();
     let mut renderer = Renderer::new();
+    let mut banner = LiveBanner::default();
     let mut output_color = crate::output_color::OutputColor::default();
     let mut frame = vec![0; RGBA_BYTES];
     let mut previous = vec![0; RGBA_BYTES];
@@ -474,7 +476,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut session_blank = SessionBlank::new(opts.demo);
     let session_lock_supported = (cfg!(windows) && !opts.boot_profile) || opts.demo;
     let lock_enabled = |config: &Config| session_lock_supported && config.display.blank_on_lock;
-    let json_stopped = |config: &Config, lock: &SessionBlank, paused, black| {
+    let output_stopped = |config: &Config, lock: &SessionBlank, paused, black| {
         paused || black || lock.masks_output(lock_enabled(config))
     };
     let mut frozen = None::<Vec<u8>>;
@@ -538,6 +540,9 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         updated |=
                             local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                         json_output_dirty = true;
+                        // A lock followed by unlock in the same drain still
+                        // cancels any live text; it is never replayed.
+                        controls_changed |= banner.dismiss(&mut renderer);
                     }
                 }
                 Event::Quit => quit.store(true, Ordering::Relaxed),
@@ -568,6 +573,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     paused = !paused && !black;
                     if paused {
                         image_clock.stop(Instant::now());
+                        banner.dismiss(&mut renderer);
                     }
                     frozen = (paused && frame_no != 0).then(|| frame.clone());
                     frozen_page = frozen.as_ref().and(presented_page.clone());
@@ -578,7 +584,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     }
                     updated |= local_json.bind_output(
                         rotation.output(&cfg),
-                        json_stopped(&cfg, &session_blank, paused, black),
+                        output_stopped(&cfg, &session_blank, paused, black),
                         &mut reading,
                     );
                     if let Err(e) = sink.control(|q| {
@@ -612,7 +618,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             Ok(()) => {
                                 local_json.bind_output(
                                     rotation.output(&cfg),
-                                    json_stopped(&cfg, &session_blank, paused, black),
+                                    output_stopped(&cfg, &session_blank, paused, black),
                                     &mut reading,
                                 );
                                 save_due = Some(now + Duration::from_millis(300));
@@ -646,6 +652,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             controls_changed = true;
         }
+        controls_changed |= banner.maintain(&mut renderer, now, paused || output_black);
         // The original timed scene, media and hardware policy stays in place.
         // Only visible output can read a foreground app or admit JSON values.
         let mut page_changed = foreground_on_health_tick(
@@ -963,6 +970,26 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             let mut state = true;
             match rq {
                 Request::State => {}
+                Request::ShowBanner {
+                    instance: req,
+                    base,
+                    text,
+                } => {
+                    state = false;
+                    match authorized_text(
+                        (&req, base),
+                        (&instance, version.number),
+                        output_black
+                            || output_stopped(&cfg, &session_blank, paused, black)
+                            || quit.load(Ordering::Relaxed),
+                        text,
+                    ) {
+                        Ok(text) => {
+                            controls_changed |= banner.show(&mut renderer, text, Instant::now())
+                        }
+                        Err(error) => response = Response::err(error),
+                    }
+                }
                 Request::SetLocalJson {
                     instance: expected,
                     settings,
@@ -973,7 +1000,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         controls_changed = true;
                         let cards = crate::local_json::output_cards(
                             rotation.output(&cfg),
-                            json_stopped(&cfg, &session_blank, paused, black),
+                            output_stopped(&cfg, &session_blank, paused, black),
                         );
                         if let Err(error) = local_json.configure(settings, cards, &mut reading) {
                             response = Response::err(error);
@@ -1056,6 +1083,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             updated |=
                                 local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                             json_output_dirty = true;
+                            controls_changed |= banner.dismiss(&mut renderer);
                         }
                     } else {
                         response = Response::err("会话锁屏演练只允许在模拟模式中使用");
@@ -1120,11 +1148,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     ) {
                         response = Response::err(e);
                     } else {
-                        local_json.bind_output(
-                            rotation.output(&cfg),
-                            json_stopped(&cfg, &session_blank, paused, black),
-                            &mut reading,
-                        );
+                        let stopped = output_stopped(&cfg, &session_blank, paused, black);
+                        if stopped {
+                            banner.dismiss(&mut renderer);
+                        }
+                        local_json.bind_output(rotation.output(&cfg), stopped, &mut reading);
                         #[cfg(windows)]
                         desktop.presets.publish(&cfg.presets);
                         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
@@ -1156,7 +1184,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         controls_changed = true;
                         local_json.bind_output(
                             rotation.output(&cfg),
-                            json_stopped(&cfg, &session_blank, paused, black),
+                            output_stopped(&cfg, &session_blank, paused, black),
                             &mut reading,
                         );
                     }
@@ -1178,6 +1206,9 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     }
                     paused = true;
                     updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
+                    // Preserve the frozen frame; Pause does not force an
+                    // extra redraw solely to remove an already painted notice.
+                    banner.dismiss(&mut renderer);
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
                     if let Err(e) = sink.control(|q| {
@@ -1202,7 +1233,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         black = false;
                         local_json.bind_output(
                             rotation.output(&cfg),
-                            json_stopped(&cfg, &session_blank, paused, black),
+                            output_stopped(&cfg, &session_blank, paused, black),
                             &mut reading,
                         );
                         if let Err(e) = sink.control(|q| {
@@ -1218,6 +1249,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     black_resume.cancel();
                     black = true;
                     local_json.bind_output(rotation.output(&cfg), true, &mut reading);
+                    banner.dismiss(&mut renderer);
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
                     if let Err(e) = sink.control(|q| q.black = true) {
@@ -1310,7 +1342,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     });
                 }
                 let visible_page =
-                    if output_black || json_stopped(&cfg, &session_blank, paused, black) {
+                    if output_black || output_stopped(&cfg, &session_blank, paused, black) {
                         None
                     } else {
                         presented_page.as_deref()
@@ -1327,6 +1359,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     frame_no,
                     page_rotation: Some(rotation.presented_status(visible_page)),
                     app_pages_ready: app_pages_supported.then(|| rotation.has_app_rules()),
+                    banner_supported: !opts.boot_profile,
                     paused,
                     black,
                     session_lock: session_lock_supported.then(|| session_blank.status()),
@@ -2320,6 +2353,131 @@ mod tests {
         drop(reader);
         drop(mapped);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_banner_only_requests_its_edges_without_a_new_frame_cadence() {
+        use vk_core::live_banner::BannerText;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut cadence = FrameCadence::new(start, 1);
+        let mut renderer = Renderer::new();
+        let mut banner = LiveBanner::default();
+        assert_eq!(cadence.frame(start, 1, true, false), Some(true));
+        let show = banner.show(
+            &mut renderer,
+            BannerText::new("Build complete".into()).unwrap(),
+            at(100),
+        );
+        assert_eq!(cadence.frame(at(100), 1, false, show), Some(false));
+        assert_eq!(cadence.due, at(1000));
+        for time in [250, 500, 1000, 2000, 3099] {
+            let redraw = banner.maintain(&mut renderer, at(time), false);
+            assert_eq!(cadence.frame(at(time), 1, false, redraw), None);
+        }
+        let expire = banner.maintain(&mut renderer, at(3100), false);
+        assert_eq!(cadence.frame(at(3100), 1, false, expire), Some(true));
+        assert!(!banner.maintain(&mut renderer, at(4400), false));
+    }
+
+    #[test]
+    fn live_banner_keeps_software_projection_binding_and_pdh_schedule_independent() {
+        use std::path::Path;
+        use vk_core::{
+            WIDTH,
+            app_pages::AppPageRule,
+            config::{Card, Preset},
+            live_banner::BannerText,
+        };
+
+        let text = |key| Card {
+            text_template: format!("#{{ext.{key}}}"),
+            ..Card::metric(Metric::Text)
+        };
+        let mut work = Config {
+            cards: vec![text("work")],
+            ..Config::default()
+        };
+        work.background.solid = Some([21, 50, 85]);
+        work.background.dim = 0;
+        let mut app = work.clone();
+        app.background.solid = Some([155, 65, 75]);
+        app.cards = vec![text("app")];
+        let mut timed = work.clone();
+        timed.background.solid = Some([130, 50, 33]);
+        timed.cards = vec![text("timed")];
+        work.presets = vec![
+            Preset::capture("Program".into(), &app),
+            Preset::capture("Timed".into(), &timed),
+        ];
+        work.app_pages.enabled = true;
+        work.app_pages.rules = vec![AppPageRule {
+            executable: "Review.exe".into(),
+            page: "Program".into(),
+        }];
+        work.page_rotation.enabled = true;
+        work.page_rotation.pages = vec!["Timed".into(), "Program".into()];
+        let stored = work.to_toml().unwrap();
+        let mut rotation = Rotation::with_app_source(true);
+        rotation.configure(&work);
+        let mut banner = LiveBanner::default();
+        let mut renderer = Renderer::new();
+        let mut sampling = SamplingPlan::new(&work);
+        let mut json = crate::local_json::Source::test_settings(&["work", "app", "timed"]);
+        let mut reading = Reading::default();
+        let start = Instant::now();
+        let stop = start + Duration::from_secs(1);
+        let mut due = start;
+        let status = |rotation: &Rotation,
+                      renderer: &mut Renderer,
+                      json: &mut crate::local_json::Source,
+                      reading: &mut Reading| {
+            let output = rotation.output(&work);
+            json.bind_output(output, false, reading);
+            let pixels = renderer.render_live(output, reading, Path::new(""), 0, 0, None);
+            let center = (44 * WIDTH + 600) * 4;
+            let underlay: [u8; 3] = pixels[..3].try_into().unwrap();
+            let overlay: [u8; 3] = pixels[center..center + 3].try_into().unwrap();
+            (underlay, overlay)
+        };
+        assert!(rotation.observe_foreground(&work, false, || Some("Review.exe".into())));
+        assert!(banner.show(
+            &mut renderer,
+            BannerText::new("Ready".into()).unwrap(),
+            start
+        ));
+        assert_eq!(
+            status(&rotation, &mut renderer, &mut json, &mut reading),
+            ([155, 65, 75], [18, 28, 47])
+        );
+        assert_eq!(json.test_keys(), ["app"]);
+
+        assert!(rotation.observe_foreground(&work, false, || None));
+        assert!(!rotation.advance(&work, stop, false));
+        assert_eq!(
+            status(&rotation, &mut renderer, &mut json, &mut reading),
+            ([21, 50, 85], [18, 28, 47])
+        );
+        assert_eq!(json.test_keys(), ["work"]);
+
+        let tick = stop + Duration::from_secs(u64::from(work.page_rotation.interval_secs));
+        let before_tick = tick - Duration::from_millis(20);
+        assert!(banner.maintain(&mut renderer, before_tick, false));
+        assert!(banner.show(
+            &mut renderer,
+            BannerText::new("Complete".into()).unwrap(),
+            before_tick
+        ));
+        assert!(rotation.advance(&work, tick, false));
+        assert_eq!(
+            status(&rotation, &mut renderer, &mut json, &mut reading),
+            ([130, 50, 33], [18, 28, 47])
+        );
+        assert_eq!(json.test_keys(), ["timed"]);
+        assert!(!sampling.sync_and_reschedule(&work, &mut reading, &mut due, tick));
+        assert_eq!(sampling.epoch, 0);
+        assert_eq!(due, start);
+        assert_eq!(work.to_toml().unwrap(), stored);
     }
 
     #[test]

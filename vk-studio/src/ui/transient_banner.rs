@@ -3,11 +3,12 @@
 use super::{App, CardDrag, Paint, PlacementDrag, View, workspace};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::time::{Duration, Instant};
+use vk_core::{ipc::Request, live_banner::DISPLAY_TIME};
 
 const SHOW: &str = "模拟提示条";
 const NOTICE: &str = "模拟：构建完成";
 const DISMISS: &str = "关闭";
-const DURATION: Duration = Duration::from_secs(3);
+const LIVE_TEST: &str = "测试：构建完成";
 
 #[derive(Default)]
 pub(super) struct Banner {
@@ -20,7 +21,7 @@ pub(super) struct Banner {
 
 impl Banner {
     fn show(&mut self, now: Instant) {
-        self.until = Some(now + DURATION);
+        self.until = Some(now + DISPLAY_TIME);
     }
 
     pub(super) fn dismiss(&mut self) {
@@ -131,6 +132,36 @@ impl App {
         workspace::focus_ring(ui, &response, paint, 7);
         if response.clicked() {
             self.local_banner.show(Instant::now());
+        }
+    }
+
+    pub(super) fn live_banner_test_button(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        let blocked = if !self.online {
+            Some("连接后台后才能发送测试提示。")
+        } else {
+            match self.state.as_ref() {
+                Some(s) if s.banner_supported && (s.paused || s.output_is_black()) => {
+                    Some("暂停、清黑或启用的锁屏遮罩下不会显示提示。")
+                }
+                Some(s) if s.banner_supported => None,
+                _ => Some("需要支持副屏提示的新版后台。"),
+            }
+        };
+        let button = ui.add_enabled(blocked.is_none(), egui::Button::new("测试副屏提示条"));
+        let button = if let Some(reason) = blocked {
+            button.on_disabled_hover_text(reason)
+        } else {
+            button.on_hover_text("主动发送固定测试文字到当前实时输出，约 3 秒后收起。")
+        };
+        workspace::focus_ring(ui, &button, paint, 7);
+        if button.clicked()
+            && let Some(state) = &self.state
+        {
+            self.send(Request::ShowBanner {
+                instance: state.instance.clone(),
+                base: state.revision,
+                text: LIVE_TEST.into(),
+            });
         }
     }
 
@@ -297,6 +328,81 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn device_test_is_explicit_revision_checked_and_does_not_modify_the_draft() {
+        let (mut app, jobs) = app();
+        let ctx = egui::Context::default();
+        Paint::from(true, 0).apply(&ctx, true);
+        let mut status = state("banner-instance", 8);
+        status.banner_supported = true;
+        app.apply_status(status.clone());
+        let before = app.draft.clone();
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.device(ui, Paint::from(true, 0)));
+                },
+            )
+        };
+        let banner_jobs = || {
+            jobs.try_iter()
+                .filter(|job| {
+                    !matches!(
+                        job,
+                        Job::WakePreview | Job::Request(Request::SensorPage { .. })
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let _ = draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let pos = label(&out, "测试副屏提示条").expect("live button is in Device");
+        assert!(banner_jobs().is_empty());
+        let _ = draw(&mut app, click(pos));
+        assert!(matches!(
+            banner_jobs().as_slice(),
+            [Job::Request(Request::ShowBanner { instance, base: 8, text })]
+                if instance == "banner-instance" && text == LIVE_TEST
+        ));
+        assert_eq!(app.draft, before);
+        assert!(app.local_banner.until.is_none());
+        use vk_core::ipc::{SessionLockState, SessionLockStatus};
+        let mut paused = status.clone();
+        paused.paused = true;
+        let mut black = status.clone();
+        black.black = true;
+        let mut unsupported = status.clone();
+        unsupported.banner_supported = false;
+        let mask = |state| {
+            let mut masked = status.clone();
+            masked.session_lock = Some(SessionLockStatus {
+                listening: true,
+                blanked: true,
+                state,
+            });
+            masked
+        };
+        for stopped in [
+            paused,
+            black,
+            unsupported,
+            mask(SessionLockState::Unknown),
+            mask(SessionLockState::Locked),
+        ] {
+            app.apply_status(stopped);
+            let _ = draw(&mut app, vec![]);
+            let _ = draw(&mut app, click(pos));
+            assert!(banner_jobs().is_empty());
+            assert_eq!(app.draft, before);
+        }
     }
 
     #[test]
@@ -511,7 +617,7 @@ mod tests {
         );
         if expired {
             // It was painted on the preceding pass but its time is now up.
-            app.local_banner.show(Instant::now() - DURATION);
+            app.local_banner.show(Instant::now() - DISPLAY_TIME);
         }
         let mut release = match landing {
             DropAt::Body
@@ -741,7 +847,10 @@ mod tests {
                     assert_eq!(frame.rect.top(), 46.);
                     assert!(frame.covers(frame.rect.center()));
                     assert!(!frame.covers(pos2(frame.rect.center().x, 30.)));
-                    assert!(app.local_banner_frame(u, screen, now + DURATION).is_none());
+                    assert!(
+                        app.local_banner_frame(u, screen, now + DISPLAY_TIME)
+                            .is_none()
+                    );
                 });
             },
         );

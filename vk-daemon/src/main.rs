@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![deny(unsafe_op_in_unsafe_fn)]
+mod live_banner;
 mod local_json;
 mod output_color;
 mod page_rotation;
@@ -93,6 +94,19 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let request = match cmd.to_str() {
                 Some("status") => Request::State,
+                Some("banner") => {
+                    let text = ctl_banner_text(&mut args)?;
+                    let current = Endpoint::client(&config)?.send(Request::State)?;
+                    let status = current
+                        .state
+                        .filter(|s| current.ok && s.banner_supported)
+                        .ok_or("the connected daemon does not support local banners")?;
+                    Request::ShowBanner {
+                        instance: status.instance,
+                        base: status.revision,
+                        text,
+                    }
+                }
                 Some("probe") => Request::Probe,
                 Some("pause") => Request::Pause,
                 Some("resume") => Request::Resume,
@@ -161,7 +175,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Err("actual USB test only supports Windows".into());
         }
         None | Some("--help") => println!(
-            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
+            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
         ),
         _ => return Err("unknown invocation; use --help".into()),
     }
@@ -248,4 +262,32 @@ mod cli_tests {
             Some("private-saved.png"),
         );
     }
+}
+
+fn ctl_banner_text(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<String, &'static str> {
+    let text = args
+        .next()
+        .ok_or("usage: ctl banner TEXT")?
+        .into_string()
+        .map_err(|_| "banner text must be valid Unicode")?;
+    if args.next().is_some() {
+        return Err("pass the banner as one quoted text argument");
+    }
+    vk_core::live_banner::BannerText::new(text)
+        .map(vk_core::live_banner::BannerText::into_string)
+        .ok_or("banner must be 1–64 characters on one line")
+}
+
+#[cfg(test)]
+#[test]
+fn ctl_banner_is_one_bounded_argument_not_a_script_or_command_list() {
+    use std::ffi::OsString;
+    let parse = |args: &[&str]| ctl_banner_text(&mut args.iter().copied().map(OsString::from));
+    assert_eq!(parse(&[" 构建完成 "]), Ok("构建完成".into()));
+    assert_eq!(parse(&["literal && text"]), Ok("literal && text".into()));
+    assert!(parse(&["build", "done"]).is_err());
+    assert!(parse(&[]).is_err());
+    assert!(parse(&["build\ndone"]).is_err());
 }

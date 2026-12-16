@@ -15,6 +15,7 @@ use std::{
 };
 mod clock;
 mod instruments;
+mod live_banner;
 mod music;
 mod temperature_warning;
 pub mod template;
@@ -682,6 +683,7 @@ pub struct Renderer {
     big: Buffer,
     readout_digit_step: [Option<f32>; 3],
     warning_breathing: temperature_warning::Breathing,
+    live_banner: Option<crate::live_banner::BannerText>,
     pub wallpaper_warning: Option<String>,
 }
 impl Renderer {
@@ -702,6 +704,7 @@ impl Renderer {
             readout_digit_step: [None; 3],
             font,
             warning_breathing: Default::default(),
+            live_banner: None,
             wallpaper_warning: None,
         }
     }
@@ -1186,6 +1189,9 @@ impl Renderer {
                     card.progress.unwrap_or(card.accent),
                 );
             }
+        }
+        if matches!(warning_moment, temperature_warning::Moment::Live(_)) {
+            self.draw_live_banner();
         }
         if c.display.flip {
             let data = self.frame.data_mut();

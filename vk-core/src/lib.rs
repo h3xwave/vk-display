@@ -7,6 +7,7 @@ pub mod disk_capacity;
 pub mod icons;
 pub mod image_card;
 pub mod ipc;
+pub mod live_banner;
 pub mod local_file;
 pub mod local_json;
 pub mod monitor;

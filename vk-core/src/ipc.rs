@@ -31,6 +31,11 @@ pub struct Envelope {
 pub enum Request {
     State,
     Probe,
+    ShowBanner {
+        instance: String,
+        base: u64,
+        text: String,
+    },
     /// Re-read just the already configured image after a same-path import.
     ReloadImage {
         instance: String,
@@ -328,6 +333,9 @@ pub struct State {
     /// Absent when the Windows foreground source is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_pages_ready: Option<bool>,
+    /// Local overlay capability only; live text is never part of status.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub banner_supported: bool,
     pub paused: bool,
     #[serde(default)]
     pub black: bool,
