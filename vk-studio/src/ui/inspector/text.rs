@@ -23,15 +23,18 @@ pub(super) fn edit(ui: &mut egui::Ui, text: &mut String, reading: Option<&Readin
         .show_ui(ui, |ui| {
             for (key, label) in template::fields() {
                 let token = format!("#{{{key}}}");
-                if ui
-                    .add_enabled(
-                        used + token.chars().count() <= TEXT_TEMPLATE_LIMIT,
-                        egui::Button::selectable(false, label),
-                    )
-                    .on_hover_text(&token)
-                    .on_disabled_hover_text("剩余字符不足")
-                    .clicked()
-                {
+                let button = ui.add_enabled(
+                    used + token.chars().count() <= TEXT_TEMPLATE_LIMIT,
+                    egui::Button::selectable(false, label),
+                );
+                let button = if key == template::CPU_GPU_WATTS_KEY {
+                    button.on_hover_text(format!(
+                        "{token}\n只加总 CPU 和 GPU 的当前显示功耗，不含其他部件，不是插座实测。"
+                    ))
+                } else {
+                    button.on_hover_text(&token)
+                };
+                if button.on_disabled_hover_text("剩余字符不足").clicked() {
                     text.push_str(&token);
                     ui.close();
                 }
@@ -75,6 +78,9 @@ mod tests {
         }];
         state.reading.cpu_pct = Some(12);
         state.reading.cpu_temp = Some(51);
+        state.reading.cpu_watts = Some(47);
+        state.reading.gpu_watts = Some(137);
+        state.reading.system_watts = Some(298);
         app.apply_status(state);
         let frame = |app: &mut App, events| {
             ctx.run(
@@ -137,6 +143,15 @@ mod tests {
             "CPU #{cpu_pct}% / #{cpu_temp}"
         );
         assert!(locate(&mut app, "预览：CPU 12% / 51").is_some());
+        click(&mut app, "CPU #{cpu_pct}% / #{cpu_temp}");
+        frame(
+            &mut app,
+            vec![select_all(), egui::Event::Text("估算 ".into())],
+        );
+        click(&mut app, "追加指标");
+        click(&mut app, "CPU + GPU 功耗估算 (W)");
+        assert_eq!(app.draft.cards[0].text_template, "估算 #{cpu_gpu_watts}");
+        assert!(locate(&mut app, "预览：估算 184").is_some());
         assert!(app.draft.validate().is_ok());
         assert!(jobs.try_recv().is_err());
         app.draft.cards[0].locked = true;

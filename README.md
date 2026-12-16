@@ -59,6 +59,7 @@ CPU 只读取单个可识别的 AMD 或 Intel 封装温度／功耗；多 CPU �
 在 Studio 组件栏选择「自定义文本」，在属性检查器直接输入或用「追加指标」插入占位符。例如 `CPU #{cpu_pct}% · GPU #{gpu_temp}°C · 风扇 #{fan_rpm} RPM`。同一指标可重复使用。模板限单行 180 字；画面会按卡片宽度缩小字号，仍放不下时显示省略号。
 
 - CPU、GPU：`cpu_pct`、`cpu_temp`、`cpu_watts`、`cpu_mhz`；GPU 对应字段把 `cpu_` 改为 `gpu_`。整机功耗用 `system_watts`。
+- 「CPU + GPU 功耗估算 (W)」使用 `#{cpu_gpu_watts} W`：加总两路当前显示功耗，任一路缺测则显示 `--`，真实零照常显示。它不计其他部件、不是插座实测，也不作为 `system_watts` 的备援。
 - 内存和显存：`ram_pct`、`ram_used_gib`、`ram_total_gib`、`vram_used_gib`、`vram_total_gib`。
 - 网络与全机磁盘速率（KiB/s）：`up_kib_s`、`down_kib_s`、`disk_read_kib_s`、`disk_write_kib_s`。
 - `fan_rpm` 和 `fan_pwm`（%）只在有唯一可识别的风扇通道时取值，不猜测多风扇归属。

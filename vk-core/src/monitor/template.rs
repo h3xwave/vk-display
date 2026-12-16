@@ -5,6 +5,8 @@ use std::fmt::Display;
 
 type Field = (&'static str, &'static str, fn(&Reading) -> Option<String>);
 
+pub const CPU_GPU_WATTS_KEY: &str = "cpu_gpu_watts";
+
 fn number(value: Option<impl Display>) -> Option<String> {
     value.map(|n| n.to_string())
 }
@@ -25,6 +27,13 @@ const FIELDS: &[Field] = &[
     ("cpu_pct", "CPU 负载 (%)", |r| number(r.cpu_pct)),
     ("cpu_temp", "CPU 温度 (°C)", |r| number(r.cpu_temp)),
     ("cpu_watts", "CPU 功耗 (W)", |r| number(r.cpu_watts)),
+    (CPU_GPU_WATTS_KEY, "CPU + GPU 功耗估算 (W)", |r| {
+        number(
+            r.cpu_watts
+                .zip(r.gpu_watts)
+                .map(|(cpu, gpu)| u32::from(cpu) + u32::from(gpu)),
+        )
+    }),
     ("cpu_mhz", "CPU 频率 (MHz)", |r| number(r.cpu_mhz)),
     ("gpu_pct", "GPU 负载 (%)", |r| number(r.gpu_pct)),
     ("gpu_temp", "GPU 温度 (°C)", |r| number(r.gpu_temp)),
@@ -253,6 +262,107 @@ mod tests {
             expand("#{ram_pct} #{disk_read_kib_s} #{fan_rpm} #{fan_pwm}", &r),
             "-- -- -- --"
         );
+    }
+
+    #[test]
+    fn cpu_gpu_power_requires_both_display_values_and_never_uses_system_power() {
+        let reading = |cpu_watts, gpu_watts| Reading {
+            cpu_watts,
+            gpu_watts,
+            system_watts: Some(298),
+            ..Reading::default()
+        };
+        let line = "#{cpu_gpu_watts} W / #{system_watts} W / #{cpu_watts + gpu_watts}";
+        for (cpu, gpu, expected) in [
+            (Some(47), Some(137), "184 W / 298 W / --"),
+            (None, Some(137), "-- W / 298 W / --"),
+            (Some(47), None, "-- W / 298 W / --"),
+            (Some(0), Some(0), "0 W / 298 W / --"),
+            (Some(0), Some(137), "137 W / 298 W / --"),
+            (Some(u16::MAX), Some(u16::MAX), "131070 W / 298 W / --"),
+        ] {
+            assert_eq!(expand(line, &reading(cpu, gpu)), expected);
+        }
+    }
+
+    #[test]
+    fn cpu_gpu_power_matches_literal_pixels_and_only_its_visible_value_dirties_frames() {
+        let cfg = Config {
+            cards: vec![Card {
+                text_template: "CPU + GPU #{cpu_gpu_watts} W".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let reading = |cpu_watts, gpu_watts| Reading {
+            cpu_watts,
+            gpu_watts,
+            ..Reading::default()
+        };
+        let a = reading(Some(47), Some(137));
+        let b = reading(Some(49), Some(135));
+        let missing = reading(None, Some(137));
+        let zero = reading(Some(0), Some(0));
+        assert!(!visible_reading_changed(&cfg, &a, &b));
+        assert!(visible_reading_changed(&cfg, &a, &missing));
+        assert!(visible_reading_changed(&cfg, &missing, &zero));
+        let mut renderer = Renderer::new();
+        let root = Path::new(".");
+        let first = renderer.render(&cfg, &a, root, 0).to_vec();
+        assert_eq!(renderer.render(&cfg, &b, root, 0), first);
+        let mut literal = cfg.clone();
+        for (sample, shown) in [(&a, "184"), (&missing, "--"), (&zero, "0")] {
+            let pixels = renderer.render(&cfg, sample, root, 0).to_vec();
+            literal.cards[0].text_template = format!("CPU + GPU {shown} W");
+            assert_eq!(
+                renderer.render(&literal, &Reading::default(), root, 0),
+                pixels
+            );
+            if shown != "184" {
+                assert_ne!(pixels, first);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_gpu_power_binding_roundtrips_without_a_new_config_or_theme_field() {
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let text = "CPU + GPU #{cpu_gpu_watts} W";
+        let cfg = Config {
+            cards: vec![Card {
+                text_template: text.into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        assert_eq!(
+            toml::from_str::<Config>(&cfg.to_toml().unwrap()).unwrap(),
+            cfg
+        );
+        let preset = Preset::capture("估算功耗".into(), &cfg);
+        let json = root.join("power.json");
+        let package = root.join("power.vktheme");
+        crate::theme_file::export(&json, preset.clone()).unwrap();
+        crate::theme_package::export(&package, &root, preset).unwrap();
+        let (packaged, asset) = crate::theme_package::import(&package)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(asset.is_none());
+        for restored in [crate::theme_file::import(&json).unwrap(), packaged] {
+            assert_eq!(restored.cards[0].text_template, text);
+            let r = Reading {
+                cpu_watts: Some(60),
+                gpu_watts: Some(84),
+                ..Reading::default()
+            };
+            assert_eq!(
+                expand(&restored.cards[0].text_template, &r),
+                "CPU + GPU 144 W"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
