@@ -564,10 +564,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 previous.copy_from_slice(&frame);
                 if !paused || black {
-                    sink.latest(frame_no, &frame);
+                    sink.latest(frame_no, &frame, black);
                 }
             } else if controls_changed && !paused && !black {
-                sink.latest(frame_no, &frame);
+                sink.latest(frame_no, &frame, black);
             }
             updated = false;
             controls_changed = false;
