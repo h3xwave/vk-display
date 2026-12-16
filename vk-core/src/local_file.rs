@@ -19,10 +19,10 @@ mod unsupported {
         pub fn read(&self) -> io::Result<File> {
             Err(io::ErrorKind::Unsupported.into())
         }
-        pub fn replace(&self, _: &[u8]) -> io::Result<()> {
+        pub fn write_owned(&self, _: &[u8], _: impl FnOnce(&mut File) -> bool) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
-        pub fn clear(&self) -> io::Result<()> {
+        pub fn clear_owned(&self, _: impl FnOnce(&mut File) -> bool) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
     }

@@ -3,8 +3,8 @@
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
-    io::{self, Write},
-    mem::{offset_of, size_of, size_of_val},
+    io::{self, Seek, Write},
+    mem::{size_of, size_of_val},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
@@ -23,17 +23,16 @@ use windows_sys::{
     },
     Win32::{
         Foundation::{
-            HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-            UNICODE_STRING,
+            INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
         },
         Storage::FileSystem::{
             DELETE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
-            FileDispositionInfo, FileRenameInfo, GetDriveTypeW, GetFileType,
-            GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW, SYNCHRONIZE,
-            SetFileInformationByHandle, VOLUME_NAME_GUID,
+            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, FileDispositionInfo,
+            GetDriveTypeW, GetFileType, GetFinalPathNameByHandleW,
+            GetVolumeNameForVolumeMountPointW, SYNCHRONIZE, SetFileInformationByHandle,
+            VOLUME_NAME_GUID,
         },
         System::{
             IO::IO_STATUS_BLOCK, SystemInformation::GetSystemWindowsDirectoryW,
@@ -81,45 +80,59 @@ impl AnchoredFile {
         )
     }
 
-    pub fn replace(&self, raw: &[u8]) -> io::Result<()> {
-        match self.read() {
-            Ok(file) => drop(file),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let name = one_name(OsStr::new(&format!(
-            ".vk-local-json-{}.tmp",
-            crate::config::random_id()?
-        )))?;
-        let mut tmp = open_relative(
-            &self.dir,
-            &name,
-            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-            FILE_SHARE,
-            FILE_CREATE,
-            false,
-        )?;
+    /// Create a new sidecar or update an already owned file. When a name is
+    /// present, the proof and the write use one exclusive ordinary-file handle.
+    pub fn write_owned(&self, raw: &[u8], owns: impl FnOnce(&mut File) -> bool) -> io::Result<()> {
+        let access = READ_ACCESS | FILE_GENERIC_WRITE;
+        let (mut file, created) =
+            match open_relative(&self.dir, &self.name, access, 0, FILE_OPEN, false) {
+                Ok(mut file) => {
+                    if !owns(&mut file) {
+                        return Err(not_owned());
+                    }
+                    (file, false)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (
+                    open_relative(
+                        &self.dir,
+                        &self.name,
+                        access | DELETE,
+                        0,
+                        FILE_CREATE,
+                        false,
+                    )?,
+                    true,
+                ),
+                Err(e) => return Err(e),
+            };
         let result = (|| {
-            tmp.write_all(raw)?;
-            tmp.sync_all()?;
-            rename_here(&tmp, &self.dir, &self.name)
+            file.rewind()?;
+            file.write_all(raw)?;
+            file.set_len(raw.len() as u64)?;
+            file.sync_all()
         })();
-        if result.is_err() {
-            let _ = mark_delete(&tmp);
+        if created && result.is_err() {
+            let _ = mark_delete(&file);
         }
         result
     }
 
-    pub fn clear(&self) -> io::Result<()> {
+    /// Delete only an existing sidecar proved by reading this same exclusive handle.
+    pub fn clear_owned(&self, owns: impl FnOnce(&mut File) -> bool) -> io::Result<()> {
         match open_relative(
             &self.dir,
             &self.name,
-            FILE_READ_ATTRIBUTES | DELETE,
-            FILE_SHARE,
+            READ_ACCESS | DELETE,
+            0,
             FILE_OPEN,
             false,
         ) {
-            Ok(file) => mark_delete(&file),
+            Ok(mut file) => {
+                if !owns(&mut file) {
+                    return Err(not_owned());
+                }
+                mark_delete(&file)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
@@ -128,6 +141,10 @@ impl AnchoredFile {
 
 fn ordinary_only() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "ordinary local file required")
+}
+
+fn not_owned() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "unrecognized sidecar")
 }
 
 fn one_name(name: &OsStr) -> io::Result<Vec<u16>> {
@@ -315,43 +332,6 @@ fn handle_name(file: &File) -> io::Result<String> {
         .to_lowercase())
 }
 
-#[repr(C)]
-struct Rename {
-    replace: u32,
-    directory: HANDLE,
-    bytes: u32,
-    name: [u16; MAX_NAME + 1],
-}
-const _: () = {
-    assert!(offset_of!(Rename, directory) == offset_of!(FILE_RENAME_INFO, RootDirectory));
-    assert!(offset_of!(Rename, bytes) == offset_of!(FILE_RENAME_INFO, FileNameLength));
-    assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFO, FileName));
-};
-
-fn rename_here(file: &File, dir: &File, leaf: &[u16]) -> io::Result<()> {
-    let mut info = Rename {
-        replace: 1,
-        directory: dir.as_raw_handle(),
-        bytes: (leaf.len() * 2) as u32,
-        name: [0; MAX_NAME + 1],
-    };
-    info.name[..leaf.len()].copy_from_slice(leaf);
-    // SAFETY: the checked handle has DELETE; the struct matches FILE_RENAME_INFO
-    // and contains a single validated target name and the same live parent handle.
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileRenameInfo,
-            (&info as *const Rename).cast(),
-            size_of_val(&info) as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 fn mark_delete(file: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the checked file handle has DELETE, and info has the API's layout.
@@ -395,10 +375,18 @@ mod tests {
         std::fs::write(&staging, b"producer replacement").unwrap();
         std::fs::rename(&staging, &path).unwrap();
         assert_eq!(read(), "producer replacement");
-        anchored.replace(b"settings replacement").unwrap();
-        assert_eq!(read(), "settings replacement");
-        anchored.clear().unwrap();
-        assert_eq!(anchored.read().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            anchored
+                .write_owned(b"settings replacement", |_| false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_eq!(
+            anchored.clear_owned(|_| false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_eq!(read(), "producer replacement");
         drop(anchored);
         std::fs::remove_dir_all(root).unwrap();
     }
