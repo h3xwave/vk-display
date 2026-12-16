@@ -1,6 +1,6 @@
 use super::*;
 use vk_core::{
-    config::{Display, DisplayColor},
+    config::{Display, DisplayColor, NightDimming},
     monitor::Renderer,
 };
 
@@ -161,6 +161,13 @@ fn saved_canvas_picker_uses_real_ui_update_render_and_reload_without_touching_ot
                 contrast_pct: 82,
                 gamma_pct: 148,
             },
+            night_dimming: NightDimming {
+                enabled: true,
+                start_hour: 21,
+                start_minute: 20,
+                brightness_pct: 38,
+                ..NightDimming::default()
+            },
         },
         ..Default::default()
     };
@@ -173,6 +180,7 @@ fn saved_canvas_picker_uses_real_ui_update_render_and_reload_without_touching_ot
     config.background.solid = Some([95, 40, 56]);
     config.display.flip = false;
     config.display.color = DisplayColor::default();
+    config.display.night_dimming = NightDimming::default();
     config
         .presets
         .insert(0, Preset::capture("红色内存".into(), &config));

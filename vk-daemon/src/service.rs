@@ -20,7 +20,7 @@ use std::{
 };
 use vk_core::{
     RGBA_BYTES,
-    config::{CardStyle, Config, Effect, Metric, Sensors, default_path, random_id},
+    config::{CardStyle, Config, Effect, Metric, NightDimming, Sensors, default_path, random_id},
     ipc::{Endpoint, FrameStageTime, FrameTiming, FrameWriter, Request, Response, State},
     monitor::{
         ClockDate, Reading, Renderer, append_trends, has_animated_instruments,
@@ -427,6 +427,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut published = 0;
     let mut sensor_due = Instant::now();
     let mut clock_due = None;
+    let mut night_schedule = NightSchedule::default();
     let mut cadence = FrameCadence::new(Instant::now(), cfg.display.fps);
     let mut controls_changed = true;
     let mut motion = FrameMotion::default();
@@ -568,18 +569,25 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             update_local_media(&mut v, opts.demo, media_needed);
             updated |= sampling.apply(epoch, v, &mut reading, output_cfg, started, now);
         }
-        if output_cfg
+        let clock_visible = output_cfg
             .cards
             .iter()
-            .any(|c| c.visible && c.metric == Metric::Clock)
-        {
-            if clock_due.is_none_or(|due| now >= due) {
-                updated |= update_clock(&mut reading, local_clock());
-                clock_due = Some(now + Duration::from_millis(200));
-            }
-        } else if clock_due.take().is_some() {
+            .any(|c| c.visible && c.metric == Metric::Clock);
+        let refresh_clock = clock_visible && clock_due.is_none_or(|due| now >= due);
+        // Clock cards follow the projected page; the night schedule belongs to
+        // the working profile and is never reset by a page change.
+        let dimming = cfg.display.night_dimming;
+        let refresh_night =
+            night_schedule.wants_sample(dimming, now, refresh_clock || now >= health_due);
+        let local = (refresh_clock || refresh_night).then(local_clock).flatten();
+        if refresh_clock {
+            updated |= update_clock(&mut reading, local.map(|sample| sample.clock));
+            clock_due = Some(now + Duration::from_millis(200));
+        } else if !clock_visible && clock_due.take().is_some() {
             update_clock(&mut reading, None);
         }
+        let night_level_changed = (refresh_night || dimming != night_schedule.settings)
+            && night_schedule.refresh(dimming, local, now);
         if !sensor_busy && now >= sensor_due {
             sensor_busy = tx
                 .try_send((sampling.epoch, sampling.sensors.clone()))
@@ -622,7 +630,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             save_due = None;
         }
-        let next_frame = if controls_changed || cadence.is_due(now) {
+        let redraw_now = controls_changed || (night_level_changed && !black);
+        let next_frame = if redraw_now || cadence.is_due(now) {
             let (next_image, animated_image) = gif_schedule(
                 &renderer,
                 output_cfg,
@@ -654,7 +663,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     || image_due
                     || updated
                     || !cfg.display.dirty_check,
-                controls_changed,
+                redraw_now,
             )
         } else {
             None
@@ -693,7 +702,12 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 );
                 let elapsed_us = started.elapsed().as_micros() as u64;
                 // One output buffer for the real USB path and shared (including mock) previews.
-                output_color.copy_frame(cfg.display.color, pixels, &mut frame);
+                output_color.copy_frame(
+                    cfg.display.color,
+                    night_schedule.brightness_pct,
+                    pixels,
+                    &mut frame,
+                );
                 Some(elapsed_us)
             };
             let changed = frame_no == 0 || frame != previous;
@@ -1273,6 +1287,62 @@ fn demo_doctor(mode: vk_core::ipc::DemoDoctor, count: u64) -> crate::sink::Healt
 
 type LocalClock = ((u8, u8, u8), Option<ClockDate>);
 
+#[derive(Clone, Copy)]
+struct LocalClockSample {
+    clock: LocalClock,
+    millis: u16,
+}
+
+struct NightSchedule {
+    settings: NightDimming,
+    brightness_pct: u8,
+    minute_due: Option<Instant>,
+}
+impl Default for NightSchedule {
+    fn default() -> Self {
+        Self {
+            settings: NightDimming::default(),
+            brightness_pct: 100,
+            minute_due: None,
+        }
+    }
+}
+impl NightSchedule {
+    fn wants_sample(&self, settings: NightDimming, now: Instant, existing_tick: bool) -> bool {
+        settings.scheduled()
+            && (settings != self.settings
+                || existing_tick
+                || self.minute_due.is_some_and(|due| now >= due))
+    }
+
+    fn refresh(
+        &mut self,
+        settings: NightDimming,
+        local: Option<LocalClockSample>,
+        now: Instant,
+    ) -> bool {
+        self.settings = settings;
+        self.minute_due = None;
+        let brightness = match local {
+            Some(LocalClockSample {
+                clock: ((hour, minute, second), _),
+                millis,
+            }) if settings.scheduled() => {
+                // Align to the next local minute in the already-running service loop.
+                // Existing clock/health ticks follow elapsed wall time, including
+                // DST transitions and clock jumps, rather than adding 24 hours.
+                let ms = u64::from(60 - second.min(59)) * 1000 - u64::from(millis);
+                self.minute_due = Some(now + Duration::from_millis(ms));
+                settings.brightness_at(hour, minute)
+            }
+            _ => 100,
+        };
+        let changed = self.brightness_pct != brightness;
+        self.brightness_pct = brightness;
+        changed
+    }
+}
+
 fn update_clock(reading: &mut Reading, local: Option<LocalClock>) -> bool {
     let (time, date) = local.map_or((None, None), |(time, date)| (Some(time), date));
     let changed = (reading.clock, reading.clock_date) != (time, date);
@@ -1280,17 +1350,20 @@ fn update_clock(reading: &mut Reading, local: Option<LocalClock>) -> bool {
     changed
 }
 
-fn local_clock() -> Option<LocalClock> {
+fn local_clock() -> Option<LocalClockSample> {
     // Date and time must come from the same local-time conversion at midnight.
     #[cfg(windows)]
-    let ((hour, minute, second), date) = {
+    {
         use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
         let mut t = SYSTEMTIME::default();
         unsafe {
             GetLocalTime(&mut t);
         }
-        (
-            (t.wHour.into(), t.wMinute.into(), t.wSecond.into()),
+        checked_local_clock(
+            t.wHour.into(),
+            t.wMinute.into(),
+            t.wSecond.into(),
+            t.wMilliseconds,
             ClockDate::new(
                 t.wYear.into(),
                 t.wMonth.into(),
@@ -1298,28 +1371,53 @@ fn local_clock() -> Option<LocalClock> {
                 t.wDayOfWeek.into(),
             ),
         )
-    };
+    }
     #[cfg(target_os = "linux")]
-    let ((hour, minute, second), date) = {
-        let secs = std::time::SystemTime::now()
+    {
+        let elapsed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        let secs = libc::time_t::try_from(secs).ok()?;
-        let mut out = std::mem::MaybeUninit::<libc::tm>::uninit();
-        let result = unsafe { libc::localtime_r(&secs, out.as_mut_ptr()) };
-        if result.is_null() {
-            return None;
-        }
-        let t = unsafe { out.assume_init() };
-        let date = t
-            .tm_year
-            .checked_add(1900)
-            .and_then(|year| ClockDate::new(year, t.tm_mon + 1, t.tm_mday, t.tm_wday));
-        ((t.tm_hour, t.tm_min, t.tm_sec), date)
-    };
-    ((0..24).contains(&hour) && (0..60).contains(&minute) && (0..=60).contains(&second))
-        .then_some(((hour as u8, minute as u8, second as u8), date))
+            .ok()?;
+        local_clock_at(elapsed)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn local_clock_at(elapsed: Duration) -> Option<LocalClockSample> {
+    let secs = libc::time_t::try_from(elapsed.as_secs()).ok()?;
+    let mut out = std::mem::MaybeUninit::<libc::tm>::uninit();
+    let result = unsafe { libc::localtime_r(&secs, out.as_mut_ptr()) };
+    if result.is_null() {
+        return None;
+    }
+    let t = unsafe { out.assume_init() };
+    let date = t
+        .tm_year
+        .checked_add(1900)
+        .and_then(|year| ClockDate::new(year, t.tm_mon + 1, t.tm_mday, t.tm_wday));
+    checked_local_clock(
+        t.tm_hour,
+        t.tm_min,
+        t.tm_sec,
+        elapsed.subsec_millis() as u16,
+        date,
+    )
+}
+
+fn checked_local_clock(
+    hour: i32,
+    minute: i32,
+    second: i32,
+    millis: u16,
+    date: Option<ClockDate>,
+) -> Option<LocalClockSample> {
+    ((0..24).contains(&hour)
+        && (0..60).contains(&minute)
+        && (0..=60).contains(&second)
+        && millis < 1000)
+        .then_some(LocalClockSample {
+            clock: ((hour as u8, minute as u8, second as u8), date),
+            millis,
+        })
 }
 
 fn log_event(root: &std::path::Path, msg: &str) {
@@ -2339,7 +2437,7 @@ mod tests {
             let now = Duration::from_millis(ms);
             renderer.set_image_time(now, ms != 0);
             let raw = renderer.render_live(&cfg, &hot, &root, 0, 0, Some(start + now));
-            correction.copy_frame(cfg.display.color, raw, &mut frame);
+            correction.copy_frame(cfg.display.color, 100, raw, &mut frame);
             let pixels = frame.as_chunks::<4>().0;
             (pixels[edge], pixels[color])
         };
@@ -2380,8 +2478,13 @@ mod tests {
             contrast_pct: 75,
             gamma_pct: 150,
         };
+        cfg.display.night_dimming = NightDimming {
+            enabled: true,
+            ..NightDimming::default()
+        };
         let mut animated = cfg.clone();
         animated.display.color = DisplayColor::default();
+        animated.display.night_dimming = NightDimming::default();
         animated.display.flip = true;
         animated.cards = vec![
             Card {
@@ -2416,6 +2519,10 @@ mod tests {
         rotation.configure(&cfg);
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
+        let dimming = cfg.display.night_dimming;
+        let mut night = NightSchedule::default();
+        let local = |s| checked_local_clock(22, 0, s, 0, None);
+        assert!(night.refresh(dimming, local(0), at(0)));
         assert!(!rotation.advance(&cfg, at(0), false));
         assert!(rotation.advance(&cfg, at(5), false));
         let reading = Reading {
@@ -2434,10 +2541,11 @@ mod tests {
         assert_eq!(motion.fps(output), 4);
         renderer.set_image_time(Duration::ZERO, false);
         let raw = renderer.render_live(output, &reading, &root, 0, 0, Some(at(5)));
-        output_color.copy_frame(cfg.display.color, raw, &mut frame);
+        assert!(!night.refresh(dimming, local(5), at(5)));
+        output_color.copy_frame(cfg.display.color, night.brightness_pct, raw, &mut frame);
         assert_eq!(
             frame.as_chunks::<4>().0[110 * WIDTH + 680],
-            [228, 82, 71, 255]
+            [114, 41, 36, 255]
         );
         let deadline = Duration::from_millis(300);
         assert_eq!(
@@ -2448,6 +2556,9 @@ mod tests {
         assert!(rotation.advance(&cfg, at(10), false));
         let output = rotation.output(&cfg);
         assert_eq!(rotation.page(), Some("Static"));
+        assert!(!night.refresh(dimming, local(10), at(10)));
+        assert_eq!(night.brightness_pct, 50);
+        assert_eq!(output.display.night_dimming, dimming);
         // When the static page takes ownership, the old GIF may still be
         // cached, but its deadline and the old pulse cannot request a frame.
         assert_eq!(renderer.next_image_frame(), Some(deadline));
@@ -2643,6 +2754,121 @@ mod tests {
         }
         assert!(update_clock(&mut reading, None));
         assert_eq!((reading.clock, reading.clock_date), (None, None));
+    }
+
+    #[test]
+    fn night_schedule_reuses_ticks_and_redraws_once_at_a_local_minute_boundary() {
+        let config = NightDimming {
+            enabled: true,
+            ..NightDimming::default()
+        };
+        let t = Instant::now();
+        let mut cadence = FrameCadence::new(t, 1);
+        let mut night = NightSchedule::default();
+        let sample = |h, m, s, ms| checked_local_clock(h, m, s, ms, None);
+        let just_before = sample(21, 59, 59, 900);
+        let start = t + Duration::from_millis(100);
+        let day = t + Duration::from_secs(9 * 60 * 60);
+        assert!(!night.wants_sample(NightDimming::default(), t, true));
+        assert!(night.wants_sample(config, t, false));
+        assert!(!night.refresh(config, just_before, t));
+        assert_eq!(night.minute_due, Some(start));
+        assert_eq!(cadence.frame(t, 1, true, false), Some(true));
+        assert!(!night.wants_sample(config, start - Duration::from_millis(1), false));
+        assert!(night.wants_sample(config, start, false));
+        let changed = night.refresh(config, sample(22, 0, 0, 0), start);
+        assert!(changed);
+        assert_eq!(night.brightness_pct, 50);
+        assert_eq!(cadence.frame(start, 1, false, changed), Some(false));
+        assert_eq!(cadence.due, t + Duration::from_secs(1));
+
+        let later = start + Duration::from_secs(1);
+        assert!(!night.wants_sample(config, later, false));
+        assert!(night.wants_sample(config, later, true));
+        assert!(!night.refresh(config, sample(22, 0, 1, 0), later));
+        assert_eq!(cadence.frame(later, 1, false, false), None);
+        assert!(!night.refresh(config, sample(0, 0, 0, 0), later));
+        assert!(night.refresh(config, sample(7, 0, 0, 0), day));
+        assert_eq!(night.brightness_pct, 100);
+        assert!(night.refresh(config, sample(22, 0, 0, 0), day));
+        assert!(night.refresh(NightDimming::default(), None, day));
+        assert_eq!(night.brightness_pct, 100);
+        assert_eq!(night.minute_due, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn night_schedule_uses_iana_spring_gaps_and_fall_repeated_minutes() {
+        // TZ belongs to the child process: changing it here would race other tests.
+        const CHILD: &str = "VK_TEST_NIGHT_DIMMING_DST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "service::tests::night_schedule_uses_iana_spring_gaps_and_fall_repeated_minutes"])
+                .env("TZ", "America/New_York")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let lookup = |timestamp| local_clock_at(Duration::from_secs(timestamp)).unwrap();
+        let mut schedule = NightSchedule::default();
+        let spring = NightDimming {
+            enabled: true,
+            start_hour: 2,
+            start_minute: 15,
+            end_hour: 3,
+            end_minute: 30,
+            ..NightDimming::default()
+        };
+        let now = Instant::now();
+        let before = lookup(1_772_953_199); // 2026-03-08 06:59:59 UTC.
+        let after = lookup(1_772_953_200);
+        assert_eq!(before.clock.0, (1, 59, 59));
+        assert_eq!(after.clock.0, (3, 0, 0));
+        assert!(!schedule.refresh(spring, Some(before), now));
+        assert!(schedule.refresh(spring, Some(after), now + Duration::from_secs(1)));
+        assert_eq!(schedule.brightness_pct, 50);
+        let skipped = NightDimming {
+            end_hour: 2,
+            end_minute: 45,
+            ..spring
+        };
+        assert!(schedule.refresh(skipped, Some(after), now + Duration::from_secs(1)));
+        assert_eq!(schedule.brightness_pct, 100);
+
+        let fall = NightDimming {
+            start_hour: 1,
+            start_minute: 30,
+            end_hour: 1,
+            end_minute: 45,
+            ..spring
+        };
+        for (utc, expected_time, level, changed) in [
+            (1_793_511_000, (1, 30, 0), 50, true),
+            (1_793_511_900, (1, 45, 0), 100, true),
+            (1_793_512_800, (1, 0, 0), 100, false),
+            (1_793_514_600, (1, 30, 0), 50, true),
+            (1_793_515_500, (1, 45, 0), 100, true),
+        ] {
+            assert_eq!(lookup(utc).clock.0, expected_time);
+            assert_eq!(
+                schedule.refresh(
+                    fall,
+                    Some(lookup(utc)),
+                    now + Duration::from_secs(utc - 1_793_511_000)
+                ),
+                changed
+            );
+            assert_eq!(schedule.brightness_pct, level);
+        }
     }
 
     #[test]

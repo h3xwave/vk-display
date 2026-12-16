@@ -1324,7 +1324,32 @@ impl App {
                         *color = DisplayColor::default();
                     }
                 });
-                u.small("100% 为原色；Gamma 高于 100% 提亮暗部。只影响副屏输出和实时／模拟预览，不改主题、清黑或 Windows 色彩。");
+                u.small("100% 为中性色彩校准；Gamma 高于 100% 提亮暗部。只影响副屏输出和实时／模拟预览，不改主题、清黑或 Windows 色彩。");
+            });
+            ui.collapsing("夜间软件调暗", |u| {
+                use vk_core::config::NightDimming;
+                let night = &mut self.draft.display.night_dimming;
+                u.checkbox(&mut night.enabled, "按本地时间调暗");
+                u.add_enabled_ui(night.enabled, |u| {
+                    let show_time = |u: &mut egui::Ui, label, hour: &mut u8, minute: &mut u8| {
+                        let two_digits = |value: f64, _| format!("{:02}", value as u8);
+                        u.horizontal(|u| {
+                            u.label(label);
+                            u.add(egui::DragValue::new(hour).range(0..=23).custom_formatter(two_digits));
+                            u.label(":");
+                            u.add(egui::DragValue::new(minute).range(0..=59).custom_formatter(two_digits));
+                        });
+                    };
+                    show_time(u, "开始", &mut night.start_hour, &mut night.start_minute);
+                    show_time(u, "结束", &mut night.end_hour, &mut night.end_minute);
+                    u.add(
+                        egui::Slider::new(&mut night.brightness_pct, NightDimming::BRIGHTNESS)
+                            .text("夜间亮度")
+                            .suffix("%"),
+                    );
+                });
+                u.small("按本机时间，可跨午夜；到结束时间恢复原亮度。起止相同不调暗。");
+                u.small("只调暗副屏和实时／模拟预览的像素，不控制硬件背光。");
             });
             ui.horizontal_wrapped(|u| {
                 u.add(egui::Slider::new(&mut self.draft.display.fps, 1..=5).text("静态 FPS"));

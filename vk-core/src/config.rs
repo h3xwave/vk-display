@@ -522,6 +522,68 @@ impl Default for DisplayColor {
     }
 }
 
+/// Local-time software output levels; not part of a portable theme.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NightDimming {
+    pub enabled: bool,
+    pub start_hour: u8,
+    pub start_minute: u8,
+    pub end_hour: u8,
+    pub end_minute: u8,
+    pub brightness_pct: u8,
+}
+impl NightDimming {
+    pub const BRIGHTNESS: std::ops::RangeInclusive<u8> = 5..=100;
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn valid(&self) -> bool {
+        self.start_hour < 24
+            && self.end_hour < 24
+            && self.start_minute < 60
+            && self.end_minute < 60
+            && Self::BRIGHTNESS.contains(&self.brightness_pct)
+    }
+
+    pub fn scheduled(&self) -> bool {
+        self.enabled
+            && self.brightness_pct < 100
+            && (self.start_hour, self.start_minute) != (self.end_hour, self.end_minute)
+    }
+
+    /// Half-open local wall-clock interval, wrapping at midnight when needed.
+    pub fn brightness_at(&self, hour: u8, minute: u8) -> u8 {
+        let now = (hour, minute);
+        let start = (self.start_hour, self.start_minute);
+        let end = (self.end_hour, self.end_minute);
+        let in_window = if start < end {
+            start <= now && now < end
+        } else {
+            start <= now || now < end
+        };
+        if self.scheduled() && in_window {
+            self.brightness_pct
+        } else {
+            100
+        }
+    }
+}
+impl Default for NightDimming {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 22,
+            start_minute: 0,
+            end_hour: 7,
+            end_minute: 0,
+            brightness_pct: 50,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Display {
@@ -533,6 +595,8 @@ pub struct Display {
     pub grid_snap: bool,
     #[serde(skip_serializing_if = "DisplayColor::is_identity")]
     pub color: DisplayColor,
+    #[serde(skip_serializing_if = "NightDimming::is_default")]
+    pub night_dimming: NightDimming,
 }
 impl Default for Display {
     fn default() -> Self {
@@ -543,6 +607,7 @@ impl Default for Display {
             clear_on_exit: true,
             grid_snap: false,
             color: DisplayColor::default(),
+            night_dimming: NightDimming::default(),
         }
     }
 }
@@ -909,6 +974,9 @@ impl Config {
         self.background.validate()?;
         if !self.display.color.valid() {
             return Err(invalid("输出对比度或 Gamma 超出范围"));
+        }
+        if !self.display.night_dimming.valid() {
+            return Err(invalid("夜间调暗时间或亮度超出范围"));
         }
         if !self.page_rotation.valid() {
             return Err(invalid("画布页轮播间隔或页名称无效"));
@@ -1293,6 +1361,92 @@ mod tests {
             };
             assert!(config.to_toml().is_err());
         }
+    }
+
+    #[test]
+    fn night_dimming_is_optional_local_and_obeys_half_open_windows() {
+        let mut config: Config = toml::from_str("[display]\nfps = 3\n").unwrap();
+        let mut night = config.display.night_dimming;
+        assert_eq!(night, NightDimming::default());
+        assert_eq!(night.brightness_at(23, 0), 100);
+        assert!(
+            !config
+                .to_toml()
+                .unwrap()
+                .contains("[display.night_dimming]")
+        );
+
+        night.enabled = true;
+        night.start_minute = 15;
+        night.end_minute = 30;
+        night.brightness_pct = 37;
+        for (hour, minute, brightness) in [
+            (22, 14, 100),
+            (22, 15, 37),
+            (23, 59, 37),
+            (0, 0, 37),
+            (7, 29, 37),
+            (7, 30, 100),
+        ] {
+            assert_eq!(night.brightness_at(hour, minute), brightness);
+        }
+        config.display.night_dimming = night;
+        let saved = config.to_toml().unwrap();
+        assert!(saved.contains("[display.night_dimming]"));
+        assert_eq!(toml::from_str::<Config>(&saved).unwrap(), config);
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+
+        let mut target = Config::default();
+        Preset::capture("Shared".into(), &config).apply(&mut target);
+        assert_eq!(target.display.night_dimming, NightDimming::default());
+        target.display.night_dimming = night;
+        Preset::capture("Other".into(), &Config::default()).apply(&mut target);
+        assert_eq!(target.display.night_dimming, night);
+
+        for invalid in [
+            NightDimming {
+                start_hour: 24,
+                ..night
+            },
+            NightDimming {
+                start_minute: 60,
+                ..night
+            },
+            NightDimming {
+                end_hour: 24,
+                ..night
+            },
+            NightDimming {
+                end_minute: 60,
+                ..night
+            },
+            NightDimming {
+                brightness_pct: 4,
+                ..night
+            },
+            NightDimming {
+                brightness_pct: 101,
+                ..night
+            },
+        ] {
+            config.display.night_dimming = invalid;
+            assert!(config.to_toml().is_err());
+        }
+
+        night.start_hour = 5;
+        assert_eq!(night.brightness_at(5, 14), 100);
+        assert_eq!(night.brightness_at(5, 15), 37);
+        assert_eq!(night.brightness_at(7, 29), 37);
+        assert_eq!(night.brightness_at(7, 30), 100);
+        night.start_hour = 7;
+        night.start_minute = 30;
+        assert_eq!(night.brightness_at(7, 30), 100);
+        assert!(!night.scheduled());
+        night.enabled = false;
+        config.display.night_dimming = night;
+        let saved = config.to_toml().unwrap();
+        assert_eq!(toml::from_str::<Config>(&saved).unwrap(), config);
     }
 
     #[test]

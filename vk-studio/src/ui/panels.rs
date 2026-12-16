@@ -1488,6 +1488,98 @@ mod status_tests {
     }
 
     #[test]
+    fn device_night_schedule_controls_send_only_display_settings_over_the_regular_draft() {
+        use vk_core::config::NightDimming;
+        let (jobs, requests) = mpsc::sync_channel(8);
+        let (_, replies) = mpsc::sync_channel(4);
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut app = App::new(jobs, replies, Default::default(), PathBuf::new(), None);
+        let mut state = super::super::tests::state("night-fixture", 8);
+        state.mock = true;
+        app.apply_status(state);
+        app.view = View::Device;
+        app.inflight = true;
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400., 1500.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let press_label = |app: &mut App, name| {
+            let output = draw(app, vec![]);
+            draw(app, click(find_painted_label(&output, name).center()));
+        };
+        let set_number = |app: &mut App, painted, typed: &str| {
+            press_label(app, painted);
+            draw(app, vec![egui::Event::Text(typed.into())]);
+            draw(
+                app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        };
+
+        assert!(!app.draft.display.night_dimming.enabled);
+        press_label(&mut app, "夜间软件调暗");
+        press_label(&mut app, "按本地时间调暗");
+        assert!(app.draft.display.night_dimming.enabled);
+        set_number(&mut app, "22", "23");
+        set_number(&mut app, "00", "25");
+        set_number(&mut app, "07", "06");
+        set_number(&mut app, "00", "45");
+        set_number(&mut app, "50%", "36");
+        let night = NightDimming {
+            enabled: true,
+            start_hour: 23,
+            start_minute: 25,
+            end_hour: 6,
+            end_minute: 45,
+            brightness_pct: 36,
+        };
+        assert_eq!(app.draft.display.night_dimming, night);
+
+        app.inflight = false;
+        app.pending_since = Some(Instant::now() - Duration::from_millis(100));
+        draw(&mut app, vec![]);
+        let (instance, base, config) = requests
+            .try_iter()
+            .find_map(|job| match job {
+                Job::DraftUpdate(Request::Update {
+                    instance,
+                    base,
+                    config,
+                }) => Some((instance, base, config)),
+                _ => None,
+            })
+            .expect("normal config request");
+        assert_eq!((instance.as_str(), base), ("night-fixture", 8));
+        let mut expected = app.state.as_ref().unwrap().config.clone();
+        expected.display.night_dimming = night;
+        assert_eq!(*config, expected);
+        press_label(&mut app, "按本地时间调暗");
+        assert_eq!(
+            app.draft.display.night_dimming,
+            NightDimming {
+                enabled: false,
+                ..night
+            }
+        );
+    }
+
+    #[test]
     fn component_dock_exposes_all_actions_and_routes_each_click_to_the_draft_only() {
         use vk_core::config::Metric;
         for width in [430., 720.] {

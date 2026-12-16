@@ -1,24 +1,43 @@
 //! Copy the existing RGBA renderer output into the transport buffer.
 use vk_core::config::DisplayColor;
 
-#[derive(Default)]
 pub(crate) struct OutputColor {
-    settings: DisplayColor,
+    settings: (DisplayColor, u8),
     lut: Option<[u8; 256]>,
+}
+impl Default for OutputColor {
+    fn default() -> Self {
+        Self {
+            settings: (DisplayColor::default(), 100),
+            lut: None,
+        }
+    }
 }
 
 impl OutputColor {
-    pub(crate) fn copy_frame(&mut self, settings: DisplayColor, src: &[u8], dst: &mut [u8]) {
+    pub(crate) fn copy_frame(
+        &mut self,
+        color: DisplayColor,
+        brightness_pct: u8,
+        src: &[u8],
+        dst: &mut [u8],
+    ) {
+        let settings = (color, brightness_pct);
         if self.settings != settings {
             self.settings = settings;
-            self.lut = if settings.is_identity() {
+            self.lut = if color.is_identity() && brightness_pct == 100 {
                 None
             } else {
-                let contrast = f32::from(settings.contrast_pct) / 100.;
-                let exponent = 100. / f32::from(settings.gamma_pct);
+                let contrast = f32::from(color.contrast_pct) / 100.;
+                let exponent = 100. / f32::from(color.gamma_pct);
                 Some(std::array::from_fn(|n| {
-                    let x = ((n as f32 / 255. - 0.5) * contrast + 0.5).clamp(0., 1.);
-                    (255. * x.powf(exponent)).round() as u8
+                    let corrected = if color.is_identity() {
+                        n as u8
+                    } else {
+                        let x = ((n as f32 / 255. - 0.5) * contrast + 0.5).clamp(0., 1.);
+                        (255. * x.powf(exponent)).round() as u8
+                    };
+                    ((u16::from(corrected) * u16::from(brightness_pct) + 50) / 100) as u8
                 }))
             };
         }
@@ -72,7 +91,7 @@ mod tests {
         assert_eq!(&raw[at_right..at_right + 4], &[23, 61, 137, 255]);
 
         let mut output = vec![0; RGBA_BYTES];
-        OutputColor::default().copy_frame(config.display.color, raw, &mut output);
+        OutputColor::default().copy_frame(config.display.color, 100, raw, &mut output);
         assert_eq!(&output[..4], &[199, 155, 105, 255]);
         assert_eq!(&output[at_right..at_right + 4], &[85, 115, 167, 255]);
         let mut wire = vec![0; FRAME_BYTES];
@@ -165,7 +184,7 @@ mod tests {
             };
             let raw = renderer.render(&cfg, &reading, &root, 0);
             assert_eq!(&raw[png..png + 4], &[64, 128, 192, 255]);
-            correction.copy_frame(cfg.display.color, raw, &mut output);
+            correction.copy_frame(cfg.display.color, 100, raw, &mut output);
             assert_eq!(&output[png..png + 4], &[118, 161, 199, 255]);
 
             let sequence = writer.publish(&output).unwrap();
@@ -205,7 +224,7 @@ mod tests {
                 ..reading
             };
             let raw = renderer.render(&cfg, &next, &root, 0);
-            correction.copy_frame(cfg.display.color, raw, &mut output);
+            correction.copy_frame(cfg.display.color, 100, raw, &mut output);
             let text_changed = (text_area.y..text_area.y + text_area.height).any(|y| {
                 (text_area.x..text_area.x + text_area.width).any(|x| {
                     let at = pixel(x as usize, y as usize);
@@ -217,6 +236,29 @@ mod tests {
                 "the calibrated text region still follows the live value"
             );
             assert_eq!(&output[png..png + 4], &viewport[png..png + 4]);
+
+            correction.copy_frame(cfg.display.color, 50, raw, &mut output);
+            assert_eq!(&output[png..png + 4], &[59, 81, 100, 255]);
+            let sequence = writer.publish(&output).unwrap();
+            assert_eq!(
+                reader.read(previous_sequence, &mut viewport).unwrap(),
+                Some(sequence)
+            );
+            previous_sequence = sequence;
+            assert_eq!(viewport, output);
+            encode(&viewport, &mut expected_wire, Rotation::Cw90).unwrap();
+            let (packet, _) = Reqs::default()
+                .wire_frame(true, &output, &mut wire, &black_wire)
+                .unwrap();
+            assert_eq!(packet, expected_wire.as_slice());
+            let explicit_black = Reqs {
+                black: true,
+                ..Reqs::default()
+            };
+            let (packet, _) = explicit_black
+                .wire_frame(true, &output, &mut wire, &black_wire)
+                .unwrap();
+            assert_eq!(packet, black_wire.as_slice());
         }
         drop(reader);
         drop(writer);
@@ -285,7 +327,7 @@ mod tests {
                 0,
                 Some(now + Duration::from_millis(elapsed)),
             );
-            correction.copy_frame(cfg.display.color, src, &mut frame);
+            correction.copy_frame(cfg.display.color, 100, src, &mut frame);
             frame[edge..edge + 4].try_into().unwrap()
         };
         let normal = pixel(&hot, 0);
@@ -311,30 +353,32 @@ mod tests {
         let mut transform = OutputColor::default();
         let src = [64, 128, 192, 137, 0, 255, 128, 254];
         let mut dst = [0; 8];
-        transform.copy_frame(DisplayColor::default(), &src, &mut dst);
+        transform.copy_frame(DisplayColor::default(), 100, &src, &mut dst);
         assert_eq!(dst, src);
         assert!(transform.lut.is_none());
+        transform.copy_frame(DisplayColor::default(), 50, &src, &mut dst);
+        assert_eq!(dst, [32, 64, 96, 137, 0, 128, 64, 254]);
         let contrast = DisplayColor {
             contrast_pct: 120,
             gamma_pct: 100,
         };
-        transform.copy_frame(contrast, &src, &mut dst);
+        transform.copy_frame(contrast, 100, &src, &mut dst);
         assert_eq!(dst, [51, 128, 205, 137, 0, 255, 128, 254]);
         let bright = DisplayColor {
             gamma_pct: 200,
             ..contrast
         };
-        transform.copy_frame(bright, &src, &mut dst);
+        transform.copy_frame(bright, 100, &src, &mut dst);
         assert_eq!(dst, [114, 181, 229, 137, 0, 255, 181, 254]);
-        transform.copy_frame(bright, &src, &mut dst);
+        transform.copy_frame(bright, 100, &src, &mut dst);
         assert_eq!(dst, [114, 181, 229, 137, 0, 255, 181, 254]);
         let dim = DisplayColor {
             contrast_pct: 100,
             gamma_pct: 50,
         };
-        transform.copy_frame(dim, &src, &mut dst);
+        transform.copy_frame(dim, 100, &src, &mut dst);
         assert_eq!(dst, [16, 64, 145, 137, 0, 255, 64, 254]);
-        transform.copy_frame(DisplayColor::default(), &src, &mut dst);
+        transform.copy_frame(DisplayColor::default(), 100, &src, &mut dst);
         assert_eq!(dst, src);
         assert!(transform.lut.is_none());
     }

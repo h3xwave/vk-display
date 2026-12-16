@@ -238,6 +238,23 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert rgb(corrected, 959, 0) == [85, 115, 167]
         assert state()["config"]["display"]["color"] == colored_config["display"]["color"]
 
+        local = time.localtime()
+        now_minutes = local.tm_hour * 60 + local.tm_min
+        start_hour, start_minute = divmod((now_minutes - 120) % (24 * 60), 60)
+        end_hour, end_minute = divmod((now_minutes + 120) % (24 * 60), 60)
+        colored_config["display"]["night_dimming"] = {
+            "enabled": True, "start_hour": start_hour, "start_minute": start_minute,
+            "end_hour": end_hour, "end_minute": end_minute, "brightness_pct": 50,
+        }
+        original = state()
+        assert request("update", instance=original["instance"], base=original["revision"],
+                       config=colored_config)["ok"]
+        wait_until(lambda: state()["frame_no"] > original["frame_no"])
+        night = snap("output-night.bmp")
+        assert rgb(night, 0, 0) == [100, 78, 53]
+        assert rgb(night, 959, 0) == [43, 58, 84]
+        assert state()["config"]["display"]["night_dimming"] == colored_config["display"]["night_dimming"]
+
         # A 75% contrast curve lifts ordinary source black; explicit blackout must bypass it.
         black = request("black")["state"]
         wait_until(lambda: state()["frame_no"] > black["frame_no"])
@@ -250,7 +267,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         neutral = snap("output-color-reset.bmp")
         assert rgb(neutral, 0, 0) == gradient_colors[1]
         assert rgb(neutral, 959, 0) == gradient_colors[0]
-        print("output color adjusts shared mock RGB, preserves orientation and bypasses blackout: PASS")
+        print("output color and night schedule adjust shared mock RGB, preserve orientation and bypass blackout: PASS")
 
         original = state()
         round_config = json.loads(json.dumps(config))
@@ -405,6 +422,8 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         # A Page owns its framebuffer ID together with GIF and read-only media.
         rotation_config = json.loads(json.dumps(gif_config))
         rotation_config["display"]["fps"] = 5
+        night_settings = colored_config["display"]["night_dimming"]
+        rotation_config["display"]["night_dimming"] = night_settings
         rotation_config["cards"][0]["visible"] = False
         rotation_config["presets"] = [
             {"name": "GIF and media", "cards": [*gif_config["cards"], {
@@ -434,10 +453,12 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
 
         shown = wait_until(lambda: page_frame("GIF and media"), sleep=.05, limit=8)
         assert shown["frame_id"] != working_frame["frame_id"]
-        wait_until(lambda: gif_matches("rotation-gif-blue.bmp", gif_blue), sleep=.05)
+        dim_gif_blue = [(channel + 1) // 2 for channel in gif_blue]
+        wait_until(lambda: gif_matches("rotation-gif-blue.bmp", dim_gif_blue), sleep=.05)
         projected = state()
         assert projected["revision"] == revision and projected["reading"]["music"]["title"]
         assert projected["config"]["cards"][0]["visible"] is False
+        assert projected["config"]["display"]["night_dimming"] == night_settings
         assert cfg.read_bytes() == working_file
         assert request("pause")["ok"]
         assert request("output_frame")["frame_page"] == "GIF and media"
@@ -447,7 +468,7 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         restored = wait_until(lambda: page_frame(None))
         assert restored["frame_id"] not in (working_frame["frame_id"], shown["frame_id"])
         assert state()["reading"]["music"] is None and cfg.read_bytes() == working_file
-        print("scheduled saved page supplies GIF and read-only media with its own framebuffer ID: PASS")
+        print("scheduled saved page supplies a dimmed GIF and read-only media with its own framebuffer ID: PASS")
 
         # A provider change invalidates previously published GPU data before
         # the new sampling cycle starts, even if that provider is simulated.
