@@ -84,6 +84,11 @@ pub(super) fn build(icon: Icon) -> Path {
                 line(p, &[(17.75, x), (20.65, x)]);
             }
         }
+        Icon::Text => {
+            line(p, &[(5., 7.), (5., 4.), (19., 4.), (19., 7.)]);
+            line(p, &[(12., 4.), (12., 20.)]);
+            line(p, &[(8., 20.), (16., 20.)]);
+        }
         Icon::Disk => {
             // A hard-drive platter and short actuator, not a screen bezel.
             rounded_rect(p, [4.6, 3.4, 19.4, 20.6], 2.35);

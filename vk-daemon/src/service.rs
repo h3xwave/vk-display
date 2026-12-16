@@ -1592,6 +1592,42 @@ mod tests {
     }
 
     #[test]
+    fn demo_text_card_refreshes_on_sample_and_clears_expired_values() {
+        use vk_core::config::Card;
+
+        let cfg = Config {
+            cards: vec![Card::metric(Metric::Text)],
+            ..Config::default()
+        };
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut demo = Basic::new(true);
+        let mut live = Reading::default();
+        let mut renderer = Renderer::new();
+        let mut frame = |r: &Reading| {
+            renderer
+                .render(&cfg, r, std::path::Path::new(""), 0)
+                .to_vec()
+        };
+        let empty = frame(&live);
+        let start = plan.waiting_since;
+        let mut previous = empty.clone();
+        for n in 0..2 {
+            let now = start + cfg.sensor.sample_interval() * n;
+            let sample = demo.sample_for(&cfg.sensor, plan.music, now);
+            assert!(plan.apply(plan.epoch, sample, &mut live, &cfg, now, now));
+            let pixels = frame(&live);
+            assert_ne!(pixels, previous);
+            assert_eq!(pixels, frame(&live.for_status()));
+            previous = pixels;
+        }
+        assert!(plan.expire(
+            start + cfg.sensor.sample_interval() + plan.timeout(),
+            &mut live
+        ));
+        assert_eq!(frame(&live), empty);
+    }
+
+    #[test]
     fn combined_clock_date_and_music_progress_survive_sensor_reconfiguration() {
         use vk_core::{
             config::{Card, SensorSource},

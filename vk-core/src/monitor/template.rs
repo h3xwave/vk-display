@@ -1,0 +1,359 @@
+//! Single-pass substitution of numeric readings; never evaluates expressions.
+use super::{Reading, Renderer, Tile, bytes_to_gb, ratio};
+use crate::config::is_template_char;
+use std::fmt::Display;
+
+type Field = (&'static str, &'static str, fn(&Reading) -> Option<String>);
+
+fn number(value: Option<impl Display>) -> Option<String> {
+    value.map(|n| n.to_string())
+}
+
+fn gib(value: Option<u64>) -> Option<String> {
+    value.map(|n| format!("{:.1}", bytes_to_gb(n)))
+}
+
+fn kib_s(value: Option<f64>) -> Option<String> {
+    value
+        .filter(|n| n.is_finite() && *n >= 0.)
+        .map(|n| format!("{:.1}", n / 1024.))
+}
+
+// The inspector and the renderer share this allowlist. Values have no suffix:
+// the user chooses where (and whether) to place each unit in the text.
+const FIELDS: &[Field] = &[
+    ("cpu_pct", "CPU 负载 (%)", |r| number(r.cpu_pct)),
+    ("cpu_temp", "CPU 温度 (°C)", |r| number(r.cpu_temp)),
+    ("cpu_watts", "CPU 功耗 (W)", |r| number(r.cpu_watts)),
+    ("cpu_mhz", "CPU 频率 (MHz)", |r| number(r.cpu_mhz)),
+    ("gpu_pct", "GPU 负载 (%)", |r| number(r.gpu_pct)),
+    ("gpu_temp", "GPU 温度 (°C)", |r| number(r.gpu_temp)),
+    ("gpu_watts", "GPU 功耗 (W)", |r| number(r.gpu_watts)),
+    ("gpu_mhz", "GPU 频率 (MHz)", |r| number(r.gpu_mhz)),
+    ("ram_pct", "内存占用 (%)", |r| {
+        number(ratio(r.ram_used, r.ram_total))
+    }),
+    ("ram_used_gib", "已用内存 (GiB)", |r| gib(r.ram_used)),
+    ("ram_total_gib", "总内存 (GiB)", |r| gib(r.ram_total)),
+    ("vram_used_gib", "已用显存 (GiB)", |r| gib(r.vram_used)),
+    ("vram_total_gib", "总显存 (GiB)", |r| gib(r.vram_total)),
+    ("system_watts", "整机功耗 (W)", |r| {
+        number(r.system_watts)
+    }),
+    ("up_kib_s", "上传 (KiB/s)", |r| {
+        kib_s(r.up.map(|n| n as f64))
+    }),
+    ("down_kib_s", "下载 (KiB/s)", |r| {
+        kib_s(r.down.map(|n| n as f64))
+    }),
+    ("disk_read_kib_s", "全机磁盘读 (KiB/s)", |r| {
+        kib_s(r.disk_read_bps)
+    }),
+    ("disk_write_kib_s", "全机磁盘写 (KiB/s)", |r| {
+        kib_s(r.disk_write_bps)
+    }),
+    ("fan_rpm", "唯一风扇 (RPM)", |r| {
+        number(r.sole_fan()?.rpm)
+    }),
+    ("fan_pwm", "唯一风扇 PWM (%)", |r| {
+        number(r.sole_fan()?.duty_percent())
+    }),
+];
+
+pub fn fields() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FIELDS.iter().map(|&(key, label, _)| (key, label))
+}
+
+/// Unknown keys and unavailable readings use the same placeholder as other cards.
+/// Leave an unfinished token visible while the user is still typing it.
+pub fn expand(mut text: &str, reading: &Reading) -> String {
+    let mut line = String::with_capacity(text.len());
+    while let Some((literal, tail)) = text.split_once("#{") {
+        let Some((key, rest)) = tail.split_once('}') else {
+            break;
+        };
+        line.push_str(literal);
+        let value = FIELDS
+            .iter()
+            .find(|(id, _, _)| *id == key)
+            .and_then(|(_, _, read)| read(reading));
+        line.push_str(value.as_deref().unwrap_or("--"));
+        text = rest;
+    }
+    line.push_str(text);
+    // A preview can render an in-memory draft before Config::validate.
+    line.retain(is_template_char);
+    line
+}
+
+impl Renderer {
+    pub(super) fn draw_template(
+        &mut self,
+        tile: Tile,
+        text: &str,
+        reading: &Reading,
+        ink: [u8; 4],
+    ) {
+        let line = expand(text, reading);
+        let width = tile.w - 20;
+        let size = self.clock_text_size(&line, width, 2);
+        let buffer = [&self.small, &self.medium, &self.big][usize::from(size)];
+        let height = buffer.metrics().line_height as u32;
+        let origin = (tile.x + 10, tile.y + (tile.h - height) / 2);
+        self.draw_text(origin, size, &line, width, ink, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{Card, Config, Metric, Preset, TEXT_TEMPLATE_LIMIT},
+        monitor::{FanReading, visible_reading_changed},
+    };
+    use std::path::Path;
+
+    #[test]
+    fn literal_unicode_adjacent_repeated_and_incomplete_tokens_do_not_run_expressions() {
+        let r = Reading {
+            cpu_pct: Some(0),
+            gpu_temp: Some(-5),
+            ..Default::default()
+        };
+        assert_eq!(
+            expand(
+                "负载 #{cpu_pct}% #{gpu_temp}°C #{cpu_pct}#{cpu_pct} #1 #{cpu",
+                &r
+            ),
+            "负载 0% -5°C 00 #1 #{cpu"
+        );
+        assert_eq!(
+            expand(
+                "#{cpu_pct+1} #{env:HOME} #{https://example.test} #{} #{missing} #{gpu_pct}",
+                &r
+            ),
+            "-- -- -- -- -- --"
+        );
+        assert_eq!(expand("", &r), "");
+    }
+
+    #[test]
+    fn units_are_fixed_and_ambiguous_or_invalid_samples_are_not_zero() {
+        let mut r = Reading {
+            ram_used: Some(3 << 29),
+            ram_total: Some(2 << 30),
+            down: Some(0),
+            up: Some(1536),
+            disk_read_bps: Some(2048.),
+            disk_write_bps: Some(f64::NAN),
+            fans: vec![FanReading {
+                id: "fan1".into(),
+                rpm: Some(1234),
+                duty_pct: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            expand(
+                "#{ram_pct}% #{ram_used_gib}/#{ram_total_gib} #{up_kib_s}/#{down_kib_s} #{disk_read_kib_s}/#{disk_write_kib_s} #{fan_rpm}/#{fan_pwm}",
+                &r
+            ),
+            "75% 1.5/2.0 1.5/0.0 2.0/-- 1234/0"
+        );
+        r.ram_total = Some(0);
+        r.disk_read_bps = Some(-1.);
+        r.fans.push(FanReading {
+            id: "fan2".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            expand("#{ram_pct} #{disk_read_kib_s} #{fan_rpm} #{fan_pwm}", &r),
+            "-- -- -- --"
+        );
+    }
+
+    #[test]
+    fn old_cards_omit_template_and_new_cards_roundtrip_with_a_single_line_limit() {
+        let mut cfg = Config::default();
+        let old = cfg.to_toml().unwrap();
+        assert!(!old.contains("text_template"));
+        assert_eq!(toml::from_str::<Config>(&old).unwrap(), cfg);
+        cfg.cards = vec![Card::metric(Metric::Text)];
+        cfg.presets.push(Preset::capture("组合".into(), &cfg));
+        cfg.cards[0].text_template = "字".repeat(TEXT_TEMPLATE_LIMIT);
+        assert_eq!(
+            toml::from_str::<Config>(&cfg.to_toml().unwrap()).unwrap(),
+            cfg
+        );
+        cfg.cards[0].text_template.push('字');
+        assert!(cfg.validate().is_err());
+        cfg.cards[0].text_template = "x\ny".into();
+        assert!(cfg.validate().is_err());
+        cfg.cards[0] = Card::metric(Metric::Cpu);
+        cfg.presets.last_mut().unwrap().cards[0]
+            .text_template
+            .push('\t');
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn reject_multiline_templates_in_config_and_portable_presets_before_layout() {
+        let mut cfg = Config {
+            cards: vec![Card::metric(Metric::Text)],
+            ..Default::default()
+        };
+        let reading = Reading::default();
+        for ch in [
+            '\n', '\r', '\t', '\0', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ] {
+            cfg.cards[0].text_template = ch.to_string();
+            assert!(cfg.validate().is_err());
+            let preset = Preset::capture("Text".into(), &cfg);
+            assert!(crate::theme_file::verify_portable(&preset).is_err());
+            assert_eq!(expand(&cfg.cards[0].text_template, &reading), "");
+        }
+        let valid = "温度・かな・한글 e\u{301} #{cpu_temp}";
+        cfg.cards[0].text_template = valid.into();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(expand(valid, &reading), "温度・かな・한글 e\u{301} --");
+    }
+
+    #[test]
+    fn png_card_stays_visible_and_unchanged_when_a_text_binding_updates() {
+        use crate::{WIDTH, image_card::ImageCard, monitor::tiles};
+
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let color = [20, 92, 151, 255];
+        image::RgbaImage::from_pixel(2, 2, image::Rgba(color))
+            .save(root.join("picture.png"))
+            .unwrap();
+        let cfg = Config {
+            cards: vec![
+                Card {
+                    text_template: "CPU #{cpu_pct}% · #{missing}".into(),
+                    ..Card::metric(Metric::Text)
+                },
+                Card {
+                    image: Some(ImageCard {
+                        path: "picture.png".into(),
+                        ..Default::default()
+                    }),
+                    ..Card::metric(Metric::Image)
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+        let a = Reading {
+            cpu_pct: Some(0),
+            ..Default::default()
+        };
+        let b = Reading {
+            cpu_pct: Some(52),
+            ..a.clone()
+        };
+        assert!(visible_reading_changed(&cfg, &a, &b));
+        let mut renderer = Renderer::new();
+        let first = renderer.render(&cfg, &a, &root, 0).to_vec();
+        let second = renderer.render(&cfg, &b, &root, 0);
+        let tiles = tiles(&cfg);
+        let [text, picture] = tiles.as_slice() else {
+            unreachable!();
+        };
+        let center =
+            (picture.y + picture.h / 2) as usize * WIDTH + (picture.x + picture.w / 2) as usize;
+        assert_eq!(first.as_chunks::<4>().0[center], color);
+        assert_eq!(second.as_chunks::<4>().0[center], color);
+        let mut changed = 0;
+        for (i, (old, new)) in first
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(second.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if old != new {
+                let (x, y) = ((i % WIDTH) as u32, (i / WIDTH) as u32);
+                assert!((text.x..text.x + text.w).contains(&x));
+                assert!((text.y..text.y + text.h).contains(&y));
+                changed += 1;
+            }
+        }
+        assert!(changed > 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_json_and_vktheme_without_either_card_kind_still_import() {
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let legacy = br#"{"name":"Legacy layout","cards":[{"metric":"disk","disk_letter":"D"}]}"#;
+        let json = root.join("legacy.json");
+        std::fs::write(
+            &json,
+            [br#"{"version":1,"theme":"#.as_slice(), legacy, b"}"].concat(),
+        )
+        .unwrap();
+        let theme = root.join("legacy.vktheme");
+        std::fs::write(
+            &theme,
+            [
+                b"VKTHEME1".as_slice(),
+                &(legacy.len() as u32).to_le_bytes(),
+                legacy,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let from_json = crate::theme_file::import(&json).unwrap();
+        let (from_theme, asset) = crate::theme_package::import(&theme)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert_eq!(from_theme, from_json);
+        assert!(asset.is_none());
+        assert!(from_json.visual.is_none());
+        let card = &from_json.cards[0];
+        assert_eq!(card.metric, Metric::Disk);
+        assert_eq!(card.disk_letter, Some('D'));
+        assert!(card.image.is_none() && card.text_template.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_visible_rendered_fields_dirty_the_frame_and_match_literal_pixels() {
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "负载 かな 한글 #{cpu_pct}% / #{gpu_temp}°C".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Default::default()
+        };
+        let mut a = Reading::default();
+        let mut b = Reading {
+            cpu_pct: Some(0),
+            gpu_temp: Some(48),
+            ..Default::default()
+        };
+        let mut renderer = Renderer::new();
+        let mut render =
+            |cfg: &Config, r: &Reading| renderer.render(cfg, r, Path::new(""), 0).to_vec();
+        assert!(visible_reading_changed(&cfg, &a, &b));
+        let pixels = render(&cfg, &b);
+        assert_ne!(pixels, render(&cfg, &a));
+        let mut literal = cfg.clone();
+        literal.cards[0].text_template = "负载 かな 한글 0% / 48°C".into();
+        assert_eq!(pixels, render(&literal, &a));
+        a = b.clone();
+        b.gpu_pct = Some(52);
+        assert!(!visible_reading_changed(&cfg, &a, &b));
+        assert_eq!(pixels, render(&cfg, &b));
+        b.gpu_temp = None;
+        assert!(visible_reading_changed(&cfg, &a, &b));
+        cfg.cards[0].visible = false;
+        assert!(!visible_reading_changed(&cfg, &a, &b));
+        assert_eq!(render(&cfg, &a), render(&cfg, &b));
+    }
+}

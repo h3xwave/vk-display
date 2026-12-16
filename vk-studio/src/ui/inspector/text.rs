@@ -1,0 +1,144 @@
+use eframe::egui;
+use vk_core::{
+    config::{TEXT_TEMPLATE_LIMIT, is_template_char},
+    monitor::{Reading, template},
+};
+
+pub(super) fn edit(ui: &mut egui::Ui, text: &mut String, reading: Option<&Reading>) {
+    if ui
+        .add(
+            egui::TextEdit::singleline(text)
+                .desired_width(ui.available_width())
+                .char_limit(TEXT_TEMPLATE_LIMIT)
+                .hint_text("CPU #{cpu_pct}%"),
+        )
+        .changed()
+    {
+        text.retain(is_template_char);
+    }
+    let used = text.chars().count();
+    egui::ComboBox::from_id_salt("text_fields")
+        .selected_text("追加指标")
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for (key, label) in template::fields() {
+                let token = format!("#{{{key}}}");
+                if ui
+                    .add_enabled(
+                        used + token.chars().count() <= TEXT_TEMPLATE_LIMIT,
+                        egui::Button::selectable(false, label),
+                    )
+                    .on_hover_text(&token)
+                    .on_disabled_hover_text("剩余字符不足")
+                    .clicked()
+                {
+                    text.push_str(&token);
+                    ui.close();
+                }
+            }
+        });
+    ui.small(format!(
+        "单行最多 {TEXT_TEMPLATE_LIMIT} 字，单位自行输入。未知或缺测显示 --。"
+    ));
+    if let Some(r) = reading {
+        ui.add(egui::Label::new(format!("预览：{}", template::expand(text, r))).wrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{App, Arc, Card, Metric, Paint, PathBuf, mpsc};
+    use super::*;
+
+    #[test]
+    fn text_inspector_edits_and_appends_a_real_field_to_the_draft_only() {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                egui::Shape::Vec(parts) => parts.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        let paint = Paint::from(true, 0);
+        paint.apply(&ctx, true);
+        let (tx, jobs) = mpsc::sync_channel(2);
+        let (_, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+        let mut state = super::super::super::tests::state("text-panel", 1);
+        state.config.cards = vec![Card {
+            text_template: "initial".into(),
+            ..Card::metric(Metric::Text)
+        }];
+        state.reading.cpu_pct = Some(12);
+        state.reading.cpu_temp = Some(51);
+        app.apply_status(state);
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(280., 920.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.inspector_ui(ui, paint));
+                },
+            )
+        };
+        let locate = |app: &mut App, label: &str| {
+            frame(app, vec![])
+                .shapes
+                .iter()
+                .find_map(|s| find(&s.shape, label).filter(|pos| s.clip_rect.contains(*pos)))
+        };
+        let click = |app: &mut App, label: &str| {
+            let pos = locate(app, label).unwrap_or_else(|| panic!("missing {label}"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(app, vec![button(false)]);
+        };
+        frame(&mut app, vec![]);
+        click(&mut app, "initial");
+        let select_all = || egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(
+            &mut app,
+            vec![
+                select_all(),
+                egui::Event::Paste("中\u{2028}かな\u{2029}한\tA\u{85} e\u{301}".into()),
+            ],
+        );
+        assert_eq!(app.draft.cards[0].text_template, "中かな한A e\u{301}");
+        assert!(app.draft.validate().is_ok());
+        frame(
+            &mut app,
+            vec![select_all(), egui::Event::Text("CPU #{cpu_pct}% / ".into())],
+        );
+        click(&mut app, "追加指标");
+        click(&mut app, "CPU 温度 (°C)");
+        assert_eq!(
+            app.draft.cards[0].text_template,
+            "CPU #{cpu_pct}% / #{cpu_temp}"
+        );
+        assert!(locate(&mut app, "预览：CPU 12% / 51").is_some());
+        assert!(app.draft.validate().is_ok());
+        assert!(jobs.try_recv().is_err());
+        app.draft.cards[0].locked = true;
+        assert!(locate(&mut app, "追加指标").is_none());
+    }
+}

@@ -944,7 +944,7 @@ enum DockChoice {
     Add(Card),
 }
 
-const DOCK_ENTRIES: [DockEntry; 14] = [
+const DOCK_ENTRIES: [DockEntry; 15] = [
     DockEntry::metric(Metric::Fan, "风扇转速"),
     DockEntry::metric(Metric::Cpu, "CPU 处理器"),
     DockEntry::metric(Metric::Gpu, "GPU 显卡"),
@@ -957,6 +957,7 @@ const DOCK_ENTRIES: [DockEntry; 14] = [
     DockEntry::instrument(Metric::Gpu, InstrumentShape::Capsule, "胶囊卡片"),
     DockEntry::instrument(Metric::Memory, InstrumentShape::Ring, "环形进度"),
     DockEntry::instrument(Metric::Network, InstrumentShape::Asymmetric, "自定义异形"),
+    DockEntry::metric(Metric::Text, "自定义文本"),
     DockEntry::metric(Metric::Disk, "磁盘容量"),
     DockEntry::metric(Metric::Image, "PNG 图片"),
 ];

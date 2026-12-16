@@ -13,6 +13,7 @@ use std::{
 mod clock;
 mod instruments;
 mod music;
+pub mod template;
 pub use clock::ClockDate;
 pub use music::MusicProgress;
 use tiny_skia::{Paint, Pixmap, Rect, Transform};
@@ -426,6 +427,8 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
             None,
         ),
         Metric::Disk => disk_value(None, r),
+        // A text card has no standalone sensor. Its template needs the full card.
+        Metric::Text => Default::default(),
         Metric::Clock => (
             r.clock.map_or_else(
                 || "--:--:--".into(),
@@ -540,6 +543,10 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
             return true;
         }
         let metric = card.metric;
+        if metric == Metric::Text {
+            return template::expand(&card.text_template, a)
+                != template::expand(&card.text_template, b);
+        }
         if metric == Metric::Disk {
             let (a_capacity, a_io, a_usage) = disk_value(card.disk_letter, a);
             let (b_capacity, b_io, b_usage) = disk_value(card.disk_letter, b);
@@ -856,7 +863,7 @@ impl Renderer {
                 continue;
             }
             if let Some(instrument) = &card.instrument
-                && card.metric != Metric::Disk
+                && !matches!(card.metric, Metric::Disk | Metric::Text)
             {
                 instruments::draw(
                     self,
@@ -932,6 +939,15 @@ impl Renderer {
                 rect(&mut self.frame, b.x, b.y, 3, b.h, card.accent);
             }
             let t = card.metric;
+            if t == Metric::Text {
+                self.draw_template(
+                    b,
+                    &card.text_template,
+                    r,
+                    card.highlight.unwrap_or(main_ink),
+                );
+                continue;
+            }
             let (main, mut detail, activity) = if t == Metric::Disk {
                 disk_value(card.disk_letter, r)
             } else {

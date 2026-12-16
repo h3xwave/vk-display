@@ -27,6 +27,7 @@ pub enum Icon {
     Fan,
     Pump,
     Chip,
+    Text,
     Disk,
     Network,
     Play,
@@ -42,10 +43,11 @@ pub enum Icon {
 
 impl Icon {
     /// Display order: hardware and data, then playback commands.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Fan,
         Self::Pump,
         Self::Chip,
+        Self::Text,
         Self::Disk,
         Self::Network,
         Self::Memory,
@@ -65,6 +67,7 @@ impl Icon {
             Self::Fan => "fan",
             Self::Pump => "pump",
             Self::Chip => "chip",
+            Self::Text => "text",
             Self::Disk => "disk",
             Self::Network => "network",
             Self::Play => "play",
@@ -86,6 +89,7 @@ impl Icon {
             Self::Fan => "风扇",
             Self::Pump => "水泵",
             Self::Chip => "芯片",
+            Self::Text => "文本",
             Self::Disk => "硬盘",
             Self::Network => "网络",
             Self::Play => "播放",
@@ -109,6 +113,7 @@ impl Icon {
             Metric::Fan => Self::Fan,
             Metric::SystemPower => Self::Power,
             Metric::Cpu | Metric::Gpu => Self::Chip,
+            Metric::Text => Self::Text,
             Metric::Memory => Self::Memory,
             Metric::Network => Self::Network,
             Metric::Disk => Self::Disk,

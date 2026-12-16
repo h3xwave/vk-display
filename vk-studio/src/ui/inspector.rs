@@ -1,3 +1,5 @@
+mod text;
+
 use super::{
     dual_fan::{fan_channel_option, fan_id_label, fan_name},
     *,
@@ -196,8 +198,10 @@ impl App {
                 }
                 color_row(u, paint, "边框", &mut c.border, c.accent);
                 if c.instrument.is_none() {
-                    settings_rule(u, paint);
-                    color_row(u, paint, "进度条", &mut c.progress, c.accent);
+                    if c.metric != Metric::Text {
+                        settings_rule(u, paint);
+                        color_row(u, paint, "进度条", &mut c.progress, c.accent);
+                    }
                     settings_rule(u, paint);
                     color_row(u, paint, "数值高亮", &mut c.highlight, [242, 246, 253, 255]);
                 }
@@ -267,14 +271,16 @@ impl App {
                                 u.selectable_value(&mut c.style, style, style.label());
                             }
                         });
-                    settings_rule(u, paint);
-                    setting_switch(u, "进度条", &mut c.show_bar, paint);
-                    if c.metric != Metric::Clock {
+                    if c.metric != Metric::Text {
                         settings_rule(u, paint);
-                        setting_switch(u, "温度、功耗和显存", &mut c.show_details, paint);
+                        setting_switch(u, "进度条", &mut c.show_bar, paint);
+                        if c.metric != Metric::Clock {
+                            settings_rule(u, paint);
+                            setting_switch(u, "温度、功耗和显存", &mut c.show_details, paint);
+                        }
+                        settings_rule(u, paint);
+                        setting_switch(u, "标题分割线", &mut c.show_divider, paint);
                     }
-                    settings_rule(u, paint);
-                    setting_switch(u, "标题分割线", &mut c.show_divider, paint);
                     u.horizontal(|u| {
                         for [r, g, b] in [
                             [0, 122, 255],
@@ -376,7 +382,7 @@ impl App {
         let card = &mut self.draft.cards[self.active];
         title(ui, "组件形状与样式", paint);
         section(ui, paint, |u| {
-            if card.metric != Metric::Disk {
+            if !matches!(card.metric, Metric::Disk | Metric::Text) {
                 u.label(eyebrow("组件形状", paint));
                 let shape = card
                     .instrument
@@ -429,7 +435,15 @@ impl App {
             });
             if card.metric != before {
                 card.disk_letter = None;
-                if card.metric == Metric::Disk {
+                if card.metric == Metric::Text {
+                    card.text_template = vk_core::config::DEFAULT_TEXT_TEMPLATE.into();
+                    if !card.style.supports(card.metric) {
+                        card.style = vk_core::config::CardStyle::Classic;
+                    }
+                } else {
+                    card.text_template.clear();
+                }
+                if matches!(card.metric, Metric::Disk | Metric::Text) {
                     card.instrument = None;
                 } else if card.metric == Metric::Fan && card.instrument.is_none() {
                     set_shape(card, InstrumentShape::Dial);
@@ -491,6 +505,10 @@ impl App {
                     i.fan_id.as_deref(),
                     i.fan_field,
                 ));
+            } else if card.metric == Metric::Text {
+                u.push_id(("text_template", self.active), |u| {
+                    text::edit(u, &mut card.text_template, reading);
+                });
             } else if card.metric == Metric::Disk {
                 let selected = card
                     .disk_letter
@@ -916,6 +934,7 @@ fn metric_info(metric: Metric) -> (&'static str, &'static str) {
         Metric::Gpu => ("硬件监控", "显示显卡负载、显存和功耗。"),
         Metric::Memory => ("硬件监控", "显示内存用量与占用比例。"),
         Metric::Network => ("网络监控", "显示当前上传和下载速率。"),
+        Metric::Text => ("文本", "组合多个实时指标。"),
         Metric::Disk => ("硬件监控", "显示所选本地卷的容量。"),
         Metric::Music => ("媒体播放", "显示曲目、艺人和可用的封面。"),
         Metric::Clock => ("时间", "显示本机时间，可在显示选项里隐藏日期和星期。"),
@@ -1008,7 +1027,9 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
                 line(x, 2., x, 6.);
             }
         }
-        Metric::Disk | Metric::Image => super::canvas_stage::component_icon(p, c, m, color),
+        Metric::Disk | Metric::Image | Metric::Text => {
+            super::canvas_stage::component_icon(p, c, m, color);
+        }
         Metric::Network => {
             line(-5., 7., -5., -6.);
             line(-5., -6., -8., -3.);

@@ -233,6 +233,11 @@ pub(super) fn component_icon(painter: &Painter, c: egui::Pos2, metric: Metric, i
             }
             line(-4., 1., 4., 1.);
         }
+        Metric::Text => {
+            line(-5., -5., 5., -5.);
+            line(0., -5., 0., 5.);
+            line(-3., 5., 3., 5.);
+        }
         Metric::Disk => {
             box_at(-7., -4., 7., 4., 2.);
             line(-5., 0., 1., 0.);

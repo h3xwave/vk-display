@@ -291,10 +291,14 @@ mod tests {
                     disk_letter: Some('D'),
                     ..Card::metric(Metric::Disk)
                 },
+                Card {
+                    text_template: "CPU #{cpu_pct}% · 温度 #{cpu_temp}°C".into(),
+                    ..Card::metric(Metric::Text)
+                },
             ],
             ..Default::default()
         };
-        let mut preset = Preset::capture("Two layers".into(), &cfg);
+        let mut preset = Preset::capture("Three layers".into(), &cfg);
         let json = root.join("shared.json");
         let package = root.join("shared.vktheme");
         theme_file::export(&json, preset.clone()).unwrap();
@@ -317,25 +321,30 @@ mod tests {
             );
         }
 
-        // Neither portable format may inject a local picture reference on import.
-        std::fs::write(
-            &json,
-            serde_json::to_vec(&serde_json::json!({"version":1, "theme":preset})).unwrap(),
-        )
-        .unwrap();
-        assert!(theme_file::import(&json).is_err());
-        let layout = serde_json::to_vec(&preset).unwrap();
-        std::fs::write(
-            &package,
-            [
-                b"VKTHEME1".as_slice(),
-                &(layout.len() as u32).to_le_bytes(),
-                &layout,
-            ]
-            .concat(),
-        )
-        .unwrap();
-        assert!(theme_package::import(&package).is_err());
+        // Neither format may load a picture from a supplied path, or
+        // bypass the single-line rule when all assets have been removed.
+        let mut invalid_text = expected.clone();
+        invalid_text.cards[2].text_template.push('\u{2028}');
+        for invalid in [&preset, &invalid_text] {
+            std::fs::write(
+                &json,
+                serde_json::to_vec(&serde_json::json!({"version": 1, "theme": invalid})).unwrap(),
+            )
+            .unwrap();
+            let layout = serde_json::to_vec(invalid).unwrap();
+            std::fs::write(
+                &package,
+                [
+                    b"VKTHEME1".as_slice(),
+                    &(layout.len() as u32).to_le_bytes(),
+                    &layout,
+                ]
+                .concat(),
+            )
+            .unwrap();
+            assert!(theme_file::import(&json).is_err());
+            assert!(theme_package::import(&package).is_err());
+        }
 
         let wallpaper = RgbaImage::from_pixel(2, 2, image::Rgba([12, 34, 56, 255]));
         wallpaper.save(root.join("wall.png")).unwrap();

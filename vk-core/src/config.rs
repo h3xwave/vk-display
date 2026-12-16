@@ -9,10 +9,19 @@ use std::{
 };
 
 pub const MAX_CONFIG: usize = 32 * 1024;
+pub const TEXT_TEMPLATE_LIMIT: usize = 180;
+pub const DEFAULT_TEXT_TEMPLATE: &str = "CPU #{cpu_pct}%  ·  GPU #{gpu_pct}%";
+
+/// Unicode line and paragraph separators are not classified as control characters.
+pub fn is_template_char(ch: char) -> bool {
+    !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Metric {
     Fan,
+    Text,
     SystemPower,
     Cpu,
     Gpu,
@@ -24,7 +33,7 @@ pub enum Metric {
     Image,
 }
 impl Metric {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Fan,
         Self::Cpu,
         Self::Gpu,
@@ -32,6 +41,7 @@ impl Metric {
         Self::Network,
         Self::Disk,
         Self::SystemPower,
+        Self::Text,
         Self::Clock,
         Self::Music,
         Self::Image,
@@ -39,6 +49,7 @@ impl Metric {
     pub fn label(self) -> &'static str {
         match self {
             Self::Fan => "风扇转速",
+            Self::Text => "自定义文本",
             Self::SystemPower => "系统功耗",
             Self::Cpu => "CPU 处理器",
             Self::Gpu => "GPU 显卡",
@@ -275,6 +286,8 @@ pub struct Card {
     pub instrument: Option<Instrument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<CardPlacement>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text_template: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_letter: Option<char>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,12 +319,22 @@ impl Default for Card {
             highlight: None,
             instrument: None,
             placement: None,
+            text_template: String::new(),
             disk_letter: None,
             image: None,
         }
     }
 }
 impl Card {
+    fn valid_template(&self) -> bool {
+        if self.metric != Metric::Text {
+            return self.text_template.is_empty();
+        }
+        self.instrument.is_none()
+            && self.text_template.chars().count() <= TEXT_TEMPLATE_LIMIT
+            && self.text_template.chars().all(is_template_char)
+    }
+
     pub fn fan_role(&self) -> Option<FanRole> {
         self.instrument
             .as_ref()
@@ -322,6 +345,7 @@ impl Card {
     pub fn metric(metric: Metric) -> Self {
         let accent = match metric {
             Metric::Fan => [0, 212, 178, 255],
+            Metric::Text => [168, 194, 232, 255],
             Metric::SystemPower => [247, 191, 97, 255],
             Metric::Cpu => [110, 183, 254, 255],
             Metric::Gpu => [199, 161, 255, 255],
@@ -337,6 +361,11 @@ impl Card {
             image: (metric == Metric::Image).then(crate::image_card::ImageCard::default),
             span: 1,
             accent,
+            text_template: if metric == Metric::Text {
+                DEFAULT_TEXT_TEMPLATE.into()
+            } else {
+                String::new()
+            },
             instrument: match metric {
                 Metric::Fan => Some(Instrument {
                     shape: InstrumentShape::Dial,
@@ -831,6 +860,7 @@ impl Config {
                 && c.iter().all(|x| {
                     (1..=3).contains(&x.span)
                         && x.placement.is_none_or(CardPlacement::valid)
+                        && x.valid_template()
                         && x.disk_letter
                             .is_none_or(|d| x.metric == Metric::Disk && d.is_ascii_uppercase())
                         && x.image
