@@ -202,6 +202,7 @@ fn saved_canvas_picker_uses_real_ui_update_render_and_reload_without_touching_ot
             dirty_check: false,
             clear_on_exit: false,
             blank_on_lock: true,
+            blank_on_sleep: true,
             grid_snap: true,
             color: DisplayColor {
                 contrast_pct: 82,
@@ -226,6 +227,7 @@ fn saved_canvas_picker_uses_real_ui_update_render_and_reload_without_touching_ot
     config.background.solid = Some([95, 40, 56]);
     config.display.flip = false;
     config.display.blank_on_lock = false;
+    config.display.blank_on_sleep = false;
     config.display.color = DisplayColor::default();
     config.display.night_dimming = NightDimming::default();
     config

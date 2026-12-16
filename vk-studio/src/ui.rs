@@ -1340,6 +1340,14 @@ impl App {
                         self.send(Request::SimulateSessionLock { locked: false });
                     }
                 }
+                if self.state.as_ref().and_then(|s| s.sleep_blanked).is_some() {
+                    if u.button("模拟系统睡眠").clicked() {
+                        self.send(Request::SimulateSystemSleep { suspended: true });
+                    }
+                    if u.button("模拟系统恢复").clicked() {
+                        self.send(Request::SimulateSystemSleep { suspended: false });
+                    }
+                }
             });
         }
         ui.label(RichText::new("推流与传感器配置").strong());
@@ -1403,6 +1411,13 @@ impl App {
                     } else if lock.state == SessionLockState::Unknown && self.draft.display.blank_on_lock {
                         ui.small("未确认 Windows 已解锁，启用后副屏将保持清黑。");
                     }
+                }
+            }
+            if let Some(blanked) = self.state.as_ref().and_then(|s| s.sleep_blanked) {
+                ui.checkbox(&mut self.draft.display.blank_on_sleep, "Windows 睡眠时清黑并暂停副屏推流")
+                    .on_hover_text("收到系统睡眠通知后尝试软件清黑；恢复不解除锁屏、手动暂停或清黑。不控制 Windows 电源。");
+                if self.online && blanked {
+                    ui.small("正在清黑，等待系统恢复通知。");
                 }
             }
             ui.horizontal_wrapped(|u| {
@@ -2776,6 +2791,84 @@ mod tests {
         assert!(app.texture.is_some());
     }
 
+    #[test]
+    fn device_sleep_policy_is_opt_in_and_mock_buttons_never_request_os_power() {
+        const POLICY: &str = "Windows 睡眠时清黑并暂停副屏推流";
+        const SIMULATE: &str = "模拟系统睡眠";
+        fn label(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                egui::Shape::Vec(children) => children.iter().find_map(|child| label(child, text)),
+                _ => None,
+            }
+        }
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let (_, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+        app.view = View::Device;
+        let ctx = egui::Context::default();
+        Paint::from(true, 0).apply(&ctx, true);
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 1900.),
+                    )),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let find = |app: &mut App, text| {
+            frame(app, vec![]).shapes.iter().find_map(|shape| {
+                label(&shape.shape, text).filter(|pos| shape.clip_rect.contains(*pos))
+            })
+        };
+        let click = |app: &mut App, text| {
+            let pos = find(app, text).expect("visible Device control");
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(app, vec![button(false)]);
+        };
+        let mut source = state("sleep-ui", 7);
+        app.apply_status(source.clone());
+        assert!(find(&mut app, POLICY).is_none());
+        source.sleep_blanked = Some(false);
+        app.apply_status(source.clone());
+        assert!(find(&mut app, SIMULATE).is_none());
+        assert!(!app.draft.display.blank_on_sleep);
+        click(&mut app, POLICY);
+        assert!(app.draft.display.blank_on_sleep);
+        assert!(!app.draft.display.blank_on_lock);
+        app.pending_since = Some(Instant::now() - Duration::from_millis(200));
+        frame(&mut app, vec![]);
+        assert!(
+            jobs.try_iter()
+                .any(|job| matches!(job, Job::DraftUpdate(Request::Update {
+            base: 7, config, ..
+        }) if config.display.blank_on_sleep && !config.display.blank_on_lock))
+        );
+        source.demo = true;
+        source.revision = 8;
+        source.config.display.blank_on_sleep = true;
+        app.apply_status(source);
+        click(&mut app, SIMULATE);
+        assert!(jobs.try_iter().any(|job| matches!(
+            job,
+            Job::Request(Request::SimulateSystemSleep { suspended: true })
+        )));
+    }
+
     pub(super) fn state(instance: &str, revision: u64) -> State {
         State {
             daemon_version: None,
@@ -2793,6 +2886,7 @@ mod tests {
             paused: false,
             black: false,
             session_lock: None,
+            sleep_blanked: None,
             demo: false,
             mock: true,
             diagnostic: None,

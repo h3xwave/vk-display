@@ -396,6 +396,64 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert rgb(neutral, 959, 0) == gradient_colors[0]
         print("color/night output and opt-in session masking preserve orientation, manual controls and clear black: PASS")
 
+        # Only demo IPC, never a Windows/system sleep action or hardware access.
+        def signal_sleep(suspended, masked):
+            assert request("simulate_system_sleep", suspended=suspended)["ok"]
+            wait_until(lambda: state().get("sleep_blanked") is masked)
+
+        assert not state()["config"]["display"].get("blank_on_sleep", False)
+        signal_sleep(True, False)
+        assert list(snap("sleep-default-off.bmp", output=True)[:3]) == gradient_colors[1]
+        signal_sleep(False, False)
+        assert request("simulate_session_lock", locked=False)["ok"]
+        wait_until(lambda: state()["session_lock"]["state"] == "unlocked")
+        original = state()
+        sleep_config = json.loads(json.dumps(original["config"]))
+        sleep_config["display"]["blank_on_sleep"] = True
+        sleep_config["display"]["blank_on_lock"] = True
+        assert request("update", instance=original["instance"], base=original["revision"],
+                       config=sleep_config)["ok"]
+        wait_until(lambda: state()["persisted"])
+        original = state()
+        original_bytes = cfg.read_bytes()
+        signal_sleep(True, True)
+        assert not state()["black"] and not state()["paused"]
+        assert not any(snap("sleep-masked.bmp", output=True))
+        assert not show_banner("simulated sleep must reject a banner")
+        stopped_frame = state()["frame_no"]
+        time.sleep(.25)
+        assert state()["frame_no"] == stopped_frame
+        signal_session(True)
+        signal_sleep(False, False)
+        assert state()["session_lock"]["blanked"]
+        assert state()["frame_no"] == stopped_frame
+        assert not any(snap("sleep-resume-locked.bmp", output=True))
+        signal_session(False)
+        wait_until(lambda: state()["frame_no"] > stopped_frame)
+        assert list(snap("sleep-resume-unlocked.bmp", output=True)[:3]) == gradient_colors[1]
+
+        assert request("pause")["state"]["paused"]
+        signal_sleep(True, True)
+        assert not any(snap("sleep-manually-paused.bmp", output=True))
+        signal_sleep(False, False)
+        assert state()["paused"]
+        assert not any(snap("sleep-resume-still-paused.bmp", output=True))
+        assert request("resume")["ok"]
+        wait_until(lambda: not state()["paused"])
+        assert list(snap("sleep-explicit-resume.bmp", output=True)[:3]) == gradient_colors[1]
+
+        assert request("black")["state"]["black"]
+        signal_sleep(True, True)
+        signal_sleep(False, False)
+        assert state()["black"] and not state()["paused"]
+        assert not any(snap("sleep-resume-still-black.bmp", output=True))
+        black_frame = state()["frame_no"]
+        assert request("resume")["ok"]
+        wait_until(lambda: not state()["black"] and state()["frame_no"] > black_frame)
+        assert list(snap("sleep-manual-clear-resumed.bmp", output=True)[:3]) == gradient_colors[1]
+        assert original_bytes == cfg.read_bytes() and original["revision"] == state()["revision"]
+        print("synthetic sleep masking stays separate from session and manual output controls: PASS")
+
         original = state()
         round_config = json.loads(json.dumps(config))
         round_config["background"]["gradient"] = radial

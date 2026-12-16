@@ -87,12 +87,16 @@ def summarize_reply(payload, instances):
     paused = flag(state.get("paused"))
     manual_black = flag(state.get("black"))
     session_blanked = flag(fields(state.get("session_lock")).get("blanked"))
+    sleep_blanked = flag(state.get("sleep_blanked"))
+    # Older daemons omit sleep_blanked entirely; even when enabled, an
+    # explicitly invalid value is not evidence of a clear sleep mask.
+    no_sleep_mask = "sleep_blanked" not in state or sleep_blanked is False
     # A known software blackout control is not a pixel or panel readback.
     # After unlock, a paused output might still hold the black frame.
     effective_software_black = None
-    if manual_black is True or session_blanked is True:
+    if manual_black is True or session_blanked is True or sleep_blanked is True:
         effective_software_black = True
-    elif manual_black is False and session_blanked is False and paused is False:
+    elif manual_black is False and session_blanked is False and no_sleep_mask and paused is False:
         effective_software_black = False
     return "ok", {
         "instance_index": index,
@@ -106,6 +110,7 @@ def summarize_reply(payload, instances):
             "black": manual_black,  # v1 compatibility: manual only
             "manual_black": manual_black,
             "session_blanked": session_blanked,
+            "sleep_blanked": sleep_blanked,
             "effective_software_black": effective_software_black,
             "frame_no": uint(state.get("frame_no")),
             "new_frame_fps": counter(state.get("new_frame_fps")),

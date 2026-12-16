@@ -246,6 +246,7 @@ mod tests {
             paused: false,
             black: false,
             session_lock: None,
+            sleep_blanked: None,
             demo: false,
             mock: true,
             diagnostic: None,

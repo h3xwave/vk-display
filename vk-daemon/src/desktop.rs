@@ -52,6 +52,7 @@ pub enum Event {
     Preset { shown: Arc<[Preset]>, index: usize },
     Quit,
     SessionLock(SessionLockState),
+    SystemSleep(bool),
     SessionEnd(mpsc::SyncSender<()>),
 }
 pub struct Desktop {
@@ -60,6 +61,10 @@ pub struct Desktop {
     hwnd: usize,
 }
 impl Desktop {
+    pub fn has_window(&self) -> bool {
+        self.hwnd != 0
+    }
+
     pub fn stale_menu(&self) {
         let mut n: NOTIFYICONDATAW = unsafe { zeroed() };
         n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -93,6 +98,7 @@ struct Local {
 struct Window {
     local: RefCell<Local>,
     lock: Option<SessionWatch>,
+    power: Option<mpsc::Sender<Event>>,
 }
 
 struct SessionWatch {
@@ -222,6 +228,8 @@ pub fn start(
                 lock: watch_lock
                     .then(|| SessionWatch::for_process(out.clone()))
                     .flatten(),
+                // Only the interactive daemon receives real sleep policy events.
+                power: watch_lock.then(|| out.clone()),
                 local: RefCell::new(Local {
                     out,
                     cfg,
@@ -320,6 +328,14 @@ fn icon(h: HWND, mode: u32) {
         Shell_NotifyIconW(mode, &n);
     }
 }
+fn suspend_notification(event: WPARAM) -> Option<bool> {
+    match event as u32 {
+        PBT_APMSUSPEND => Some(true),
+        PBT_APMRESUMEAUTOMATIC => Some(false),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Window;
     let data = unsafe { p.as_ref() };
@@ -333,10 +349,18 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         return 0;
     }
     if msg == WM_POWERBROADCAST
-        && wp == PBT_APMRESUMEAUTOMATIC as WPARAM
-        && let Some(lock) = lock
+        && let Some(suspended) = suspend_notification(wp)
     {
-        lock.refresh(hwnd);
+        if !suspended && let Some(lock) = lock {
+            // Keep the existing WTS snapshot ahead of the resume edge.
+            lock.refresh(hwnd);
+        }
+        if let Some(out) = data.and_then(|state| state.power.as_ref()) {
+            let _ = out.send(Event::SystemSleep(suspended));
+        }
+        if suspended {
+            return 1;
+        }
     }
     if let Some(mut data) = data.and_then(|x| x.local.try_borrow_mut().ok()) {
         let d = &mut *data;
@@ -705,6 +729,22 @@ mod dpi_tests {
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn only_suspend_and_automatic_resume_change_the_sleep_mask() {
+        assert_eq!(suspend_notification(PBT_APMSUSPEND as WPARAM), Some(true));
+        assert_eq!(
+            suspend_notification(PBT_APMRESUMEAUTOMATIC as WPARAM),
+            Some(false)
+        );
+        assert_eq!(suspend_notification(PBT_APMRESUMESUSPEND as WPARAM), None);
+        assert_eq!(
+            suspend_notification(PBT_APMPOWERSTATUSCHANGE as WPARAM),
+            None
+        );
+        assert_eq!(suspend_notification(PBT_POWERSETTINGCHANGE as WPARAM), None);
+    }
+
     #[test]
     fn only_the_registered_own_session_generates_lock_unlock_events() {
         let (out, events) = mpsc::channel();

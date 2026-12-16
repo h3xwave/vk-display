@@ -88,6 +88,10 @@ pub enum Request {
     SimulateSessionLock {
         locked: bool,
     },
+    /// Deterministic demo only; never changes Windows power state.
+    SimulateSystemSleep {
+        suspended: bool,
+    },
     Update {
         instance: String,
         base: u64,
@@ -384,6 +388,9 @@ pub struct State {
     /// Automatic masking, separate from the user's manual Black/Pause state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_lock: Option<SessionLockStatus>,
+    /// Only the software output mask, not Windows power or a physical display readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_blanked: Option<bool>,
     #[serde(default)]
     pub demo: bool,
     pub mock: bool,
@@ -428,7 +435,9 @@ pub struct State {
 }
 impl State {
     pub fn output_is_black(&self) -> bool {
-        self.black || self.session_lock.is_some_and(|status| status.blanked)
+        self.black
+            || self.session_lock.is_some_and(|status| status.blanked)
+            || self.sleep_blanked == Some(true)
     }
 }
 

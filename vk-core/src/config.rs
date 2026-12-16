@@ -654,6 +654,8 @@ pub struct Display {
     #[serde(skip_serializing_if = "disabled")]
     pub blank_on_lock: bool,
     #[serde(skip_serializing_if = "disabled")]
+    pub blank_on_sleep: bool,
+    #[serde(skip_serializing_if = "disabled")]
     pub grid_snap: bool,
     #[serde(skip_serializing_if = "DisplayColor::is_identity")]
     pub color: DisplayColor,
@@ -668,6 +670,7 @@ impl Default for Display {
             dirty_check: true,
             clear_on_exit: true,
             blank_on_lock: false,
+            blank_on_sleep: false,
             grid_snap: false,
             color: DisplayColor::default(),
             night_dimming: NightDimming::default(),
@@ -1486,6 +1489,23 @@ mod tests {
         assert!(!another.display.blank_on_lock);
         Preset::capture("Default".into(), &another).apply(&mut cfg);
         assert!(cfg.display.blank_on_lock);
+    }
+
+    #[test]
+    fn sleep_software_blank_defaults_off_and_is_not_a_theme_setting() {
+        let mut config: Config = toml::from_str("[display]\nfps = 3\n").unwrap();
+        assert!(!config.display.blank_on_sleep);
+        assert!(!config.to_toml().unwrap().contains("blank_on_sleep"));
+        config.display.blank_on_sleep = true;
+        assert_eq!(
+            toml::from_str::<Config>(&config.to_toml().unwrap()).unwrap(),
+            config
+        );
+        let mut elsewhere = Config::default();
+        Preset::capture("With sleep policy".into(), &config).apply(&mut elsewhere);
+        assert!(!elsewhere.display.blank_on_sleep);
+        Preset::capture("Default".into(), &elsewhere).apply(&mut config);
+        assert!(config.display.blank_on_sleep);
     }
 
     #[test]

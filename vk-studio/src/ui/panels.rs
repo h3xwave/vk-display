@@ -30,6 +30,7 @@ impl App {
                 ("待确认解锁，已清黑", paint.warning)
             }
             Some(s) if s.session_lock.is_some_and(|l| l.blanked) => ("会话锁屏清黑", paint.warning),
+            Some(s) if s.sleep_blanked == Some(true) => ("睡眠软件清黑", paint.warning),
             Some(s) if s.paused => ("推流已暂停", paint.warning),
             Some(s) if s.mock => ("模拟模式", paint.success),
             Some(_) => ("USB 模式", paint.success),

@@ -109,7 +109,7 @@ pub struct Reqs {
     #[cfg(windows)]
     pub quit: bool,
     pub black: bool,
-    pub session_blank: bool,
+    pub automatic_blank: bool,
     #[cfg(windows)]
     pub clear_on_exit: bool,
     #[cfg(windows)]
@@ -122,14 +122,14 @@ impl Reqs {
         let retained = Self {
             pause: self.pause,
             black: self.black,
-            session_blank: self.session_blank,
+            automatic_blank: self.automatic_blank,
             ..Self::default()
         };
         std::mem::replace(self, retained)
     }
 
     pub fn blackout(&self) -> bool {
-        self.black || self.session_blank
+        self.black || self.automatic_blank
     }
 
     /// A clean resend reuses the complete last wire frame. Blackout has its
@@ -155,7 +155,7 @@ impl Reqs {
     }
 
     pub fn should_send(&self, has_frame: bool, dirty: bool, resend_due: bool) -> bool {
-        if self.session_blank {
+        if self.automatic_blank {
             dirty
         } else if self.black {
             dirty || (!self.pause && resend_due)
@@ -400,7 +400,7 @@ mod shutdown_tests {
             let mut req = Reqs {
                 pause,
                 black,
-                session_blank: true,
+                automatic_blank: true,
                 ..Reqs::default()
             };
             let locked = req.take_pending();
@@ -416,11 +416,11 @@ mod shutdown_tests {
             assert_eq!(packet, black_wire);
             assert_eq!(timing, None);
             assert_eq!(
-                (req.pause, req.black, req.session_blank),
+                (req.pause, req.black, req.automatic_blank),
                 (pause, black, true)
             );
 
-            req.session_blank = false;
+            req.automatic_blank = false;
             let manual = req.take_pending();
             assert_eq!(manual.blackout(), black);
             assert_eq!(manual.should_send(true, true, true), black || !pause);

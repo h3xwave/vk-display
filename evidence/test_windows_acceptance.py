@@ -93,6 +93,25 @@ class StatusSnapshotTests(unittest.TestCase):
                     self.assertIs(output[field], value)
                 self.assertIs(output["black"], expected[0])
 
+    def test_software_sleep_blank_uses_only_the_reported_output_mask(self):
+        base = {
+            "mock": False, "black": False, "paused": False,
+            "session_lock": {"blanked": False},
+            "config": {"display": {"blank_on_sleep": True}},
+        }
+        for raw, projected, effective in (
+            (True, True, True), (False, False, False), ("true", None, None),
+        ):
+            with self.subTest(sleep_blanked=raw):
+                output = self.output_of({**base, "sleep_blanked": raw})
+                self.assertIs(output["sleep_blanked"], projected)
+                self.assertIs(output["effective_software_black"], effective)
+        old = self.output_of(base)
+        self.assertIsNone(old["sleep_blanked"])
+        self.assertIs(old["effective_software_black"], False)
+        resumed_paused = self.output_of({**base, "sleep_blanked": False, "paused": True})
+        self.assertIsNone(resumed_paused["effective_software_black"])
+
     def test_software_blackout_does_not_infer_from_settings_or_export_session_details(self):
         output = self.output_of({
             "mock": False, "black": 0, "paused": "false",

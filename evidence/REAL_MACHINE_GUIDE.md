@@ -61,7 +61,7 @@ python -B evidence/windows_acceptance.py sample .\status.json --daemon .\portabl
 
 报告只包含每次读到状态的 UTC 时间、构建号、同一份报告内的后台实例编号、`mock`／`usb_configured`、配置的画布翻转和 FPS、实际软件帧率、独立的渲染与 USB 编码帧号和微秒、后台工作集字节与整机口径 CPU，以及后台已经提供的有限错误类别。不会把路径、传感器名、歌曲、实例原始 ID 或错误原文写进去。`null` 是未知或尚无样本，不是 0；`submission_reported` 只是后台报告发送成功，不是面板回读。诊断级别可为 `pending`，采样不主动刷新检测。一份报告出现不同实例编号时，不把样本当同一次连续运行。
 
-状态报告的 `output` 单列 `manual_black`（手动清黑，旧字段 `black` 保留原义）、`session_blanked`（自动会话遮罩）与 `paused`。其中一项清黑控制明确为真时，`effective_software_black` 为 `true`；两项都明确为假且未暂停时为 `false`；旧后台缺字段、状态不明或手动暂停可能留着冻结黑帧时为 `null`。不输出会话 ID、锁定状态文本或身份信息。该字段只表示可判定的软件清黑控制，`true` 不确认面板已经收到黑帧，`false` 不确认像素明亮、背光开启或实体屏已恢复。即使软件标为可恢复，也要由测试者另记实屏结果。
+状态报告的 `output` 单列 `manual_black`（手动清黑，旧字段 `black` 保留原义）、`session_blanked`（自动会话遮罩）、`sleep_blanked`（自动睡眠遮罩）与 `paused`。其中一项清黑控制明确为真时，`effective_software_black` 为 `true`；已支持的遮罩和手动清黑均确认为假、且未暂停时为 `false`；旧后台省略 `sleep_blanked` 时仍按原手动和会话字段判定；若显式报告了无法识别的睡眠状态，在没有其他已确认清黑的情况下视为未知。必要字段缺失、状态不明或手动暂停可能留着冻结黑帧时为 `null`。不输出会话 ID、锁定状态文本或身份信息。该字段只表示可判定的软件清黑控制，`true` 不确认面板已经收到黑帧，`false` 不确认像素明亮、背光开启或实体屏已恢复。即使软件标为可恢复，也要由测试者另记实屏结果。
 
 退出码 0 仅表示每次状态读取可用；1 表示采集不完整、不可用或手动中断，已获得的样本仍保存在报告；2 表示参数或本地文件错误。已有报告不会被覆盖。用 Studio 的样例数据预览也能采集，但报告会标明 `mock`；离线可用 `sample .\replay.json --from-json .\ctl-status-fixture.json` 重放一份已有回复，不联系后台，报告标记 `replayed_reply`。不要共享未经筛选的原始回复。
 

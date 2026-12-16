@@ -34,6 +34,20 @@ use vk_core::{
     },
 };
 
+#[derive(Default)]
+struct AutomaticBlank(bool);
+
+impl AutomaticBlank {
+    fn update(&mut self, lock_blanked: bool, sleep_blanked: bool) -> bool {
+        let next = lock_blanked || sleep_blanked;
+        std::mem::replace(&mut self.0, next) != next
+    }
+
+    fn active(&self) -> bool {
+        self.0
+    }
+}
+
 pub struct Options {
     pub config: Option<PathBuf>,
     pub usb: bool,
@@ -272,6 +286,22 @@ fn foreground_on_health_tick(
     tick && rotation.observe_foreground(cfg, paused || output_black, read_name)
 }
 
+fn timed_page_tick(
+    rotation: &mut Rotation,
+    cfg: &Config,
+    now: Instant,
+    manual_stopped: bool,
+    sleep_blanked: bool,
+    sleep_started: bool,
+) -> bool {
+    if sleep_started {
+        // Both notifications may be drained together after resumption. In
+        // that case the first unmasked frame still gets a full dwell.
+        rotation.restart_wait();
+    }
+    rotation.advance(cfg, now, manual_stopped || sleep_blanked)
+}
+
 #[derive(Default)]
 struct FrameMotion {
     background: bool,
@@ -485,8 +515,19 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut session_blank = SessionBlank::new(opts.demo);
     let session_lock_supported = (cfg!(windows) && !opts.boot_profile) || opts.demo;
     let lock_enabled = |config: &Config| session_lock_supported && config.display.blank_on_lock;
-    let output_stopped = |config: &Config, lock: &SessionBlank, paused, black| {
-        paused || black || lock.masks_output(lock_enabled(config))
+    let sleep_supported = opts.demo && !opts.usb;
+    #[cfg(windows)]
+    let sleep_supported =
+        sleep_supported || (!opts.demo && !opts.boot_profile && desktop.has_window());
+    let sleep_enabled = |config: &Config| sleep_supported && config.display.blank_on_sleep;
+    let mut sleeping = false;
+    let mut sleep_edge = false;
+    let mut automatic_blank = AutomaticBlank::default();
+    let output_stopped = |config: &Config, lock: &SessionBlank, sleeping, paused, black| {
+        paused
+            || black
+            || lock.masks_output(lock_enabled(config))
+            || (sleep_enabled(config) && sleeping)
     };
     let mut frozen = None::<Vec<u8>>;
     let mut frozen_map = None::<(String, FrameWriter)>;
@@ -561,6 +602,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         controls_changed |= banner.dismiss(&mut renderer);
                     }
                 }
+                Event::SystemSleep(suspended) => {
+                    sleep_edge |= suspended && !sleeping && sleep_enabled(&cfg);
+                    sleeping = suspended;
+                }
                 Event::Quit => quit.store(true, Ordering::Relaxed),
                 Event::SessionEnd(ack) => {
                     session_ack = Some(ack);
@@ -601,7 +646,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     }
                     updated |= local_json.bind_output(
                         rotation.output(&cfg),
-                        output_stopped(&cfg, &session_blank, paused, black),
+                        output_stopped(&cfg, &session_blank, sleeping, paused, black),
                         &mut reading,
                     );
                     if let Err(e) = sink.control(|q| {
@@ -635,7 +680,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             Ok(()) => {
                                 local_json.bind_output(
                                     rotation.output(&cfg),
-                                    output_stopped(&cfg, &session_blank, paused, black),
+                                    output_stopped(&cfg, &session_blank, sleeping, paused, black),
                                     &mut reading,
                                 );
                                 save_due = Some(now + Duration::from_millis(300));
@@ -654,25 +699,37 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         if quit.load(Ordering::Relaxed) {
             break;
         }
-        let lock_changed = session_blank.refresh(lock_enabled(&cfg));
+        let sleep_started = std::mem::take(&mut sleep_edge);
+        if sleep_started {
+            // Even a queued suspend/resume pair must not replay a banner or
+            // keep a previously authorized capture active through sleep.
+            updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
+            json_output_dirty = true;
+            controls_changed |= banner.dismiss(&mut renderer);
+            spectrum.suspend();
+        }
+        session_blank.refresh(lock_enabled(&cfg));
         let session_status = session_blank.status();
-        let auto_blank = session_status.blanked;
+        let sleep_blanked = sleep_enabled(&cfg) && sleeping;
+        let automatic_changed = automatic_blank.update(session_status.blanked, sleep_blanked);
+        let auto_blank = automatic_blank.active();
         let output_black = black || auto_blank;
-        if lock_changed {
+        if automatic_changed {
             if auto_blank {
                 // Covers listener-loss/unknown transitions even without a
                 // lock event; revoke before any normal work this iteration.
                 updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                 image_clock.stop(now);
             }
-            if let Err(e) = sink.control(|q| q.session_blank = auto_blank) {
+            if let Err(e) = sink.control(|q| q.automatic_blank = auto_blank) {
                 diagnostics = Some(e.to_string());
             }
             controls_changed = true;
         }
         controls_changed |= banner.maintain(&mut renderer, now, paused || output_black);
-        // The original timed scene, media and hardware policy stays in place.
         // Only visible output can read a foreground app or admit JSON values.
+        // Timed rotation below treats sleep like a manual display pause
+        // without changing the existing lock-screen dwell behavior.
         let mut page_changed = foreground_on_health_tick(
             &mut rotation,
             &cfg,
@@ -681,7 +738,14 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             output_black,
             foreground_executable,
         );
-        page_changed |= rotation.advance(&cfg, now, paused || black);
+        page_changed |= timed_page_tick(
+            &mut rotation,
+            &cfg,
+            now,
+            paused || black,
+            sleep_blanked,
+            sleep_started,
+        );
         controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
         updated |= text_font.poll(&mut renderer)
@@ -697,7 +761,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             session_status,
         ));
         updated |= number_input.expire(now, &mut reading) && local_number::visible_on(output_cfg);
-        if json_output_dirty || page_changed || lock_changed {
+        if json_output_dirty || page_changed || automatic_changed {
             updated |= local_json.bind_output(output_cfg, paused || output_black, &mut reading);
             json_output_dirty = false;
         }
@@ -815,7 +879,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         let resume_ready = paused && black_resume.ready(output_black);
         let redraw_now = resume_ready || controls_changed || (night_level_changed && !output_black);
         gif_rates_dirty |= controls_changed || resume_ready;
-        let next_frame = if auto_blank && !lock_changed {
+        let next_frame = if auto_blank && !automatic_changed {
             None
         } else if redraw_now || cadence.is_due(now) {
             let image_page_changed = presented_page.as_deref() != rotation.page();
@@ -1026,7 +1090,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         (&req, base),
                         (&instance, version.number),
                         output_black
-                            || output_stopped(&cfg, &session_blank, paused, black)
+                            || output_stopped(&cfg, &session_blank, sleeping, paused, black)
                             || quit.load(Ordering::Relaxed),
                         text,
                     ) {
@@ -1080,7 +1144,9 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     state = false;
                     if req != instance || base != version.number {
                         response = Response::err("后台或配置已变更，请刷新后重试");
-                    } else if output_black || output_stopped(&cfg, &session_blank, paused, black) {
+                    } else if output_black
+                        || output_stopped(&cfg, &session_blank, sleeping, paused, black)
+                    {
                         response = Response::err("输出已暂停或清黑，未接受本机数值");
                     } else {
                         match number_input.push(generation, value, Instant::now(), &mut reading) {
@@ -1110,7 +1176,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         ) {
                             Ok(changed) => {
                                 updated |= changed
-                                    && !output_stopped(&cfg, &session_blank, paused, black)
+                                    && !output_stopped(
+                                        &cfg,
+                                        &session_blank,
+                                        sleeping,
+                                        paused,
+                                        black,
+                                    )
                                     && crate::text_font::visible_on(rotation.output(&cfg));
                             }
                             Err(error) => response = Response::err(error),
@@ -1127,7 +1199,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         controls_changed = true;
                         let cards = crate::local_json::output_cards(
                             rotation.output(&cfg),
-                            output_stopped(&cfg, &session_blank, paused, black),
+                            output_stopped(&cfg, &session_blank, sleeping, paused, black),
                         );
                         if let Err(error) = local_json.configure(settings, cards, &mut reading) {
                             response = Response::err(error);
@@ -1218,6 +1290,15 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         state = false;
                     }
                 }
+                Request::SimulateSystemSleep { suspended } => {
+                    if opts.demo && !opts.usb {
+                        sleep_edge |= suspended && !sleeping && sleep_enabled(&cfg);
+                        sleeping = suspended;
+                    } else {
+                        response = Response::err("系统睡眠演练只允许在模拟模式中使用");
+                        state = false;
+                    }
+                }
                 Request::ReloadImage {
                     instance: req,
                     base,
@@ -1276,7 +1357,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     ) {
                         response = Response::err(e);
                     } else {
-                        let stopped = output_stopped(&cfg, &session_blank, paused, black);
+                        let stopped = output_stopped(&cfg, &session_blank, sleeping, paused, black);
                         if stopped {
                             banner.dismiss(&mut renderer);
                         }
@@ -1312,7 +1393,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         controls_changed = true;
                         local_json.bind_output(
                             rotation.output(&cfg),
-                            output_stopped(&cfg, &session_blank, paused, black),
+                            output_stopped(&cfg, &session_blank, sleeping, paused, black),
                             &mut reading,
                         );
                     }
@@ -1362,7 +1443,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         black = false;
                         local_json.bind_output(
                             rotation.output(&cfg),
-                            output_stopped(&cfg, &session_blank, paused, black),
+                            output_stopped(&cfg, &session_blank, sleeping, paused, black),
                             &mut reading,
                         );
                         if let Err(e) = sink.control(|q| {
@@ -1471,12 +1552,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         encode: health.last_encode,
                     });
                 }
-                let visible_page =
-                    if output_black || output_stopped(&cfg, &session_blank, paused, black) {
-                        None
-                    } else {
-                        presented_page.as_deref()
-                    };
+                let visible_page = if output_black
+                    || output_stopped(&cfg, &session_blank, sleeping, paused, black)
+                {
+                    None
+                } else {
+                    presented_page.as_deref()
+                };
                 response.state = Some(State {
                     daemon_version: Some(vk_core::VERSION.to_owned()),
                     daemon_build: vk_core::build_commit().map(str::to_owned),
@@ -1493,6 +1575,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     paused,
                     black,
                     session_lock: session_lock_supported.then(|| session_blank.status()),
+                    sleep_blanked: sleep_supported.then_some(sleep_blanked),
                     demo: opts.demo,
                     mock: !opts.usb,
                     diagnostic: diagnostics
@@ -2383,6 +2466,87 @@ mod tests {
     }
 
     #[test]
+    fn timed_rotation_keeps_its_page_during_sleep_and_waits_after_resume() {
+        use vk_core::config::Preset;
+        let mut cfg = Config::default();
+        cfg.presets = ["First", "Second"]
+            .map(|name| Preset::capture(name.into(), &cfg))
+            .into_iter()
+            .collect();
+        cfg.page_rotation.enabled = true;
+        cfg.page_rotation.interval_secs = 5;
+        cfg.page_rotation.pages = vec!["First".into(), "Second".into()];
+
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for paused_after_resume in [false, true] {
+            let mut rotation = Rotation::default();
+            rotation.configure(&cfg);
+            let mut tick = |s, manual, sleep, edge| {
+                let changed = timed_page_tick(&mut rotation, &cfg, at(s), manual, sleep, edge);
+                (changed, rotation.page().map(str::to_owned))
+            };
+            let first = (false, Some("First".to_owned()));
+            assert_eq!(tick(0, false, false, false), (false, None));
+            assert_eq!(tick(5, false, false, false), (true, first.1.clone()));
+            assert_eq!(tick(7, false, true, true), first);
+            assert_eq!(tick(30, false, true, false), first);
+            assert_eq!(tick(31, paused_after_resume, false, false), first);
+            let next = if paused_after_resume {
+                // When manually paused, even long past the sleep dwell
+                // nothing advances until the real manual resume.
+                assert_eq!(tick(40, true, false, false), first);
+                assert_eq!(tick(41, false, false, false), first);
+                46
+            } else {
+                36
+            };
+            assert_eq!(tick(next - 1, false, false, false), first);
+            assert_eq!(
+                tick(next, false, false, false),
+                (true, Some("Second".into()))
+            );
+            let second = (false, Some("Second".to_owned()));
+            assert_eq!(tick(60, false, false, true), second);
+            assert_eq!(tick(64, false, false, false), second);
+            assert_eq!(tick(65, false, false, false), (true, Some("First".into())));
+        }
+    }
+
+    #[test]
+    fn sleep_and_lock_share_one_blackout_without_releasing_manual_pause_or_black() {
+        let mut auto = AutomaticBlank::default();
+        let mut sink = crate::sink::Reqs::default();
+        let mut lock = SessionBlank::new(true);
+        lock.observed(SessionLockState::Unlocked);
+        lock.refresh(true);
+        assert!(!auto.update(lock.status().blanked, false));
+        let mut set = |sink: &mut crate::sink::Reqs, lock: &SessionBlank, sleeping, change| {
+            assert_eq!(auto.update(lock.status().blanked, sleeping), change);
+            sink.automatic_blank = auto.active();
+        };
+        set(&mut sink, &lock, true, true);
+        assert!(sink.blackout() && !sink.pause && !sink.black);
+        assert!(sink.should_send(true, true, true));
+        assert!(!sink.should_send(true, false, true));
+        lock.observed(SessionLockState::Locked);
+        lock.refresh(true);
+        set(&mut sink, &lock, true, false);
+        set(&mut sink, &lock, false, false);
+        assert!(sink.blackout(), "a power resume is not a Windows unlock");
+        sink.pause = true;
+        lock.observed(SessionLockState::Unlocked);
+        lock.refresh(true);
+        set(&mut sink, &lock, false, true);
+        assert!(!sink.blackout() && sink.pause);
+        assert!(!sink.should_send(true, true, true));
+        sink.black = true;
+        set(&mut sink, &lock, true, true);
+        set(&mut sink, &lock, false, true);
+        assert!(sink.blackout() && sink.pause && sink.black);
+    }
+
+    #[test]
     fn batched_resume_then_pause_keeps_black_without_advancing_until_the_real_resume() {
         let mut sink = Sink::new(false).unwrap();
         sink.hard = true; // Inspect the normal USB worker mailbox without opening a device.
@@ -2472,7 +2636,7 @@ mod tests {
         };
         blank.observed(SessionLockState::Locked);
         assert!(blank.refresh(true));
-        request.session_blank = blank.status().blanked;
+        request.automatic_blank = blank.status().blanked;
         freeze_black_output(&black, &mut frozen, &mut mapped).unwrap();
         assert!(reader.read(old_seq, &mut copied).unwrap().is_some());
         assert_eq!(copied, black);
@@ -2491,7 +2655,7 @@ mod tests {
         blank.disconnected();
         assert!(!blank.refresh(true));
         assert!(blank.refresh(false));
-        request.session_blank = blank.status().blanked;
+        request.automatic_blank = blank.status().blanked;
         assert!(
             !request.should_send(true, true, true),
             "disabling the option is not Resume"
@@ -2500,7 +2664,7 @@ mod tests {
         assert!(blank.refresh(true));
         blank.observed(SessionLockState::Unlocked);
         assert!(blank.refresh(true));
-        request.session_blank = blank.status().blanked;
+        request.automatic_blank = blank.status().blanked;
         // The OutputFrame handshake selects this frozen buffer when paused.
         assert!(request.pause && !request.blackout());
         assert!(!request.should_send(true, true, true));
