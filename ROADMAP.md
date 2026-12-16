@@ -1,6 +1,6 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 09:11 UTC。主线基准：[`master` 的 `c8f21f3`](https://github.com/h3xwave/vk-display/commit/c8f21f3be7fc9da5b13bcbc0c24536cbe1fdeb6c52986fc0895d142b0ded83e9)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 09:23 UTC。主线基准：[`master` 的 `c8f21f3`](https://github.com/h3xwave/vk-display/commit/c8f21f3be7fc9da5b13bcbc0c24536cbe1fdeb6c52986fc0895d142b0ded83e9)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
 
 ## 当前任务
 
@@ -14,7 +14,7 @@
 | P0：离线鼠标触控演练（[`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 已通过并合入） | 未确认 | 未确认 | 已完成 |
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | 未确认 | 未确认 | 已完成 |
-| P1：[单文件主题包](evidence/VK_THEME_PACKAGE.md)（[修订 `1b0839e`](https://github.com/h3xwave/vk-display/commit/1b0839ef9d0b5bd8c80de2413e6f138afd31d46830527f9a8b35cb79703ce17c) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49754398516) 已过；[PR #2](https://github.com/h3xwave/vk-display/pull/2) 含高编号同名副本去重修正，组合版本另验） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：[单文件主题包](evidence/VK_THEME_PACKAGE.md)（[修订 `1b0839e`](https://github.com/h3xwave/vk-display/commit/1b0839ef9d0b5bd8c80de2413e6f138afd31d46830527f9a8b35cb79703ce17c) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49754398516) 已过；[PR #2](https://github.com/h3xwave/vk-display/pull/2) 修正高编号同名副本去重及 5K 灰度壁纸重新导入失败，保留原通道和位深；待复审） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：本地静态 PNG 图片组件（本地样例已回归，待按最新主线重放及验证；尚未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：其余图层操作、SVG/GIF/MP4 素材组件、字体/图标、模板与状态切图 | — | — | 未开始 |
 | P1：传感器校准（[候选分支](https://github.com/h3xwave/vk-display/tree/dot/vk-sensor-calibration)，[独立 CI](https://github.com/h3xwave/vk-display/actions/runs/49757722867) 通过，未合入） | GPT‑6.3 Astra | persistent | 进行中 |

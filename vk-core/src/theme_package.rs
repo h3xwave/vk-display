@@ -39,18 +39,7 @@ pub fn export(path: &Path, root: &Path, mut theme: Preset) -> io::Result<()> {
     let png = if wallpaper.is_empty() {
         Vec::new()
     } else {
-        // A fresh encoding packages pixels only, not source paths or image metadata.
-        let image = load_wallpaper(&wallpaper, root)?.into_rgba8();
-        let mut out = BoundedImage(Vec::new());
-        PngEncoder::new(&mut out)
-            .write_image(
-                image.as_raw(),
-                image.width(),
-                image.height(),
-                image::ExtendedColorType::Rgba8,
-            )
-            .map_err(io::Error::other)?;
-        out.0
+        encode_png(&load_wallpaper(&wallpaper, root)?, MAX_IMAGE)?
     };
     write_new(path, |file| {
         file.write_all(&MAGIC)?;
@@ -60,13 +49,42 @@ pub fn export(path: &Path, root: &Path, mut theme: Preset) -> io::Result<()> {
     })
 }
 
-struct BoundedImage(Vec<u8>);
+// Preserve channel count and bit depth. Expanding a valid grayscale or RGB
+// wallpaper to RGBA can exceed the very same decode limit on import.
+fn encode_png(image: &image::DynamicImage, limit: usize) -> io::Result<Vec<u8>> {
+    let mut out = BoundedImage {
+        bytes: Vec::new(),
+        limit,
+        overflowed: false,
+    };
+    // Encode pixels only, never the original metadata or source path.
+    let result = PngEncoder::new(&mut out).write_image(
+        image.as_bytes(),
+        image.width(),
+        image.height(),
+        image.color().into(),
+    );
+    // The encoder may write the final PNG chunk on drop and discard its error.
+    if out.overflowed {
+        return Err(invalid("主题背景打包后超过 32 MiB，请缩小原图"));
+    }
+    result.map_err(io::Error::other)?;
+    Ok(out.bytes)
+}
+
+struct BoundedImage {
+    bytes: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
 impl Write for BoundedImage {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_IMAGE - self.0.len() {
-            return Err(invalid("主题背景打包后超过 32 MiB，请缩小原图"));
+        if bytes.len() > self.limit - self.bytes.len() {
+            self.overflowed = true;
+            return Err(io::ErrorKind::WriteZero.into());
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -252,6 +270,31 @@ mod tests {
         assert!(actual.as_chunks::<4>().0.contains(&[111, 67, 42, 255]));
         assert!(renderer.wallpaper_warning.is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn png_keeps_the_source_decode_budget_and_all_integer_channels() {
+        use image::ColorType::*;
+        for color in [L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16] {
+            let image = image::DynamicImage::new(9, 5, color);
+            let png = encode_png(&image, MAX_IMAGE).unwrap();
+            let mut reader = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
+            reader.limits(wallpaper_limits());
+            let decoded = reader.decode().unwrap();
+            assert_eq!(decoded.color(), color);
+            assert_eq!(decoded.as_bytes(), image.as_bytes());
+        }
+        let unsupported = image::DynamicImage::new_rgb32f(2, 2);
+        assert!(encode_png(&unsupported, MAX_IMAGE).is_err());
+    }
+
+    #[test]
+    fn png_size_limit_includes_the_last_chunk() {
+        let image = image::DynamicImage::new_rgb8(3, 2);
+        let png = encode_png(&image, MAX_IMAGE).unwrap();
+        assert_eq!(encode_png(&image, png.len()).unwrap(), png);
+        assert!(encode_png(&image, png.len() - 1).is_err());
+        assert!(encode_png(&image, 1).is_err());
     }
 
     #[test]

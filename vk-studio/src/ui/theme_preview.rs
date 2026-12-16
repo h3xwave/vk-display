@@ -460,7 +460,7 @@ mod tests {
         std::fs::create_dir_all(&source).unwrap();
         app.path = source.join("studio.toml");
         let wallpaper = source.join("original.png");
-        let pixels = image::RgbaImage::from_pixel(12, 7, image::Rgba([65, 110, 218, 255]));
+        let pixels = image::GrayAlphaImage::from_pixel(12, 7, image::LumaA([65, 173]));
         pixels.save(&wallpaper).unwrap();
         let mut st = state("package", 12);
         st.config.background.path = "original.png".into();
@@ -517,10 +517,9 @@ mod tests {
         assert_eq!(restored.cards[0].accent, [1, 3, 5, 255]);
         let path = &restored.visual.as_ref().unwrap().background.path;
         assert!(path.starts_with("vk-theme-") && path.ends_with(".png"));
-        assert_eq!(
-            image::open(receiver.join(path)).unwrap().into_rgba8(),
-            pixels
-        );
+        let imported = image::open(receiver.join(path)).unwrap();
+        assert_eq!(imported.color(), image::ColorType::La8);
+        assert_eq!(imported.as_bytes(), pixels.as_raw());
         assert_eq!(app.draft.cards[0].accent, [71, 90, 13, 255]);
         assert_eq!(app.draft.background.dim, 82);
 
