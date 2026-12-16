@@ -12,6 +12,7 @@ mod resize;
 mod runtime;
 mod safe_canvas;
 mod theme_preview;
+mod touch_preview;
 mod transient_banner;
 mod wallpaper;
 #[cfg(windows)]
@@ -257,6 +258,7 @@ struct App {
     preferences: vk_core::theme_file::Preferences,
     thumbs: Vec<(Preset, TextureHandle)>,
     theme_preview: theme_preview::Preview,
+    touch_preview: touch_preview::Preview,
     diagnostic_preview: Option<diagnostic_export::Preview>,
     safe_canvas: safe_canvas::Preview,
     history: History,
@@ -337,6 +339,7 @@ impl App {
             preferences,
             thumbs: Vec::new(),
             theme_preview: theme_preview::Preview::default(),
+            touch_preview: touch_preview::Preview::default(),
             diagnostic_preview: None,
             safe_canvas: safe_canvas::Preview::default(),
             history: History::default(),
@@ -1642,6 +1645,7 @@ impl App {
                 || self.placement_has_focus(ctx) && self.placement_keys_available(ctx))
             && !self.theme_preview.is_open()
             && self.diagnostic_preview.is_none()
+            && !self.touch_preview.is_open()
             && !self.safe_canvas.is_open()
         {
             let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
@@ -1975,9 +1979,17 @@ impl App {
                                     View::Device => {
                                         self.device_overview(ui, paint);
                                         self.safe_canvas.entry(ui, paint);
+                                        self.touch_preview.entry(
+                                            ui,
+                                            paint,
+                                            self.draft.display.flip,
+                                        );
                                         self.alert_controls(ui, paint);
                                         // Do not issue live sensor-page requests behind this local preview.
-                                        if self.online && !self.safe_canvas.is_open() {
+                                        if self.online
+                                            && !self.safe_canvas.is_open()
+                                            && !self.touch_preview.is_open()
+                                        {
                                             self.device(ui, paint);
                                         }
                                     }
@@ -2024,6 +2036,8 @@ impl App {
         self.restart_dialog(ctx);
         self.show_diagnostic_preview(ctx, paint);
         self.safe_canvas.show(ctx, paint, self.view == View::Device);
+        self.touch_preview
+            .show(ctx, paint, self.view == View::Device);
         if self.view != View::Canvas {
             self.reset_placement_gesture(ctx);
         }
