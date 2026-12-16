@@ -100,6 +100,7 @@ impl Basic {
             adlx_error: String::new(),
         }
     }
+    /// Produce an uncalibrated acquisition; the service applies current display coefficients.
     pub fn sample_for(&mut self, sensor: &Sensors, music: bool, now: Instant) -> Reading {
         let source = &sensor.source;
         if self.demo {
@@ -376,6 +377,39 @@ impl Basic {
 fn clean_column(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
+/// Refresh only the leading normalized counterparts, not the separately appended raw rows.
+pub(crate) fn apply_display_calibration(r: &mut Reading, sensor: &Sensors) {
+    use vk_core::calibration::{self, Channel, Linear};
+    if sensor.calibration.is_empty() && r.calibration_input.is_none() {
+        return;
+    }
+    calibration::apply(&sensor.calibration, r);
+    for (channel, group, name, value) in [
+        (Channel::CpuTemp, "CPU", "温度", r.cpu_temp.map(i32::from)),
+        (Channel::CpuWatts, "CPU", "功耗", r.cpu_watts.map(i32::from)),
+        (Channel::GpuTemp, "GPU", "温度", r.gpu_temp.map(i32::from)),
+        (Channel::GpuWatts, "GPU", "功耗", r.gpu_watts.map(i32::from)),
+    ] {
+        if let Some(row) = r
+            .sensor_rows
+            .iter_mut()
+            .find(|row| row.group == group && row.name == name)
+        {
+            const MARK: &str = " · 校准";
+            let changed = sensor
+                .calibration
+                .get(&channel)
+                .is_some_and(|&value| value != Linear::default());
+            if changed && !row.source.ends_with(MARK) {
+                row.source.push_str(MARK);
+            } else if !changed && row.source.ends_with(MARK) {
+                row.source.truncate(row.source.len() - MARK.len());
+            }
+            row.value = value.map_or_else(|| "--".into(), |n| n.to_string());
+        }
+    }
+}
+
 fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
     let mut rows = Vec::with_capacity(18 + r.sensor_rows.len());
     let mut add = |source: &str, group: &str, name: &str, value: Option<String>, unit: &str| {
@@ -441,6 +475,43 @@ fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
     rows.append(&mut r.sensor_rows);
     r.sensor_rows = rows;
 }
+#[cfg(test)]
+#[test]
+fn calibrated_demo_sample_and_normalized_rows_share_the_same_values() {
+    use vk_core::calibration::{Channel, Linear};
+    let sensor = Sensors {
+        calibration: [
+            (
+                Channel::CpuTemp,
+                Linear::from_coefficients(0.5, -2.).unwrap(),
+            ),
+            (
+                Channel::GpuWatts,
+                Linear::from_coefficients(1., -137.).unwrap(),
+            ),
+        ]
+        .into(),
+        ..Sensors::default()
+    };
+    let mut reading = Basic::new(true).sample_for(&sensor, false, Instant::now());
+    apply_display_calibration(&mut reading, &sensor);
+    assert_eq!(reading.for_status().cpu_temp, Some(25));
+    assert_eq!(reading.for_status().gpu_watts, Some(0));
+    let cpu = reading
+        .sensor_rows
+        .iter()
+        .find(|row| row.group == "CPU" && row.name == "温度")
+        .unwrap();
+    assert_eq!(cpu.value, "25");
+    assert_eq!(cpu.source, "演示 · 校准");
+    let gpu = reading
+        .sensor_rows
+        .iter()
+        .find(|row| row.group == "GPU" && row.name == "功耗")
+        .unwrap();
+    assert_eq!(gpu.value, "0");
+}
+
 #[cfg(test)]
 #[test]
 fn disk_rows_and_status_preserve_zero_and_independently_missing_rates() {

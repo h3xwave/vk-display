@@ -1,6 +1,8 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 09:23 UTC。主线基准：[`master` 的 `c8f21f3`](https://github.com/h3xwave/vk-display/commit/c8f21f3be7fc9da5b13bcbc0c24536cbe1fdeb6c52986fc0895d142b0ded83e9)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 09:39 UTC。当前主线：[`master` 的 `4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+
+下一项：Studio 独立帧耗时 [候选 `6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c) 已通过功能性和代码双审，[Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49764707891) 尚在运行，未合入。
 
 ## 当前任务
 
@@ -9,15 +11,15 @@
 | 开发优先级、十分钟检查和双审流程 | — | — | 已完成 |
 | P0：磁盘读写速率与实时双色渐变（[`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 已通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：后台单帧渲染与编码计时（[PR #3](https://github.com/h3xwave/vk-display/pull/3) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | GPT‑6.3 Astra | persistent | 已完成 |
-| P0：Studio「设备与自检」显示独立帧耗时（沿用现有状态轮询，分别显示渲染、USB 编码的帧号和微秒；保留 FPS 并区分缺值。以 [PR #2](https://github.com/h3xwave/vk-display/pull/2) 主题修订为前置；候选待双审及 CI，不先于主题合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P0：Studio「设备与自检」显示独立帧耗时（沿用现有状态轮询，分别显示渲染、USB 编码的帧号和微秒；保留 FPS 并区分缺值。以主题修订为前置；已通过双审，等待 Windows 原生 CI 和合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P0：图层显隐、锁定与置顶（[集成提交 `c8f21f3`](https://github.com/h3xwave/vk-display/commit/c8f21f3be7fc9da5b13bcbc0c24536cbe1fdeb6c52986fc0895d142b0ded83e9) 已合入，[CI](https://github.com/h3xwave/vk-display/actions/runs/49759081242) 已通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：离线鼠标触控演练（[`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 已通过并合入） | 未确认 | 未确认 | 已完成 |
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | 未确认 | 未确认 | 已完成 |
-| P1：[单文件主题包](evidence/VK_THEME_PACKAGE.md)（[修订 `1b0839e`](https://github.com/h3xwave/vk-display/commit/1b0839ef9d0b5bd8c80de2413e6f138afd31d46830527f9a8b35cb79703ce17c) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49754398516) 已过；[PR #2](https://github.com/h3xwave/vk-display/pull/2) 修正高编号同名副本去重及 5K 灰度壁纸重新导入失败，保留原通道和位深；待复审） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：[单文件主题包](evidence/VK_THEME_PACKAGE.md)（[修订 `4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49763799495) 已通过，已合入 `master`；保留壁纸通道和位深） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：本地静态 PNG 图片组件（本地样例已回归，待按最新主线重放及验证；尚未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：其余图层操作、SVG/GIF/MP4 素材组件、字体/图标、模板与状态切图 | — | — | 未开始 |
-| P1：传感器校准（[候选分支](https://github.com/h3xwave/vk-display/tree/dot/vk-sensor-calibration)，[独立 CI](https://github.com/h3xwave/vk-display/actions/runs/49757722867) 通过，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：传感器校准（[候选分支](https://github.com/h3xwave/vk-display/tree/dot/vk-sensor-calibration)，[独立 CI](https://github.com/h3xwave/vk-display/actions/runs/49757722867) 已通过；CPU/GPU 温度与功耗仅校准显示值，待组合版本 CI 和合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：外部数据入口、组合指标/峰值、采样平滑和副屏阈值告警 | — | — | 未开始 |
 | P2：原生 HID 触控、校准、全局手势、擦屏锁与组件详情 | — | — | 未开始 |
 | P2：多页画布、按应用切页、轮播、锁屏/睡眠与夜间显示 | — | — | 未开始 |
@@ -37,7 +39,7 @@
 
 ## 开发、审查与合入
 
-1. 独立功能用最多三条开发线并行，各用独立分支。每十分钟查看分支、CI 和阻塞；一项进入审查后，可把下一个无依赖的任务交给空闲开发线。
+1. 独立功能最多用四条开发线并行，每条明确指定 `GPT‑6.3 Astra / persistent`，各用独立分支。每十分钟查看分支、CI 和阻塞；一项进入审查后，可把下一个无依赖的任务交给空闲开发线。
 2. 候选由两位独立审查者检查：一位从实际入口验证功能与回归，一位查代码、兼容性、边界及是否引入无必要的防御、轮询或复杂度。记录通过/失败和对应提交。
 3. 任一审查不通过就退回，修复后对新提交复验。只有功能审查、代码审查和该候选的 CI 都通过，才能合入 `master`。不能用前一提交的结果代替当次检查。
 4. 每次准备合入都维护此页：更新任务状态、依赖和验收范围，并附公开的候选提交与测试链接。合入后用实际主线提交和完成的验证补齐记录；同一批次更新，不把计划、等待中的 CI 或待实测写成已完成。

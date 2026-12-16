@@ -39,8 +39,8 @@ impl Channel {
 
     fn value(self, r: &Reading, settings: &AlertSettings) -> Option<i32> {
         let temp = match self {
-            Cpu => r.cpu_temp,
-            Gpu => r.gpu_temp,
+            Cpu => r.alert_raw_temperatures.map_or(r.cpu_temp, |raw| raw.cpu),
+            Gpu => r.alert_raw_temperatures.map_or(r.gpu_temp, |raw| raw.gpu),
             Fan => {
                 let id = settings.fan_id.as_deref()?;
                 return fan_rpm(r, id).map(i32::from);
@@ -263,7 +263,9 @@ impl Alerts {
     ) {
         let now = poll.map_or_else(Instant::now, |(_, now)| now);
         if previous.is_some_and(|old| {
-            old.instance != s.instance || old.config.sensor != s.config.sensor || old.mock != s.mock
+            old.instance != s.instance
+                || !old.config.sensor.same_acquisition(&s.config.sensor)
+                || old.mock != s.mock
         }) {
             self.sample = None;
             self.evidence = [const { None }; 3];

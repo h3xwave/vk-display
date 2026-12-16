@@ -85,6 +85,12 @@ pub struct HwinfoAlertSample {
     pub gpu_temp_id: Option<(u64, u32)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertTemperatures {
+    pub cpu: Option<i16>,
+    pub gpu: Option<i16>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub cpu_name: String,
@@ -112,6 +118,12 @@ pub struct Reading {
     pub fans: Vec<FanReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwinfo_alert: Option<HwinfoAlertSample>,
+    /// When displayed temperatures were corrected, the safety alerts still use these raw readings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_raw_temperatures: Option<AlertTemperatures>,
+    /// Private baseline for reapplying new display coefficients to the current sample.
+    #[serde(skip)]
+    pub calibration_input: Option<crate::calibration::Input>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_watts: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +199,8 @@ impl Reading {
             disk_volumes: self.disk_volumes.clone(),
             fans: self.fan_channels().map(FanReading::for_status).collect(),
             hwinfo_alert: self.hwinfo_alert,
+            alert_raw_temperatures: self.alert_raw_temperatures,
+            calibration_input: None,
             system_watts: self.system_watts,
             cpu_cores: self.cpu_cores,
             cpu_mhz: self.cpu_mhz,

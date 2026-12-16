@@ -384,8 +384,34 @@ pub struct Sensors {
     pub adlx_gpu_id: Option<i32>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub nvml_gpu_uuid: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub calibration: crate::calibration::Calibrations,
 }
 impl Sensors {
+    /// Sampling identity deliberately excludes display-only calibration.
+    pub fn same_acquisition(&self, other: &Self) -> bool {
+        fn key(s: &Sensors) -> (SensorSource, u16, u16, &str, Option<i32>, &str) {
+            let Sensors {
+                source,
+                interval_ms,
+                lhm_port,
+                lhm_gpu_id,
+                adlx_gpu_id,
+                nvml_gpu_uuid,
+                calibration: _,
+            } = s;
+            (
+                *source,
+                *interval_ms,
+                *lhm_port,
+                lhm_gpu_id,
+                *adlx_gpu_id,
+                nvml_gpu_uuid,
+            )
+        }
+        key(self) == key(other)
+    }
+
     pub fn sample_interval(&self) -> Duration {
         Duration::from_millis(u64::from(self.interval_ms))
     }
@@ -406,6 +432,7 @@ impl Default for Sensors {
             lhm_gpu_id: String::new(),
             adlx_gpu_id: None,
             nvml_gpu_uuid: String::new(),
+            calibration: Default::default(),
         }
     }
 }

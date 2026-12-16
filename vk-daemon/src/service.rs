@@ -88,12 +88,23 @@ impl SamplingPlan {
     }
     fn sync(&mut self, cfg: &Config, current: &mut Reading) -> bool {
         let music = Self::music_card(cfg);
-        if self.sensors == cfg.sensor && self.music == music {
+        let acquisition_changed = !self.sensors.same_acquisition(&cfg.sensor);
+        let schedule_changed = acquisition_changed || self.music != music;
+        if self.sensors.calibration != cfg.sensor.calibration
+            && !acquisition_changed
+            && self.last_sample.is_some()
+            && !self.stale
+        {
+            crate::sensors::apply_display_calibration(current, &cfg.sensor);
+        }
+        if self.sensors != cfg.sensor {
+            self.sensors.clone_from(&cfg.sensor);
+        }
+        if !schedule_changed {
             return false;
         }
         self.epoch = self.epoch.wrapping_add(1);
-        if self.sensors != cfg.sensor {
-            self.sensors = cfg.sensor.clone();
+        if acquisition_changed {
             self.waiting_since = Instant::now();
             self.last_sample = None;
             self.stale = false;
@@ -116,6 +127,22 @@ impl SamplingPlan {
         }
         true
     }
+    /// Updates only rearm the worker when its collection inputs changed. Display edits
+    /// (including calibration) can redraw immediately without disturbing PDH cadence.
+    fn sync_and_reschedule(
+        &mut self,
+        cfg: &Config,
+        current: &mut Reading,
+        sensor_due: &mut Instant,
+        now: Instant,
+    ) -> bool {
+        let changed = self.sync(cfg, current);
+        if changed {
+            *sensor_due = now;
+        }
+        changed
+    }
+
     fn timeout(&self) -> Duration {
         self.sensors.stale_after()
     }
@@ -157,6 +184,7 @@ impl SamplingPlan {
         }
         self.last_sample = Some(started);
         self.stale = false;
+        crate::sensors::apply_display_calibration(&mut next, &cfg.sensor);
         next.clock = current.clock;
         next.clock_date = current.clock_date;
         // Instrument shapes can change without changing the underlying network stream.
@@ -430,8 +458,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         if quit.load(Ordering::Relaxed) {
             break;
         }
-        if sampling.sync(&cfg, &mut reading) {
-            sensor_due = now;
+        if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
             #[cfg(windows)]
             {
                 media_due = now;
@@ -721,7 +748,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         cfg = *config;
                         #[cfg(windows)]
                         desktop.presets.publish(&cfg.presets);
-                        if sampling.sync(&cfg, &mut reading) {
+                        if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
                             #[cfg(windows)]
                             {
                                 media_due = Instant::now();
@@ -732,7 +759,6 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         }
                         updated = true;
                         controls_changed = true;
-                        sensor_due = Instant::now();
                         save_due = Some(now + Duration::from_millis(300));
                     }
                 }
@@ -1199,6 +1225,132 @@ mod tests {
         assert!(live.music.is_none());
         assert!(live.music_progress.is_none());
     }
+    #[test]
+    fn calibration_edits_reuse_raw_sample_and_accept_inflight_with_current_coefficients() {
+        use vk_core::{
+            calibration::{Channel, Linear},
+            config::SensorSource,
+            monitor::HwinfoAlertSample,
+        };
+        let mut cfg = Config::default();
+        let now = Instant::now();
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut reading = Reading::default();
+        let epoch = plan.epoch;
+        let mut sample = crate::sensors::Basic::new(true).sample_for(&cfg.sensor, false, now);
+        sample.hwinfo_alert = Some(HwinfoAlertSample {
+            epoch_secs: 12,
+            age_secs: 0,
+            cpu_temp_id: Some((1, 2)),
+            gpu_temp_id: None,
+        });
+        sample.sensor_rows.push(vk_core::monitor::SensorRow {
+            source: "HWiNFO 原始".into(),
+            group: "CPU".into(),
+            name: "温度".into(),
+            value: "54".into(),
+            unit: "°C".into(),
+        });
+        let inflight = sample.clone();
+        assert!(plan.apply(epoch, sample, &mut reading, &cfg, now, now));
+        cfg.sensor.calibration.insert(
+            Channel::CpuWatts,
+            Linear::from_coefficients(2., 0.).unwrap(),
+        );
+        assert!(!plan.sync(&cfg, &mut reading));
+        assert_eq!(reading.cpu_watts, Some(94));
+        assert_eq!(reading.hwinfo_alert, inflight.hwinfo_alert);
+        assert_eq!(plan.last_sample, Some(now));
+        let first = Linear::from_coefficients(1., -10.).unwrap();
+        cfg.sensor.calibration.insert(Channel::CpuTemp, first);
+        assert!(!plan.sync(&cfg, &mut reading));
+        assert_eq!(reading.cpu_temp, Some(44));
+        assert_eq!(reading.alert_raw_temperatures.unwrap().cpu, Some(54));
+        let second = Linear::from_coefficients(2., 0.).unwrap();
+        cfg.sensor.calibration.insert(Channel::CpuTemp, second);
+        assert!(!plan.sync(&cfg, &mut reading));
+        assert_eq!(
+            reading.cpu_temp,
+            Some(108),
+            "don't compound old coefficients"
+        );
+        assert_eq!(plan.epoch, epoch);
+        assert_eq!(plan.last_sample, Some(now));
+        assert_eq!(reading.sensor_rows.last().unwrap().value, "54");
+        let arrived = now + Duration::from_millis(100);
+        let _ = plan.apply(epoch, inflight.clone(), &mut reading, &cfg, now, arrived);
+        assert_eq!(
+            reading.cpu_temp,
+            Some(108),
+            "an in-flight raw sample uses current coefficients"
+        );
+        cfg.sensor.calibration.clear();
+        assert!(!plan.sync(&cfg, &mut reading));
+        assert_eq!(reading.cpu_temp, Some(54));
+        assert_eq!(reading.cpu_watts, Some(47));
+        assert!(reading.alert_raw_temperatures.is_none());
+        assert!(reading.calibration_input.is_none());
+        assert_eq!(reading.hwinfo_alert, inflight.hwinfo_alert);
+        cfg.sensor.source = SensorSource::Basic;
+        assert!(plan.sync(&cfg, &mut reading));
+        assert!(reading.hwinfo_alert.is_none());
+        assert!(reading.cpu_temp.is_none());
+        assert!(!plan.apply(epoch, inflight, &mut reading, &cfg, now, arrived));
+    }
+
+    #[test]
+    fn update_schedule_keeps_pdh_period_for_noop_and_consecutive_calibration_edits() {
+        use vk_core::{
+            calibration::{Channel, Linear},
+            config::SensorSource,
+        };
+        let mut cfg = Config::default();
+        let mut plan = SamplingPlan::new(&cfg);
+        let t = Instant::now();
+        let current_sample = Reading {
+            cpu_temp: Some(54),
+            disk_read_bps: Some(8192.),
+            disk_write_bps: Some(4096.),
+            ..Reading::default()
+        };
+        let mut live = Reading::default();
+        let epoch = plan.epoch;
+        plan.apply(epoch, current_sample, &mut live, &cfg, t, t);
+        let regular_due = t + plan.sensors.sample_interval();
+        let mut due = regular_due;
+        for (ms, offset, expected) in [
+            (75, None, 54),
+            (100, Some(10.), 64),
+            (200, Some(-5.), 49),
+            (300, Some(-5.), 49),
+        ] {
+            if let Some(b) = offset {
+                cfg.sensor
+                    .calibration
+                    .insert(Channel::CpuTemp, Linear::from_coefficients(1., b).unwrap());
+            }
+            // Same helper used by Request::Update after accepting its config revision.
+            assert!(!plan.sync_and_reschedule(
+                &cfg,
+                &mut live,
+                &mut due,
+                t + Duration::from_millis(ms)
+            ));
+            assert_eq!(live.cpu_temp, Some(expected));
+            assert_eq!(live.disk_read_bps, Some(8192.));
+            assert_eq!(live.disk_write_bps, Some(4096.));
+            assert_eq!(due, regular_due);
+            assert_eq!(plan.last_sample, Some(t));
+            assert_eq!(plan.epoch, epoch);
+        }
+        cfg.sensor.source = SensorSource::Basic;
+        let changed_at = t + Duration::from_millis(400);
+        assert!(plan.sync_and_reschedule(&cfg, &mut live, &mut due, changed_at));
+        assert_eq!(due, changed_at);
+        assert!(live.disk_read_bps.is_none());
+        assert_ne!(plan.epoch, epoch);
+    }
+
     #[test]
     fn combined_clock_date_and_music_progress_survive_sensor_reconfiguration() {
         use vk_core::{
