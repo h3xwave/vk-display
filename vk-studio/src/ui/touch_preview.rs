@@ -1,5 +1,6 @@
 //! Local single-pointer calibration board; it never sends device or OS actions.
 mod details;
+mod pages;
 
 use super::{HEIGHT, Paint, WIDTH, egui, workspace};
 use vk_core::touch_sim::{
@@ -19,7 +20,7 @@ pub(super) struct Preview {
     active: Option<TouchSimulator>,
     viewport: Option<TouchViewport>,
     last: Option<Gesture>,
-    details: details::Details,
+    pages: pages::Pages,
 }
 
 impl Preview {
@@ -28,7 +29,7 @@ impl Preview {
     }
 
     pub(super) fn observe_source(&mut self, fresh_instance: Option<&str>) {
-        self.details.observe_source(fresh_instance);
+        self.pages.details_mut().observe_source(fresh_instance);
     }
 
     pub(super) fn entry(&mut self, ui: &mut egui::Ui, paint: Paint, config: &Config) {
@@ -38,7 +39,7 @@ impl Preview {
             *self = Self {
                 open: true,
                 flipped: config.display.flip,
-                details: details::Details::from_config(config),
+                pages: pages::Pages::from_config(config),
                 ..Self::default()
             };
         }
@@ -65,11 +66,11 @@ impl Preview {
                 let width = (screen.width() - 48.).clamp(1., 704.);
                 ui.set_width(width);
                 ui.heading(OPEN);
-                ui.label("用鼠标左键点按、长按或拖动。不连接 HID，不控制实体屏或系统。");
+                ui.label("用鼠标左键点按、长按或拖动。屏面左滑下一页、右滑上一页。不连接 HID，不控制实体屏或系统。");
                 ui.checkbox(&mut self.flipped, "模拟画面旋转 180°");
 
                 let native = egui::vec2(WIDTH as f32, HEIGHT as f32);
-                let height = (screen.height() - 234.).max(1.);
+                let height = (screen.height() - 258.).max(1.);
                 let scale = (width / native.x).min(height / native.y);
                 let (slot, _) = ui
                     .allocate_exact_size(egui::vec2(width, native.y * scale), egui::Sense::hover());
@@ -107,7 +108,7 @@ impl Preview {
                         rect,
                         pointer,
                         self.active.is_some(),
-                        &self.details,
+                        self.pages.details(),
                         self.flipped,
                     );
                     if let Some((r, m)) = pointer
@@ -135,7 +136,9 @@ impl Preview {
                     },
                 );
                 ui.label(label);
-                ui.add(egui::Label::new(self.details.label()).truncate());
+                ui.add(egui::Label::new(self.pages.label()).truncate())
+                    .on_hover_text("屏面向左滑下一页，向右滑上一页；只预演保存页的轮廓。");
+                ui.add(egui::Label::new(self.pages.details().label()).truncate());
                 if ui.button("关闭触控测试").clicked() {
                     ui.close();
                 }
@@ -149,7 +152,7 @@ impl Preview {
         if self.viewport != Some(viewport) {
             self.active = None;
             self.last = None;
-            self.details.clear();
+            self.pages.details_mut().clear();
             self.viewport = Some(viewport);
         }
     }
@@ -192,7 +195,10 @@ impl Preview {
                     && let Some(gesture) = feed(&mut sim, ContactEvent::Release(point(pos)))
                 {
                     self.last = Some(gesture);
-                    self.details.inspect(gesture, sample);
+                    if let GestureKind::Swipe(direction) = gesture.kind {
+                        self.pages.swipe(direction, self.flipped);
+                    }
+                    self.pages.details_mut().inspect(gesture, sample);
                 }
             }
             egui::Event::PointerMoved(pos) => {
@@ -280,6 +286,47 @@ mod tests {
             button: egui::PointerButton::Primary,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    fn label_pos(out: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        out.shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label} missing from real Device UI"))
+    }
+
+    fn board_pos(out: &egui::FullOutput, x: f32, y: f32) -> egui::Pos2 {
+        let (left, top, scale) = out
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::LineSegment {
+                    points: [a, b],
+                    stroke,
+                } if stroke.color == egui::Color32::GRAY
+                    && (a.y - b.y).abs() < 0.01
+                    && (a.x - b.x).abs() > 650. =>
+                {
+                    let scale = (b.x - a.x).abs() / WIDTH as f32;
+                    Some((a.x.min(b.x), a.y - HEIGHT as f32 * scale * 0.25, scale))
+                }
+                _ => None,
+            })
+            .expect("real board geometry");
+        egui::pos2(left + (x + 0.5) * scale, top + (y + 0.5) * scale)
+    }
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]
     }
 
     #[test]
@@ -434,44 +481,6 @@ mod tests {
                 |ctx| app.draw_workspace(ctx),
             )
         };
-        let label_pos = |out: &egui::FullOutput, label: &str| {
-            out.shapes
-                .iter()
-                .find_map(|item| match &item.shape {
-                    egui::Shape::Text(text) if text.galley.text() == label => {
-                        Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("{label} missing from real Device UI"))
-        };
-        let board_pos = |out: &egui::FullOutput, x: f32, y: f32| {
-            let (left, top, scale) = out
-                .shapes
-                .iter()
-                .find_map(|item| match &item.shape {
-                    egui::Shape::LineSegment {
-                        points: [a, b],
-                        stroke,
-                    } if stroke.color == egui::Color32::GRAY
-                        && (a.y - b.y).abs() < 0.01
-                        && (a.x - b.x).abs() > 650. =>
-                    {
-                        let scale = (b.x - a.x).abs() / WIDTH as f32;
-                        Some((a.x.min(b.x), a.y - HEIGHT as f32 * scale * 0.25, scale))
-                    }
-                    _ => None,
-                })
-                .expect("real board geometry");
-            egui::pos2(left + (x + 0.5) * scale, top + (y + 0.5) * scale)
-        };
-        let click = |pos| {
-            vec![
-                egui::Event::PointerMoved(pos),
-                button(pos, true),
-                button(pos, false),
-            ]
-        };
         let entry = label_pos(&draw(&mut app, vec![]), OPEN);
         draw(&mut app, click(entry));
         assert!(app.touch_preview.is_open());
@@ -479,11 +488,12 @@ mod tests {
         let out = draw(&mut app, click(board_pos(&out, 115., 120.)));
         assert!(
             app.touch_preview
-                .details
+                .pages
+                .details()
                 .label()
                 .contains("负载 -- · 温度 -- · 功耗 --")
         );
-        label_pos(&out, app.touch_preview.details.label().as_str());
+        label_pos(&out, app.touch_preview.pages.details().label().as_str());
 
         // Only the already-received status is read, after the real modal is open.
         let mut st = state("touch-detail-demo", 4);
@@ -499,31 +509,39 @@ mod tests {
         assert_eq!(app.touch_preview.last.unwrap().kind, GestureKind::Tap);
         assert!(
             app.touch_preview
-                .details
+                .pages
+                .details()
                 .label()
                 .contains("负载 0% · 温度 -3 °C · 功耗 47 W")
         );
-        label_pos(&out, app.touch_preview.details.label().as_str());
+        label_pos(&out, app.touch_preview.pages.details().label().as_str());
         assert_eq!(app.active, 1);
 
         let rotate = label_pos(&out, "模拟画面旋转 180°");
         draw(&mut app, click(rotate));
         assert!(app.touch_preview.flipped);
-        assert!(!app.touch_preview.details.label().contains("读数快照 ·"));
+        assert!(
+            !app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照 ·")
+        );
         let out = draw(&mut app, vec![]);
         let out = draw(&mut app, click(board_pos(&out, 959. - 500., 359. - 120.)));
         assert_eq!(app.touch_preview.last.unwrap().end.x, 500);
         assert!(
             app.touch_preview
-                .details
+                .pages
+                .details()
                 .label()
                 .contains("负载 61% · 温度 -- · 功耗 0 W")
         );
-        label_pos(&out, app.touch_preview.details.label().as_str());
+        label_pos(&out, app.touch_preview.pages.details().label().as_str());
 
         let gpu_at = |out: &egui::FullOutput| board_pos(out, 959. - 500., 359. - 120.);
         let missing = |app: &App, out: &egui::FullOutput| {
-            let text = app.touch_preview.details.label();
+            let text = app.touch_preview.pages.details().label();
             assert!(text.starts_with(Metric::Gpu.label()));
             assert!(text.contains("负载 -- · 温度 -- · 功耗 --"), "{text}");
             label_pos(out, text.as_str());
@@ -532,7 +550,13 @@ mod tests {
         st.reading.gpu_pct = Some(73);
         app.apply_status(st.clone());
         draw(&mut app, vec![]);
-        assert!(app.touch_preview.details.label().contains("负载 61%"));
+        assert!(
+            app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("负载 61%")
+        );
 
         // The old card remains selected, but its value expires without another tap.
         st.sample_stale = true;
@@ -546,7 +570,8 @@ mod tests {
         draw(&mut app, click(gpu_at(&out)));
         assert!(
             app.touch_preview
-                .details
+                .pages
+                .details()
                 .label()
                 .contains("负载 73% · 温度 -- · 功耗 0 W")
         );
@@ -558,7 +583,13 @@ mod tests {
         let out = draw(&mut app, vec![]);
         missing(&app, &out);
         draw(&mut app, click(gpu_at(&out)));
-        assert!(app.touch_preview.details.label().contains("负载 88%"));
+        assert!(
+            app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("负载 88%")
+        );
 
         // Exercise the real offline event and recovery without an extra request.
         updates.send(crate::ui::Output::Offline).ok().unwrap();
@@ -570,16 +601,230 @@ mod tests {
         missing(&app, &out);
         let blank = board_pos(&out, 30., 30.);
         let out = draw(&mut app, click(blank));
-        assert!(!app.touch_preview.details.label().contains("读数快照 ·"));
+        assert!(
+            !app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照 ·")
+        );
 
         draw(&mut app, click(board_pos(&out, 959. - 500., 359. - 120.)));
-        assert!(app.touch_preview.details.label().contains("读数快照 ·"));
+        assert!(
+            app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照 ·")
+        );
         let close = label_pos(&draw(&mut app, vec![]), "关闭触控测试");
         draw(&mut app, click(close));
         assert!(!app.touch_preview.is_open());
-        assert!(!app.touch_preview.details.label().contains("读数快照 ·"));
+        assert!(
+            !app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照 ·")
+        );
         assert_eq!(app.active, 1);
         assert_eq!(app.draft, original);
+        assert!(!app.history.available(false));
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_board_swipes_use_saved_order_and_physical_direction_even_when_flipped() {
+        use crate::ui::tests::state;
+        use vk_core::config::{Card, CardPlacement, Metric, Preset};
+
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let (_, reads) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, reads, Arc::default(), Default::default(), None);
+        app.view = View::Device;
+        app.preview_demand.store(PREVIEW_OFF, Ordering::Relaxed);
+        let card = |metric, x| Card {
+            placement: Some(CardPlacement {
+                x,
+                y: 65,
+                width: 210,
+                height: 125,
+            }),
+            ..Card::metric(metric)
+        };
+        app.draft.cards = vec![card(Metric::Cpu, 40)];
+        app.draft.presets = vec![
+            Preset {
+                name: "GPU saved".into(),
+                cards: vec![card(Metric::Gpu, 490)],
+                visual: None,
+            },
+            Preset {
+                name: "Clock saved".into(),
+                cards: vec![card(Metric::Clock, 360)],
+                visual: None,
+            },
+        ];
+        let original = app.draft.clone();
+        let ctx = egui::Context::default();
+        Paint::from(true, 0).apply(&ctx, true);
+        let mut time = 10.;
+        let mut draw = |app: &mut App, elapsed, events| {
+            time += elapsed;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720., 590.),
+                    )),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        fn swipe(
+            draw: &mut impl FnMut(&mut App, f64, Vec<egui::Event>) -> egui::FullOutput,
+            app: &mut App,
+            a: egui::Pos2,
+            b: egui::Pos2,
+        ) -> egui::FullOutput {
+            draw(
+                app,
+                0.12,
+                vec![egui::Event::PointerMoved(a), button(a, true)],
+            );
+            draw(app, 0.12, vec![egui::Event::PointerMoved(b)]);
+            draw(app, 0.12, vec![button(b, false)])
+        }
+        let working = "离线预演页 1/3 · 工作画布";
+        let gpu = "离线预演页 2/3 · GPU saved";
+        let clock = "离线预演页 3/3 · Clock saved";
+        let entry = label_pos(&draw(&mut app, 0.1, vec![]), OPEN);
+        draw(&mut app, 0.1, click(entry));
+        let out = draw(&mut app, 0.1, vec![]);
+        label_pos(&out, working);
+        let (left, right) = (board_pos(&out, 570., 200.), board_pos(&out, 825., 200.));
+        let out = swipe(&mut draw, &mut app, left, right);
+        label_pos(&out, working); // the first page does not wrap
+        let out = draw(&mut app, 0.1, click(board_pos(&out, 105., 115.)));
+        assert!(
+            app.touch_preview
+                .pages
+                .details()
+                .label()
+                .starts_with(Metric::Cpu.label())
+        );
+        label_pos(&out, app.touch_preview.pages.details().label().as_str());
+        let out = swipe(&mut draw, &mut app, right, left);
+        label_pos(&out, gpu);
+        assert_eq!(
+            app.touch_preview.last.unwrap().kind,
+            GestureKind::Swipe(Direction::Left)
+        );
+        assert!(
+            !app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照 ·")
+        );
+
+        let mut simulated = state("offline-page-replay", 6);
+        simulated.config = original.clone();
+        simulated.reading.gpu_pct = Some(0);
+        simulated.reading.gpu_watts = Some(90);
+        app.apply_status(simulated);
+        let out = draw(&mut app, 0.1, vec![]);
+        let out = draw(&mut app, 0.1, click(board_pos(&out, 545., 120.)));
+        let detail = app.touch_preview.pages.details().label();
+        assert!(detail.starts_with(Metric::Gpu.label()));
+        assert!(detail.contains("负载 0% · 温度 -- · 功耗 90 W"));
+        label_pos(&out, detail.as_str());
+
+        let flip = label_pos(&out, "模拟画面旋转 180°");
+        draw(&mut app, 0.1, click(flip));
+        assert!(app.touch_preview.flipped);
+        let out = draw(&mut app, 0.1, vec![]);
+        label_pos(&out, gpu);
+        let (left, right) = (board_pos(&out, 570., 200.), board_pos(&out, 825., 200.));
+        let out = swipe(&mut draw, &mut app, right, left);
+        label_pos(&out, clock);
+        assert_eq!(
+            app.touch_preview.last.unwrap().kind,
+            GestureKind::Swipe(Direction::Right)
+        );
+        assert!(
+            !app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照 ·")
+        );
+        let out = swipe(&mut draw, &mut app, right, left);
+        label_pos(&out, clock); // the last page does not wrap
+
+        let (top, bottom) = (board_pos(&out, 450., 82.), board_pos(&out, 450., 252.));
+        let out = swipe(&mut draw, &mut app, bottom, top);
+        label_pos(&out, clock);
+        assert_eq!(
+            app.touch_preview.last.unwrap().kind,
+            GestureKind::Swipe(Direction::Down)
+        );
+        draw(&mut app, 0.1, vec![button(left, true)]);
+        let out = draw(&mut app, 0.62, vec![button(left, false)]);
+        label_pos(&out, clock);
+        assert_eq!(app.touch_preview.last.unwrap().kind, GestureKind::LongPress);
+
+        draw(&mut app, 0.1, vec![button(left, true)]);
+        draw(&mut app, 0.1, vec![egui::Event::PointerMoved(right)]);
+        draw(&mut app, 0.1, vec![egui::Event::PointerGone]);
+        let out = draw(&mut app, 0.1, vec![button(right, false)]);
+        label_pos(&out, clock);
+        for unlock_before_release in [false, true] {
+            draw(&mut app, 0.1, vec![button(left, true)]);
+            let sim = app
+                .touch_preview
+                .active
+                .as_mut()
+                .expect("real captured press");
+            sim.set_locked(true);
+            if unlock_before_release {
+                sim.set_locked(false);
+            }
+            draw(&mut app, 0.1, vec![egui::Event::PointerMoved(right)]);
+            let out = draw(&mut app, 0.1, vec![button(right, false)]);
+            label_pos(&out, clock);
+        }
+
+        let out = swipe(&mut draw, &mut app, left, right);
+        label_pos(&out, gpu);
+        assert_eq!(
+            app.touch_preview.last.unwrap().kind,
+            GestureKind::Swipe(Direction::Left)
+        );
+        assert!(
+            !app.touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照 ·")
+        );
+        let close = label_pos(&out, "关闭触控测试");
+        draw(&mut app, 0.1, click(close));
+        assert!(!app.touch_preview.is_open());
+        assert!(jobs.try_recv().is_err());
+
+        // Reopening takes the working canvas and its configured orientation anew.
+        app.online = false;
+        let entry = label_pos(&draw(&mut app, 0.1, vec![]), OPEN);
+        draw(&mut app, 0.1, click(entry));
+        label_pos(&draw(&mut app, 0.1, vec![]), working);
+        assert!(!app.touch_preview.flipped);
+        assert_eq!(app.draft, original);
+        assert_eq!(app.active, 0);
         assert!(!app.history.available(false));
         assert!(jobs.try_recv().is_err());
     }
