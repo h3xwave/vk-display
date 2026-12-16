@@ -8,7 +8,7 @@ use std::{
     f32::consts::{FRAC_PI_2, TAU},
 };
 use tabular::Readout;
-use tiny_skia::{FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 type Ink = [u8; 4];
 type Series = VecDeque<Option<f32>>;
@@ -160,10 +160,8 @@ fn data(metric: Metric, meter: &Instrument, r: &Reading) -> ViewData {
 }
 
 pub(super) fn requests_motion(card: &Card, meter: &Instrument, reading: &Reading) -> bool {
-    card.metric == Metric::Fan
-        && meter.shape == InstrumentShape::Dial
-        && meter.animate
-        && meter.center_icon
+    meter.animate
+        && meter.can_animate_center(card.metric)
         && card.progress.unwrap_or(card.accent)[3] != 0
         && reading
             .selected_fan(meter.fan_id.as_deref())
@@ -708,14 +706,23 @@ pub(super) fn draw(
                 } else {
                     0.0
                 };
-                spin_icon(
-                    &mut renderer.frame,
-                    (center.0, center.1 - radius * 0.28 - 4.),
-                    phase,
-                    (radius * 0.22).max(8.),
-                    accent,
-                    card.metric,
-                );
+                let (x, y) = (center.0, center.1 - radius * 0.28 - 4.);
+                let size = (radius * 0.22).max(8.);
+                if let Some(icon) = meter.center_glyph {
+                    if let Some(bounds) = Rect::from_xywh(x - size, y - size, size * 2., size * 2.)
+                    {
+                        icon.paint_rotated(&mut renderer.frame, bounds, accent, phase);
+                    }
+                } else {
+                    spin_icon(
+                        &mut renderer.frame,
+                        (x, y),
+                        phase,
+                        size,
+                        accent,
+                        card.metric,
+                    );
+                }
             }
             let wide = radius >= 55. && b.w >= 150;
             let unit = radial_unit(card.metric, info.unit, layout.detail.is_some(), b.w);
@@ -1161,6 +1168,97 @@ mod tests {
         next = original.clone();
         next.network_up_trend.push_back(Some(57.));
         assert!(visible_reading_changed(&c, &original, &next));
+    }
+
+    #[test]
+    fn selected_center_icons_change_only_the_icon_pixels_on_real_dials_and_rings() {
+        use crate::{
+            config::{CardPlacement, Config, Effect},
+            icons::Icon,
+            monitor::tiles,
+        };
+        let reading = Reading {
+            fans: vec![FanReading {
+                id: "fixture-fan".into(),
+                rpm: Some(1900),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut renderer = Renderer::new();
+        let root = std::path::Path::new(".");
+        for shape in [InstrumentShape::Dial, InstrumentShape::Ring] {
+            let mut config = Config {
+                cards: vec![Card::instrument(Metric::Fan, shape)],
+                ..Config::default()
+            };
+            config.background.path.clear();
+            config.background.effect = Effect::Off;
+            config.cards[0].placement = Some(CardPlacement {
+                x: 32,
+                y: 44,
+                width: 264,
+                height: 260,
+            });
+            let card = &config.cards[0];
+            let layout = dial_layout(tiles(&config)[0], detail_rows(card), true, false);
+            let x = layout.center.0;
+            let y = layout.center.1 - layout.radius * 0.28 - 4.;
+            let size = (layout.radius * 0.22).max(8.) + 2.;
+            let legacy = renderer.render(&config, &reading, root, 0).to_vec();
+            config.cards[0].instrument.as_mut().unwrap().center_glyph = Some(Icon::Pump);
+            let pump = renderer.render(&config, &reading, root, 0).to_vec();
+            let mut differences = 0;
+            for (i, (a, b)) in legacy
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(pump.as_chunks::<4>().0)
+                .enumerate()
+            {
+                if a != b {
+                    let px = (i % crate::WIDTH) as f32;
+                    let py = (i / crate::WIDTH) as f32;
+                    assert!(
+                        (px - x).abs() <= size && (py - y).abs() <= size,
+                        "{shape:?}: {px} {py}"
+                    );
+                    differences += 1;
+                }
+            }
+            assert!(differences > 30, "{shape:?}");
+            config.cards[0].instrument.as_mut().unwrap().animate = true;
+            assert!(!crate::monitor::has_animated_instruments(&config, &reading));
+            assert_eq!(renderer.render(&config, &reading, root, 8), pump.as_slice());
+            config.cards[0].instrument.as_mut().unwrap().center_glyph = Some(Icon::Fan);
+            let fan = renderer.render(&config, &reading, root, 0).to_vec();
+            assert_ne!(fan, pump);
+            let spinning = shape == InstrumentShape::Dial;
+            assert_eq!(
+                crate::monitor::has_animated_instruments(&config, &reading),
+                spinning
+            );
+            assert_eq!(
+                renderer.render(&config, &reading, root, 3) != fan.as_slice(),
+                spinning
+            );
+
+            config.cards[0].instrument.as_mut().unwrap().center_icon = false;
+            let hidden = renderer.render(&config, &reading, root, 0).to_vec();
+            config.cards[0].instrument.as_mut().unwrap().center_glyph = None;
+            assert_eq!(
+                renderer.render(&config, &reading, root, 0),
+                hidden.as_slice()
+            );
+            config.cards[0].placement.as_mut().unwrap().height = CardPlacement::MIN_HEIGHT;
+            config.cards[0].instrument.as_mut().unwrap().center_icon = true;
+            let small = renderer.render(&config, &reading, root, 0).to_vec();
+            config.cards[0].instrument.as_mut().unwrap().center_glyph = Some(Icon::Pump);
+            assert_eq!(
+                renderer.render(&config, &reading, root, 0),
+                small.as_slice()
+            );
+        }
     }
 
     #[test]

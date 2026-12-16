@@ -6,6 +6,7 @@ use super::{
 };
 use vk_core::{
     config::{CardPlacement, DialArc, FanField, InstrumentShape},
+    icons::Icon,
     ipc::{MediaAction, MediaControlError},
     monitor::Reading,
 };
@@ -562,19 +563,35 @@ impl App {
         });
 
         let clock = card.metric == Metric::Clock;
-        let dial = card.instrument.as_mut().filter(|i| radial(i.shape));
-        if dial.is_some() || clock {
+        let instrument = card.instrument.as_mut();
+        if clock
+            || instrument
+                .as_deref()
+                .is_some_and(|i| radial(i.shape) || i.center_glyph.is_some())
+        {
             title(ui, "显示选项", paint);
             section(ui, paint, |u| {
-                if let Some(i) = dial {
-                    u.horizontal_wrapped(|u| {
-                        u.checkbox(&mut i.center_icon, "显示中心图标");
-                        u.checkbox(&mut i.ticks, "显示刻度");
-                        if card.metric == Metric::Fan && i.shape == InstrumentShape::Dial {
-                            u.checkbox(&mut i.animate, "动态旋转动画")
-                                .on_hover_text("有有效转速时才旋转，不控制硬件风扇。");
-                        }
-                    });
+                if let Some(i) = instrument {
+                    let is_radial = radial(i.shape);
+                    if is_radial {
+                        u.horizontal_wrapped(|u| {
+                            u.checkbox(&mut i.center_icon, "显示中心图标");
+                            u.checkbox(&mut i.ticks, "显示刻度");
+                            if i.can_animate_center(card.metric) {
+                                u.checkbox(&mut i.animate, "动态旋转动画")
+                                    .on_hover_text("有有效转速时才旋转，不控制硬件风扇。");
+                            }
+                        });
+                    }
+                    if is_radial && i.center_icon {
+                        center_icon_picker(u, &mut i.center_glyph, paint);
+                    } else if i.center_glyph.is_some()
+                        && u.button("恢复默认图标")
+                            .on_hover_text("清除自选图标，保留组件形状及图标显隐。")
+                            .clicked()
+                    {
+                        i.center_glyph = None;
+                    }
                 }
                 if clock {
                     setting_switch(u, "日期和星期", &mut card.show_details, paint);
@@ -582,6 +599,48 @@ impl App {
             });
         }
     }
+}
+
+fn center_icon_picker(ui: &mut egui::Ui, selected: &mut Option<Icon>, paint: Paint) {
+    ui.label(eyebrow("中心图标", paint))
+        .on_hover_text("只改变表盘画面，不触发媒体或设备操作。");
+    egui::ComboBox::from_id_salt("instrument_center_glyph")
+        .width(ui.available_width())
+        .selected_text(selected.map_or("默认图标", Icon::label))
+        .show_ui(ui, |u| {
+            u.selectable_value(selected, None, "默认图标");
+            for icon in Icon::ALL {
+                let marker = center_icon_texture(u.ctx(), icon);
+                let image = egui::Image::from_texture((marker.id(), egui::vec2(18., 18.)))
+                    .tint(u.visuals().text_color());
+                if u.add(
+                    egui::Button::image_and_text(image, icon.label())
+                        .selected(*selected == Some(icon)),
+                )
+                .clicked()
+                {
+                    *selected = Some(icon);
+                }
+            }
+        });
+}
+
+fn center_icon_texture(ctx: &egui::Context, icon: Icon) -> TextureHandle {
+    let id = egui::Id::new(("instrument_center_glyph", icon));
+    if let Some(texture) = ctx.data(|data| data.get_temp::<TextureHandle>(id)) {
+        return texture;
+    }
+    const SIDE: usize = 36;
+    let art = icon
+        .raster(SIDE as u32, [255; 4])
+        .expect("fixed icon preview size");
+    let texture = ctx.load_texture(
+        icon.key(),
+        ColorImage::from_rgba_premultiplied([SIDE, SIDE], art.data()),
+        TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
 }
 
 fn media_request(state: &State, action: MediaAction) -> Option<Request> {
@@ -1086,7 +1145,23 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use vk_core::monitor::FanReading;
+
+    fn visible_icon_control(out: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                egui::Shape::Vec(parts) => parts.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|s| find(&s.shape, label).filter(|point| s.clip_rect.contains(*point)))
+    }
     #[test]
     fn clock_date_switch_is_visible_and_reuses_the_draft_setting_for_each_style() {
         fn label_position(shape: &egui::Shape, expected: &str) -> Option<egui::Pos2> {
@@ -1155,6 +1230,183 @@ mod tests {
                 jobs.try_recv().is_err(),
                 "the inspector only edits the draft"
             );
+        }
+    }
+
+    #[test]
+    fn canvas_inspector_selects_builtin_icon_and_sends_it_through_the_normal_draft_update() {
+        let locate = |out: &egui::FullOutput, label: &str| {
+            visible_icon_control(out, label)
+                .unwrap_or_else(|| panic!("no visible {label} in canvas inspector"))
+        };
+        let ctx = egui::Context::default();
+        Paint::from(true, 0).apply(&ctx, true);
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let (_, output) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, output, Arc::default(), PathBuf::new(), None);
+        let mut state = super::super::tests::state("instrument-icons", 3);
+        state.app_pages_ready = Some(true);
+        state.config.cards = vec![Card::instrument(Metric::Fan, InstrumentShape::Dial)];
+        app.apply_status(state);
+        let render = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1300., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let click = |app: &mut App, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            render(app, vec![button(false)])
+        };
+        render(&mut app, vec![]);
+        let start = render(&mut app, vec![]);
+        assert_eq!(
+            app.draft.cards[0].instrument.as_ref().unwrap().center_glyph,
+            None
+        );
+        let mut panel = click(&mut app, locate(&start, "默认图标"));
+        // The popup computes its final area after the click.
+        panel.append(render(&mut app, vec![]));
+        let canvas = render(&mut app, vec![]);
+        let pump = locate(&canvas, Icon::Pump.label());
+        assert!(
+            !panel.textures_delta.set.is_empty(),
+            "menu should display rasterized built-ins"
+        );
+        click(&mut app, pump);
+        assert_eq!(
+            app.draft.cards[0].instrument.as_ref().unwrap().center_glyph,
+            Some(Icon::Pump)
+        );
+
+        app.pending_since = Some(Instant::now() - Duration::from_millis(100));
+        render(&mut app, vec![]);
+        let (instance, base, config, manual_preset) = std::iter::from_fn(|| jobs.try_recv().ok())
+            .find_map(|job| match job {
+                Job::DraftUpdate(Request::Update {
+                    instance,
+                    base,
+                    config,
+                    manual_preset,
+                }) => Some((instance, base, config, manual_preset)),
+                _ => None,
+            })
+            .expect("normal editor draft update");
+        assert_eq!((instance.as_str(), base), ("instrument-icons", 3));
+        assert!(!manual_preset, "changing an icon is an ordinary draft edit");
+        assert_eq!(
+            config.cards[0].instrument.as_ref().unwrap().center_glyph,
+            Some(Icon::Pump)
+        );
+        let mut lcd = vk_core::monitor::Renderer::new();
+        let reading = Reading::default();
+        let legacy = lcd
+            .render(
+                &app.state.as_ref().unwrap().config,
+                &reading,
+                Path::new("."),
+                0,
+            )
+            .to_vec();
+        assert_ne!(
+            lcd.render(&config, &reading, Path::new("."), 0),
+            legacy.as_slice()
+        );
+    }
+
+    #[test]
+    fn hidden_center_icon_can_reset_once_and_undo_without_changing_display_options() {
+        for (label, shape, shown) in [
+            ("显示中心图标", InstrumentShape::Dial, false),
+            ("胶囊", InstrumentShape::Capsule, true),
+        ] {
+            let ctx = egui::Context::default();
+            Paint::from(true, 0).apply(&ctx, true);
+            let (tx, _jobs) = mpsc::sync_channel(12);
+            let (_, output) = mpsc::sync_channel(1);
+            let mut app = App::new(tx, output, Arc::default(), PathBuf::new(), None);
+            let mut state = super::super::tests::state("hidden-instrument-icon", 3);
+            let mut card = Card::instrument(Metric::Fan, InstrumentShape::Dial);
+            card.instrument.as_mut().unwrap().center_glyph = Some(Icon::Pump);
+            state.config.cards = vec![card.clone()];
+            app.apply_status(state);
+            let frame = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1300., 1000.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.draw_workspace(ctx),
+                )
+            };
+            let click = |app: &mut App, pos| {
+                let mouse = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(app, vec![egui::Event::PointerMoved(pos), mouse(true)]);
+                frame(app, vec![mouse(false)]);
+            };
+            let undo = |app: &mut App| {
+                frame(
+                    app,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                );
+            };
+            frame(&mut app, vec![]);
+            let initial = frame(&mut app, vec![]);
+            assert_eq!(app.draft.cards, vec![card.clone()]);
+            assert!(!app.history.available(false));
+            assert!(visible_icon_control(&initial, Icon::Pump.label()).is_some());
+            assert!(visible_icon_control(&initial, "恢复默认图标").is_none());
+            click(&mut app, visible_icon_control(&initial, label).unwrap());
+
+            let mut hidden = card.clone();
+            let i = hidden.instrument.as_mut().unwrap();
+            i.shape = shape;
+            i.center_icon = shown;
+            assert_eq!(app.draft.cards, vec![hidden.clone()]);
+            let switched = frame(&mut app, vec![]);
+            assert!(visible_icon_control(&switched, Icon::Pump.label()).is_none());
+            let pos = visible_icon_control(&switched, "恢复默认图标")
+                .unwrap_or_else(|| panic!("missing reset for {shape:?}, shown={shown}"));
+            click(&mut app, pos);
+            let mut expected = hidden.clone();
+            expected.instrument.as_mut().unwrap().center_glyph = None;
+            assert_eq!(app.draft.cards, vec![expected]);
+            assert!(app.history.available(false));
+            let after = frame(&mut app, vec![]);
+            assert!(visible_icon_control(&after, "恢复默认图标").is_none());
+            undo(&mut app);
+            assert_eq!(app.draft.cards, vec![hidden]);
+            undo(&mut app);
+            assert_eq!(app.draft.cards, vec![card]);
+            assert!(!app.history.available(false));
         }
     }
 

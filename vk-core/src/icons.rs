@@ -10,6 +10,7 @@
 //! ```
 
 use crate::{config::Metric, ipc::MediaAction};
+use serde::{Deserialize, Serialize};
 use std::{fmt::Write, sync::OnceLock};
 use tiny_skia::{FillRule, Paint, Path, PathSegment, Pixmap, Rect, Transform};
 
@@ -21,7 +22,8 @@ mod tests;
 pub const VIEW_BOX: f32 = 24.;
 pub const MAX_RASTER_SIDE: u32 = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Icon {
     Fan,
@@ -144,14 +146,21 @@ impl Icon {
     /// Paint in the center of the supplied rectangle, preserving aspect ratio.
     /// The same tint, including alpha, applies to the whole icon.
     pub fn paint(self, frame: &mut Pixmap, bounds: Rect, tint: [u8; 4]) {
+        self.paint_rotated(frame, bounds, tint, 0.);
+    }
+
+    /// Paint the same outline rotated about the rectangle's center.
+    pub(crate) fn paint_rotated(self, frame: &mut Pixmap, bounds: Rect, tint: [u8; 4], angle: f32) {
         let side = bounds.width().min(bounds.height());
         if side <= 0. || tint[3] == 0 {
             return;
         }
-        let x = bounds.left() + (bounds.width() - side) / 2.;
-        let y = bounds.top() + (bounds.height() - side) / 2.;
+        let (sin, cos) = angle.sin_cos();
         let scale = side / VIEW_BOX;
-        let transform = Transform::from_row(scale, 0., 0., scale, x, y);
+        let (sx, sy) = (cos * scale, sin * scale);
+        let x = bounds.left() + (bounds.width() - side * (cos - sin)) / 2.;
+        let y = bounds.top() + (bounds.height() - side * (sin + cos)) / 2.;
+        let transform = Transform::from_row(sx, sy, -sy, sx, x, y);
         let mut paint = Paint::default();
         paint.set_color_rgba8(tint[0], tint[1], tint[2], tint[3]);
         frame.fill_path(self.path(), &paint, FillRule::Winding, transform, None);

@@ -1,5 +1,6 @@
 use crate::{
-    app_pages::AppPages, background_gradient::CanvasGradient, page_rotation::PageRotation,
+    app_pages::AppPages, background_gradient::CanvasGradient, icons::Icon,
+    page_rotation::PageRotation,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -213,6 +214,9 @@ pub struct Instrument {
     pub fan_role: Option<FanRole>,
     pub fan_field: FanField,
     pub center_icon: bool,
+    /// None preserves the original center mark. Explicit names select built-in artwork only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center_glyph: Option<Icon>,
     pub ticks: bool,
     #[serde(skip_serializing_if = "disabled")]
     pub animate: bool,
@@ -228,10 +232,20 @@ impl Default for Instrument {
             fan_role: None,
             fan_field: FanField::Rpm,
             center_icon: true,
+            center_glyph: None,
             ticks: true,
             animate: false,
             tick_color: None,
         }
+    }
+}
+
+impl Instrument {
+    pub fn can_animate_center(&self, metric: Metric) -> bool {
+        metric == Metric::Fan
+            && self.shape == InstrumentShape::Dial
+            && self.center_icon
+            && self.center_glyph.is_none_or(|icon| icon == Icon::Fan)
     }
 }
 
@@ -1624,6 +1638,47 @@ mod instrument_config_tests {
         preset.cards[0].instrument.as_mut().unwrap().fan_id = Some("probe-a".into());
         *config.presets.last_mut().unwrap() = preset;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn built_in_center_glyphs_round_trip_by_stable_key_without_external_inputs() {
+        let default = Instrument::default();
+        let prior = serde_json::to_value(&default).unwrap();
+        assert!(prior.get("center_glyph").is_none());
+        assert_eq!(
+            serde_json::from_value::<Instrument>(prior).unwrap(),
+            default
+        );
+        for icon in Icon::ALL {
+            let mut config = Config {
+                cards: vec![Card::instrument(Metric::Cpu, InstrumentShape::Dial)],
+                ..Config::default()
+            };
+            config.cards[0].instrument.as_mut().unwrap().center_glyph = Some(icon);
+            config
+                .presets
+                .push(Preset::capture("Icons".into(), &config));
+            assert!(config.validate().is_ok());
+            let toml = config.to_toml().unwrap();
+            assert!(toml.contains(&format!("center_glyph = \"{}\"", icon.key())));
+            assert_eq!(toml::from_str::<Config>(&toml).unwrap(), config);
+            let wire = serde_json::to_value(&config).unwrap();
+            assert_eq!(wire["cards"][0]["instrument"]["center_glyph"], icon.key());
+            assert_eq!(serde_json::from_value::<Config>(wire).unwrap(), config);
+        }
+        for external in [
+            "fan.svg",
+            "../fan.svg",
+            "https://example.test/fan.svg",
+            "<svg/>",
+        ] {
+            assert!(
+                serde_json::from_value::<Instrument>(serde_json::json!({
+                    "center_glyph": external
+                }))
+                .is_err()
+            );
+        }
     }
 
     #[test]

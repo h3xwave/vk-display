@@ -294,6 +294,136 @@ mod tests {
     }
 
     #[test]
+    fn portable_v1_themes_keep_legacy_default_and_round_trip_the_builtin_key() {
+        use crate::{
+            config::{Card, InstrumentShape, Metric},
+            icons::Icon,
+        };
+        let root = std::env::temp_dir().join(format!("vk-icon-theme-{}", random_id().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let mut config = Config {
+            cards: vec![Card::instrument(Metric::Cpu, InstrumentShape::Dial)],
+            ..Config::default()
+        };
+        config.background.path.clear();
+        let has_glyph = |bytes: &[u8]| {
+            bytes
+                .windows(b"center_glyph".len())
+                .any(|w| w == b"center_glyph")
+        };
+        for (name, glyph) in [
+            ("legacy", None),
+            ("builtin", Some(Icon::Pump)),
+            ("reset", None),
+        ] {
+            config.cards[0].instrument.as_mut().unwrap().center_glyph = glyph;
+            let preset = Preset::capture(name.into(), &config);
+            config.presets = vec![preset.clone()];
+            let toml = config.to_toml().unwrap();
+            assert_eq!(has_glyph(toml.as_bytes()), glyph.is_some());
+            assert_eq!(toml::from_str::<Config>(&toml).unwrap(), config);
+            let json = root.join(format!("{name}.json"));
+            let package = root.join(format!("{name}.vktheme"));
+            crate::theme_file::export(&json, preset.clone()).unwrap();
+            export_with_components(&package, &root, preset.clone(), &[]).unwrap();
+            assert_eq!(has_glyph(&fs::read(&json).unwrap()), glyph.is_some());
+            let bytes = fs::read(&package).unwrap();
+            assert_eq!(&bytes[..MAGIC.len()], MAGIC.as_slice());
+            assert_eq!(has_glyph(&bytes), glyph.is_some());
+            let (restored, attachment) = import(&package).unwrap().prepare(&root).unwrap();
+            assert!(attachment.is_none());
+            assert_eq!(restored, preset);
+            assert_eq!(crate::theme_file::import(&json).unwrap(), preset);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v2_selected_picture_and_builtin_gauge_icon_restore_together() {
+        use crate::{
+            WIDTH,
+            config::{Card, CardPlacement, Effect, InstrumentShape, Metric},
+            icons::Icon,
+            image_card::ImageCard,
+            monitor::{Reading, Renderer},
+        };
+        let root = std::env::temp_dir().join(format!("vk-icon-art-{}", random_id().unwrap()));
+        let sender = root.join("sender");
+        let receiver = root.join("clean");
+        fs::create_dir_all(&sender).unwrap();
+        fs::create_dir(&receiver).unwrap();
+        let picture = [241, 46, 81, 255];
+        image::RgbaImage::from_pixel(4, 2, image::Rgba(picture))
+            .save(sender.join("ordinary.png"))
+            .unwrap();
+        let mut config = Config {
+            cards: vec![
+                Card {
+                    placement: Some(CardPlacement {
+                        x: 32,
+                        y: 44,
+                        width: 260,
+                        height: 260,
+                    }),
+                    ..Card::instrument(Metric::Cpu, InstrumentShape::Dial)
+                },
+                Card {
+                    placement: Some(CardPlacement {
+                        x: 330,
+                        y: 60,
+                        width: 160,
+                        height: 100,
+                    }),
+                    image: Some(ImageCard {
+                        path: "ordinary.png".into(),
+                        ..ImageCard::default()
+                    }),
+                    ..Card::metric(Metric::Image)
+                },
+            ],
+            ..Config::default()
+        };
+        config.background.effect = Effect::Off;
+        for (name, glyph) in [("chosen", Some(Icon::Pump)), ("defaults", None)] {
+            config.cards[0].instrument.as_mut().unwrap().center_glyph = glyph;
+            let package = root.join(format!("{name}.vktheme"));
+            let theme = Preset::capture(name.into(), &config);
+            export_with_components(&package, &sender, theme, &[1]).unwrap();
+            let bytes = fs::read(package).unwrap();
+            assert!(bytes.starts_with(&portable::MAGIC));
+            assert_eq!(
+                bytes
+                    .windows(b"center_glyph".len())
+                    .any(|w| w == b"center_glyph"),
+                glyph.is_some(),
+            );
+        }
+        fs::remove_dir_all(sender).unwrap();
+        let (theme, asset) = import(&root.join("chosen.vktheme"))
+            .unwrap()
+            .prepare(&receiver)
+            .unwrap();
+        assert_eq!(fs::read_dir(&receiver).unwrap().count(), 0);
+        asset.unwrap().save().unwrap().keep();
+        assert_eq!(fs::read_dir(&receiver).unwrap().count(), 1);
+        let mut applied = Config::default();
+        theme.apply(&mut applied);
+        assert_eq!(
+            applied.cards[0].instrument.as_ref().unwrap().center_glyph,
+            Some(Icon::Pump),
+        );
+        let mut render = Renderer::new();
+        let reading = Reading::default();
+        let selected = render.render(&applied, &reading, &receiver, 0).to_vec();
+        assert_eq!(selected.as_chunks::<4>().0[110 * WIDTH + 410], picture);
+        applied.cards[0].instrument.as_mut().unwrap().center_glyph = None;
+        let default_icon = render.render(&applied, &reading, &receiver, 0);
+        assert_ne!(default_icon, selected.as_slice());
+        assert_eq!(default_icon.as_chunks::<4>().0[110 * WIDTH + 410], picture);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn shared_json_and_vktheme_never_activate_existing_local_json_keys() {
         use crate::{
             config::{Card, Config, Metric},
