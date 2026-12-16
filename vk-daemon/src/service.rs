@@ -468,6 +468,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     #[cfg(windows)]
     let mut media_due = Instant::now();
     let mut renderer = Renderer::new();
+    let mut spectrum =
+        crate::output_spectrum::Session::new(cfg!(windows) && !opts.demo && !opts.boot_profile);
     let mut banner = LiveBanner::default();
     let mut output_color = crate::output_color::OutputColor::default();
     let mut frame = vec![0; RGBA_BYTES];
@@ -510,6 +512,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut rate_start = Instant::now();
     let mut health_due = rate_start + Duration::from_secs(1);
     let mut health_last = 0u64;
+    let mut last_usb_submit = None;
     let mut new_frames = 0u64;
     let mut new_frame_fps = None;
     let mut effective_fps = 0.;
@@ -533,6 +536,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if !opts.demo {
                         session_blank.disconnected();
+                        spectrum.suspend();
                     }
                     break;
                 }
@@ -540,6 +544,9 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             match event {
                 Event::SessionLock(locked) => {
                     session_blank.observed(locked);
+                    if !session_blank.status().confirmed_unlocked() {
+                        spectrum.suspend();
+                    }
                     if session_blank.masks_output(lock_enabled(&cfg)) {
                         // Revoke now, even if another queued message (including
                         // an unlock) is processed in this same drain.
@@ -578,6 +585,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     }
                     paused = !paused && !black;
                     if paused {
+                        spectrum.suspend();
                         image_clock.stop(Instant::now());
                         banner.dismiss(&mut renderer);
                     }
@@ -644,7 +652,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             break;
         }
         let lock_changed = session_blank.refresh(lock_enabled(&cfg));
-        let auto_blank = session_blank.status().blanked;
+        let session_status = session_blank.status();
+        let auto_blank = session_status.blanked;
         let output_black = black || auto_blank;
         if lock_changed {
             if auto_blank {
@@ -672,6 +681,14 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         page_changed |= rotation.advance(&cfg, now, paused || black);
         controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
+        let spectrum_has_target =
+            crate::output_spectrum::has_target(now, last_preview, last_usb_submit);
+        updated |= renderer.set_spectrum(spectrum.update(
+            now,
+            output_cfg,
+            paused || output_black || !spectrum_has_target,
+            session_status,
+        ));
         updated |= number_input.expire(now, &mut reading) && local_number::visible_on(output_cfg);
         if json_output_dirty || page_changed || lock_changed {
             updated |= local_json.bind_output(output_cfg, paused || output_black, &mut reading);
@@ -764,6 +781,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 last_device = device.desc;
             }
             let sent = device.count.saturating_sub(health_last);
+            if !opts.usb || device.fault.is_some() {
+                last_usb_submit = None;
+            } else if sent != 0 {
+                last_usb_submit = Some(now);
+            }
             let (render_rate, send_rate) =
                 frame_rates(new_frames, sent, now.duration_since(rate_start));
             new_frame_fps = Some(render_rate);
@@ -1003,6 +1025,23 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         Ok(text) => {
                             controls_changed |= banner.show(&mut renderer, text, Instant::now())
                         }
+                        Err(error) => response = Response::err(error),
+                    }
+                }
+                Request::SetOutputSpectrum {
+                    instance: req,
+                    base,
+                    generation,
+                    allowed,
+                } => {
+                    match spectrum.apply_studio_permission(
+                        (&req, base),
+                        (&instance, version.number),
+                        generation,
+                        allowed,
+                    ) {
+                        Ok(()) if !allowed => updated |= renderer.set_spectrum(None),
+                        Ok(()) => {}
                         Err(error) => response = Response::err(error),
                     }
                 }
@@ -1260,6 +1299,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         frozen_map = None;
                     }
                     paused = true;
+                    spectrum.suspend();
                     updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                     // Preserve the frozen frame; Pause does not force an
                     // extra redraw solely to remove an already painted notice.
@@ -1303,6 +1343,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 Request::Black => {
                     black_resume.cancel();
                     black = true;
+                    spectrum.suspend();
                     local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                     banner.dismiss(&mut renderer);
                     image_clock.stop(Instant::now());
@@ -1444,6 +1485,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     autostart_error: startup.error.map(str::to_owned),
                     local_json_configured: local_json.configured(),
                     number_input: (!opts.boot_profile).then(|| number_input.status()),
+                    output_spectrum_permission: spectrum.permission(),
                     #[cfg(windows)]
                     media_controls: if opts.demo
                         || !sampling.music
@@ -1471,6 +1513,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         let fast_poll = map.is_some() || motion.background;
         thread::sleep(Duration::from_millis(if fast_poll { 10 } else { 25 }));
     }
+    spectrum.suspend();
     #[cfg(windows)]
     startup.cancel();
     #[cfg(windows)]
@@ -3257,6 +3300,141 @@ mod tests {
             let motion = FrameMotion::current(&cfg, &reading, false, false, false, || false);
             assert_eq!(motion.active(), rpm == Some(1200));
         }
+    }
+
+    #[test]
+    fn spectrum_revoke_follows_a_normal_config_edit_but_previous_run_requests_do_not() {
+        use vk_core::ipc::RuntimePermission;
+
+        let mut cfg = Config::default();
+        let mut version = Version {
+            number: 1,
+            dirty: false,
+        };
+        let mut rotation = Rotation::with_app_source(false);
+        let mut spectrum = crate::output_spectrum::Session::new(true);
+        let instance = "current-daemon-run";
+        let open_from_rev = version.number;
+        assert!(
+            spectrum
+                .apply_studio_permission(
+                    (instance, open_from_rev),
+                    (instance, version.number),
+                    0,
+                    true
+                )
+                .is_ok()
+        );
+        let before = spectrum.permission().unwrap();
+        let mut next = cfg.clone();
+        next.background.solid = Some([20, 24, 30]);
+        accept_config_update(
+            &mut cfg,
+            next,
+            &mut version,
+            open_from_rev,
+            &mut rotation,
+            false,
+        )
+        .unwrap();
+        assert_eq!(version.number, 2);
+        assert!(
+            spectrum
+                .apply_studio_permission(
+                    (instance, open_from_rev),
+                    (instance, version.number),
+                    before.generation,
+                    true
+                )
+                .is_err()
+        );
+        assert!(
+            spectrum
+                .apply_studio_permission(
+                    (instance, open_from_rev),
+                    (instance, version.number),
+                    before.generation,
+                    false
+                )
+                .is_ok()
+        );
+        let revoked = RuntimePermission {
+            enabled: false,
+            generation: 2,
+        };
+        assert_eq!(spectrum.permission(), Some(revoked));
+        assert!(
+            spectrum
+                .apply_studio_permission(
+                    (instance, version.number),
+                    (instance, version.number),
+                    revoked.generation,
+                    true
+                )
+                .is_ok()
+        );
+        let fresh = spectrum.permission().unwrap();
+        let previous_run = "earlier-daemon-run";
+        assert!(
+            spectrum
+                .apply_studio_permission(
+                    (previous_run, open_from_rev),
+                    (instance, version.number),
+                    before.generation,
+                    false
+                )
+                .is_err()
+        );
+        assert_eq!(spectrum.permission(), Some(fresh));
+    }
+
+    #[test]
+    fn spectrum_dirty_pixels_use_only_the_existing_frame_and_sensor_deadlines() {
+        use vk_core::{
+            config::Card,
+            spectrum::{Bands, Spectrum, WINDOW},
+        };
+        let mut cfg = Config {
+            cards: vec![Card::metric(Metric::Spectrum)],
+            ..Config::default()
+        };
+        cfg.background.effect = Effect::Off;
+        let mut reading = Reading::default();
+        let mut sampling = SamplingPlan::new(&cfg);
+        let start = sampling.waiting_since;
+        let expected = start + cfg.sensor.sample_interval();
+        let mut sensor_due = expected;
+        let mut renderer = Renderer::new();
+        let mut cadence = FrameCadence::new(start, cfg.display.fps);
+        let motion = FrameMotion::current(&cfg, &reading, false, false, false, || false);
+        assert!(!motion.active());
+        assert!(renderer.set_spectrum(Some(Bands::default())));
+        assert_eq!(
+            cadence.frame(start, motion.fps(&cfg), true, false),
+            Some(true)
+        );
+        let mut fft = Spectrum::new(48_000).unwrap();
+        let bands = (0..WINDOW)
+            .filter_map(|i| fft.push((std::f32::consts::TAU * 750. * i as f32 / 48_000.).sin()))
+            .last()
+            .unwrap();
+        assert!(renderer.set_spectrum(Some(bands)));
+        assert_eq!(
+            cadence.frame(
+                start + Duration::from_millis(100),
+                motion.fps(&cfg),
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            cadence.frame(expected, motion.fps(&cfg), true, false),
+            Some(true)
+        );
+        assert!(!renderer.set_spectrum(Some(bands)));
+        assert!(!sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, expected));
+        assert_eq!(sensor_due, expected);
     }
 
     #[test]

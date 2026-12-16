@@ -119,7 +119,7 @@ impl Icon {
             Metric::Memory => Self::Memory,
             Metric::Network => Self::Network,
             Metric::Disk => Self::Disk,
-            Metric::Music => Self::Music,
+            Metric::Music | Metric::Spectrum => Self::Music,
             Metric::Clock => Self::Clock,
             Metric::Image => Self::Image,
         }

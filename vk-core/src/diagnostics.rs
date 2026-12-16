@@ -272,6 +272,7 @@ mod tests {
             autostart_error: None,
             media_controls: None,
             number_input: None,
+            output_spectrum_permission: None,
             local_json_configured: None,
         }
     }
