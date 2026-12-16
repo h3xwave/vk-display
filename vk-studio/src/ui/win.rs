@@ -59,7 +59,7 @@ pub fn choose_image() -> Option<String> {
 }
 
 pub fn choose_card_image() -> Option<String> {
-    choose_with_filter("PNG / GIF 图片\0*.png;*.gif\0\0")
+    choose_with_filter("PNG / GIF / SVG 图片\0*.png;*.gif;*.svg\0\0")
 }
 
 fn choose_with_filter(filter: &str) -> Option<String> {

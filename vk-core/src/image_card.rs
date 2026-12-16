@@ -1,5 +1,7 @@
-//! Local PNG and GIF widgets share layout, asset paths, and output composition.
+//! Local PNG, GIF and static SVG widgets share layout and output composition.
 mod gif_animation;
+#[cfg(any(windows, test))]
+mod svg;
 use crate::{HEIGHT, WIDTH, monitor::Tile};
 use image::{ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -41,11 +43,18 @@ impl ImageCard {
     }
 
     pub fn shows_gif(&self) -> bool {
-        self.opacity != 0 && local_format(&self.path) == Some(ImageFormat::Gif)
+        self.opacity != 0 && local_format(&self.path) == Some(Format::Gif)
     }
 }
 
-fn local_format(name: &str) -> Option<ImageFormat> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Png,
+    Gif,
+    Svg,
+}
+
+fn local_format(name: &str) -> Option<Format> {
     if name.len() > 2048
         || name.contains("://")
         || name.starts_with("//")
@@ -56,26 +65,28 @@ fn local_format(name: &str) -> Option<ImageFormat> {
     }
     let ext = Path::new(name).extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("png") {
-        Some(ImageFormat::Png)
+        Some(Format::Png)
     } else if ext.eq_ignore_ascii_case("gif") {
-        Some(ImageFormat::Gif)
+        Some(Format::Gif)
+    } else if ext.eq_ignore_ascii_case("svg") {
+        Some(Format::Svg)
     } else {
         None
     }
 }
 
 enum Asset {
-    Png(RgbaImage),
+    Still(RgbaImage),
     Gif(gif_animation::Animation),
 }
 
 impl Asset {
     fn for_canvas(self) -> Self {
         match self {
-            Self::Png(source)
+            Self::Still(source)
                 if source.width() > WIDTH as u32 || source.height() > HEIGHT as u32 =>
             {
-                Self::Png(
+                Self::Still(
                     image::DynamicImage::ImageRgba8(source)
                         .thumbnail(WIDTH as u32, HEIGHT as u32)
                         .into_rgba8(),
@@ -87,15 +98,19 @@ impl Asset {
 }
 
 fn decode(name: &str, root: &Path) -> io::Result<Asset> {
-    let format = local_format(name).ok_or_else(|| io::Error::other("仅支持本地 PNG 或 GIF"))?;
+    let format =
+        local_format(name).ok_or_else(|| io::Error::other("仅支持本地 PNG、GIF 或静态 SVG"))?;
     let path = root.join(name);
+    if format == Format::Svg {
+        return read_local_svg(&path);
+    }
     #[cfg(windows)]
     if let Some(std::path::Component::Prefix(p)) = path.components().next()
         && !matches!(p.kind(), std::path::Prefix::Disk(_))
     {
         return Err(io::Error::other("仅支持本地磁盘路径"));
     }
-    let max = if format == ImageFormat::Gif {
+    let max = if format == Format::Gif {
         gif_animation::FILE_BYTES
     } else {
         PNG_FILE_BYTES
@@ -108,7 +123,7 @@ fn decode(name: &str, root: &Path) -> io::Result<Asset> {
         )));
     }
     let file = File::open(path)?;
-    if format == ImageFormat::Gif {
+    if format == Format::Gif {
         return gif_animation::decode(file.take(max)).map(Asset::Gif);
     }
     let mut reader = ImageReader::with_format(BufReader::new(file), ImageFormat::Png);
@@ -117,15 +132,31 @@ fn decode(name: &str, root: &Path) -> io::Result<Asset> {
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
-    Ok(Asset::Png(
+    Ok(Asset::Still(
         reader.decode().map_err(io::Error::other)?.into_rgba8(),
+    ))
+}
+
+#[cfg(windows)]
+fn read_local_svg(path: &Path) -> io::Result<Asset> {
+    let path = std::path::absolute(path)?;
+    // Validate and read through the same final handle; do not check a pathname
+    // and later reopen it by name.
+    let file = crate::local_file::AnchoredFile::attach(&path)?.read()?;
+    svg::decode(file).map(Asset::Still)
+}
+
+#[cfg(not(windows))]
+fn read_local_svg(_path: &Path) -> io::Result<Asset> {
+    Err(io::Error::other(
+        "静态 SVG 文件导入目前仅支持 Windows 本地固定磁盘",
     ))
 }
 
 /// Fully validate the same asset used for output; the inspector displays its first frame.
 pub fn load(name: &str, root: &Path) -> io::Result<RgbaImage> {
     Ok(match decode(name, root)? {
-        Asset::Png(pixels) => pixels,
+        Asset::Still(pixels) => pixels,
         Asset::Gif(animation) => animation.first(),
     })
 }
@@ -188,7 +219,7 @@ impl Cache {
             .entry(root.join(&card.path))
             .or_insert_with(|| decode(&card.path, root).ok().map(Asset::for_canvas));
         let source = match asset {
-            Some(Asset::Png(pixels)) => pixels,
+            Some(Asset::Still(pixels)) => pixels,
             Some(Asset::Gif(animation)) => animation.pixels(self.elapsed),
             None => return false,
         };
@@ -376,6 +407,14 @@ mod tests {
                     ..Card::metric(Metric::Image)
                 },
                 Card {
+                    image: Some(ImageCard {
+                        path: "private-outline.svg".into(),
+                        scale: 90,
+                        opacity: 73,
+                    }),
+                    ..Card::metric(Metric::Image)
+                },
+                Card {
                     disk_letter: Some('D'),
                     ..Card::metric(Metric::Disk)
                 },
@@ -398,15 +437,15 @@ mod tests {
         assert!(asset.is_none());
         assert_eq!(shared, theme_file::import(&json).unwrap());
         let mut expected = preset.clone();
-        expected.cards[0].image.as_mut().unwrap().path.clear();
+        for image in expected.cards.iter_mut().filter_map(|c| c.image.as_mut()) {
+            image.path.clear();
+        }
         assert_eq!(shared, expected);
         for file in [&json, &package] {
-            assert!(
-                !std::fs::read(file)
-                    .unwrap()
-                    .windows(b"private-picture.png".len())
-                    .any(|w| w == b"private-picture.png")
-            );
+            let content = std::fs::read(file).unwrap();
+            for path in ["private-picture.png", "private-outline.svg"] {
+                assert!(!content.windows(path.len()).any(|w| w == path.as_bytes()));
+            }
         }
 
         // Neither format may load a picture from a supplied path, or
@@ -535,6 +574,68 @@ mod tests {
                 .reload_image(&root, cfg.cards[0].image.as_ref().unwrap())
                 .unwrap()
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_fixed_volume_svg_renders_and_reloads_only_valid_ordinary_art() {
+        let root = std::env::temp_dir().join(format!("vk-svg-{}", random_id().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let filename = "线稿.svg";
+        let path = root.join(filename);
+        let draw = |paint| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><path d="M0 0H16V16H0Z" fill="{paint}"/></svg>"#
+            )
+        };
+        let red = [245, 20, 7, 255];
+        let blue = [4, 58, 239, 255];
+        let background = [12, 18, 24, 255];
+        std::fs::write(&path, draw("#f51407")).unwrap();
+        let image = ImageCard {
+            path: filename.into(),
+            ..Default::default()
+        };
+        let mut cfg = Config {
+            cards: vec![Card {
+                image: Some(image.clone()),
+                placement: Some(CardPlacement {
+                    x: 50,
+                    y: 60,
+                    width: 160,
+                    height: 100,
+                }),
+                ..Card::metric(Metric::Image)
+            }],
+            ..Default::default()
+        };
+        cfg.background.solid = Some([12, 18, 24]);
+        cfg.background.dim = 0;
+        let mut renderer = Renderer::new();
+        let pixels = |renderer: &mut Renderer| {
+            let frame = renderer
+                .render(&cfg, &Reading::default(), &root, 0)
+                .as_chunks::<4>()
+                .0;
+            [frame[110 * WIDTH + 100], frame[110 * WIDTH + 160]]
+        };
+        assert_eq!(pixels(&mut renderer), [red, background]);
+
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><text>请转路径</text></svg>"#,
+        )
+        .unwrap();
+        let err = renderer.reload_image(&root, &image).unwrap_err();
+        assert!(err.to_string().contains("将文字转成路径"));
+        assert_eq!(pixels(&mut renderer), [red, background]);
+
+        std::fs::write(&path, draw("#043aef")).unwrap();
+        assert_eq!(pixels(&mut renderer), [red, background], "no path polling");
+        assert!(renderer.reload_image(&root, &image).unwrap());
+        assert_eq!(pixels(&mut renderer), [blue, background]);
+        assert_eq!(renderer.next_image_frame(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

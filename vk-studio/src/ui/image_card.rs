@@ -1,4 +1,4 @@
-//! PNG and GIF selection and first-frame thumbnail for a draft picture card.
+//! Picture import and a first-frame thumbnail for the draft inspector.
 use super::{
     App, Card, ColorImage, DraftBase, Metric, Paint, TextureHandle, TextureOptions, egui, inspector,
 };
@@ -83,10 +83,12 @@ impl App {
     pub(super) fn image_card_controls(&mut self, ui: &mut egui::Ui, paint: Paint) {
         inspector::title(ui, "图片素材设置", paint);
         inspector::section(ui, paint, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.image_import.path)
-                    .hint_text("本地 PNG 或 GIF 路径"),
-            );
+            let hint = if cfg!(windows) {
+                "本地 PNG、GIF 或 SVG 路径"
+            } else {
+                "本地 PNG 或 GIF 路径"
+            };
+            ui.add(egui::TextEdit::singleline(&mut self.image_import.path).hint_text(hint));
             ui.horizontal_wrapped(|ui| {
                 #[cfg(windows)]
                 if ui.button("选择图片…").clicked()
@@ -200,7 +202,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn studio_inspector_imports_png_and_gif_and_preserves_good_images_on_failure() {
+    fn studio_inspector_imports_local_images_and_preserves_good_assets_on_failure() {
         let root = std::env::temp_dir().join(vk_core::config::random_id().unwrap());
         std::fs::create_dir(&root).unwrap();
         image::RgbaImage::from_pixel(14, 8, image::Rgba([10, 90, 147, 255]))
@@ -376,6 +378,75 @@ mod tests {
                 .unwrap()
                 .starts_with("图片未导入")
         );
+        #[cfg(windows)]
+        {
+            let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+                <path d="M0 0H8V8H0Z" fill="#d02510"/>
+            </svg>"##;
+            std::fs::write(root.join("outline.svg"), svg).unwrap();
+            run_import(&mut app, "outline.svg");
+            assert_eq!(
+                app.draft.cards[0].image.as_ref().unwrap().path,
+                "outline.svg"
+            );
+            let svg_preview = &app.image_import.preview.as_ref().unwrap().1;
+            assert_eq!(svg_preview.size(), [360, 180]);
+            let svg_texture = svg_preview.id();
+            assert!(
+                jobs.try_recv().is_err(),
+                "new SVG path uses the normal draft pipeline"
+            );
+            assert!(
+                frame(&mut app, vec![])
+                    .shapes
+                    .iter()
+                    .any(|s| s.shape.texture_id() == svg_texture)
+            );
+            let text_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><text>中文</text></svg>"#;
+            std::fs::write(root.join("chinese-text.svg"), text_svg.as_bytes()).unwrap();
+            run_import(&mut app, "chinese-text.svg");
+            assert!(jobs.try_recv().is_err());
+            assert_eq!(
+                app.image_import.preview.as_ref().unwrap().1.id(),
+                svg_texture
+            );
+            assert_eq!(
+                app.draft.cards[0].image.as_ref().unwrap().path,
+                "outline.svg"
+            );
+            assert!(
+                app.image_import
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("将文字转成路径")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let previous = app.image_import.preview.as_ref().unwrap().1.id();
+            std::fs::write(
+                root.join("outline.svg"),
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+                    <rect width="8" height="8"/>
+                </svg>"#,
+            )
+            .unwrap();
+            run_import(&mut app, "outline.svg");
+            assert!(jobs.try_recv().is_err());
+            assert_eq!(app.image_import.preview.as_ref().unwrap().1.id(), previous);
+            assert_eq!(
+                app.draft.cards[0].image.as_ref().unwrap().path,
+                "moving.gif"
+            );
+            assert!(
+                app.image_import
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("仅支持 Windows")
+            );
+        }
         app.draft.cards[0].locked = true;
         let locked = frame(&mut app, vec![]);
         assert!(

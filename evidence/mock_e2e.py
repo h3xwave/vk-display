@@ -470,6 +470,40 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert state()["reading"]["music"] is None and cfg.read_bytes() == working_file
         print("scheduled saved page supplies a dimmed GIF and read-only media with its own framebuffer ID: PASS")
 
+        if win:
+            # Static SVG uses the same local asset loader and composited framebuffer.
+            svg_file = d / "outline.svg"
+
+            def svg_data(color):
+                return (
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16">'
+                    f'<path d="M0 0H16V16H0Z" fill="{color}"/></svg>'
+                )
+
+            svg_file.write_text(svg_data("#f51407"), encoding="utf-8")
+            svg_config = json.loads(json.dumps(image_config))
+            svg_config["background"].update(solid=[12, 18, 24], gradient=None, dim=0)
+            svg_config["cards"][0]["image"]["path"] = svg_file.name
+            current = state()
+            svg = request("update", instance=current["instance"], base=current["revision"], config=svg_config)
+            assert svg["ok"]
+            wait_until(lambda: state()["frame_no"] > svg["state"]["frame_no"])
+            picture = snap("svg-geometry.bmp")
+            assert rgb(picture, 100, 110) == red
+            assert rgb(picture, 160, 110) == [12, 18, 24]
+            current = state()
+            svg_file.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16">'
+                                '<text>中文</text></svg>', encoding="utf-8")
+            rejected = request("reload_image", instance=current["instance"], base=current["revision"], card=0)
+            assert not rejected["ok"]
+            assert rgb(snap("svg-kept.bmp"), 100, 110) == red
+            svg_file.write_text(svg_data("#043aef"), encoding="utf-8")
+            refreshed = request("reload_image", instance=current["instance"], base=current["revision"], card=0)
+            assert refreshed["ok"] and refreshed["state"]["revision"] == current["revision"]
+            wait_until(lambda: state()["frame_no"] > refreshed["state"]["frame_no"])
+            assert rgb(snap("svg-refreshed.bmp"), 100, 110) == blue
+            print("static SVG geometry, transparent fill and validated reload use the real mock frame: PASS")
+
         # A provider change invalidates previously published GPU data before
         # the new sampling cycle starts, even if that provider is simulated.
         original = state()
