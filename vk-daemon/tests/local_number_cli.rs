@@ -1,0 +1,160 @@
+//! Ordinary process-to-process smoke on the project's Windows named-pipe route.
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use vk_core::{
+    RGBA_BYTES,
+    config::{Card, Config, Effect, Metric, Preset, random_id},
+    ipc::{Endpoint, FrameReader, Request, Response, State},
+};
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_vk-daemon");
+
+struct Mock {
+    child: Child,
+    root: PathBuf,
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn wait<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        assert!(
+            Instant::now() < end,
+            "software numeric output did not update"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn pixels(ep: &Endpoint) -> Option<Vec<u8>> {
+    let id = ep.send(Request::OutputFrame).ok()?.frame_id?;
+    let reader = FrameReader::open(ep.root(), &id).ok()?;
+    let mut dst = vec![0; RGBA_BYTES];
+    reader.read(0, &mut dst).ok()??;
+    Some(dst)
+}
+
+fn enable(ep: &Endpoint, current: State, enabled: bool) -> State {
+    let control = ep
+        .send(Request::SetNumberInput {
+            instance: current.instance,
+            base: current.revision,
+            generation: current.number_input.unwrap().generation,
+            enabled,
+        })
+        .unwrap();
+    assert!(control.ok);
+    let current = control.state.unwrap();
+    assert_eq!(current.number_input.unwrap().enabled, enabled);
+    current
+}
+
+fn push(path: &Path, value: &str) -> Output {
+    Command::new(DAEMON)
+        .args(["ctl", "--config"])
+        .arg(path)
+        .args(["push-number", value])
+        .output()
+        .unwrap()
+}
+
+#[test]
+#[cfg_attr(not(windows), ignore = "uses native Windows named-pipe simulation")]
+fn local_number_cli_uses_real_output_and_does_not_return_the_value() {
+    let root = std::env::temp_dir().join(random_id().unwrap());
+    fs::create_dir(&root).unwrap();
+    let path = root.join("local-input.toml");
+    const ACTIVE: &str = "TEST #{cli.value} / #{sum} / #{ext.load}";
+    const SAVED: &str = "SAVED #{cli.value} / #{cpu_pct} / #{ext.load}";
+    const FIXTURE: &str = "42.125";
+    let mut cfg = Config {
+        cards: vec![Card {
+            text_template: ACTIVE.into(),
+            ..Card::metric(Metric::Text)
+        }],
+        ..Config::default()
+    };
+    let mut saved = Preset::capture("saved numbers".into(), &cfg);
+    saved.cards[0].text_template = SAVED.into();
+    cfg.presets = vec![saved];
+    cfg.background.effect = Effect::Off;
+    cfg.save(&path).unwrap();
+    let child = Command::new(DAEMON)
+        .args(["serve", "--demo", "--no-tray", "--config"])
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _mock = Mock { child, root };
+    let (ep, first) = wait(|| {
+        let ep = Endpoint::client(&path).ok()?;
+        let first = ep.send(Request::State).ok()?.state?;
+        Some((ep, first))
+    });
+    let missing = wait(|| pixels(&ep));
+    assert!(!first.number_input.unwrap().enabled);
+    let denied = push(&path, "16.125");
+    assert!(!denied.status.success());
+    assert!(!String::from_utf8_lossy(&denied.stderr).contains("16.125"));
+    let allowed = enable(&ep, first, true);
+    let zero = push(&path, "0");
+    assert!(zero.status.success());
+    let ack: Response = serde_json::from_slice(&zero.stdout).unwrap();
+    assert!(ack.ok && ack.state.is_none() && ack.error.is_none());
+    let zero_pixels = wait(|| pixels(&ep).filter(|p| *p != missing));
+    let fixture = push(&path, FIXTURE);
+    assert!(fixture.status.success());
+    wait(|| pixels(&ep).filter(|p| *p != missing && *p != zero_pixels));
+
+    let public = Command::new(DAEMON)
+        .args(["ctl", "--config"])
+        .arg(&path)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(public.status.success());
+    let public = String::from_utf8(public.stdout).unwrap();
+    assert!(!public.contains(FIXTURE) && !public.contains("#{cli.value}"));
+    let public: serde_json::Value = serde_json::from_str(&public).unwrap();
+    let view = &public["state"]["config"];
+    assert_eq!(
+        view["cards"][0]["text_template"],
+        "TEST -- / #{sum} / #{ext.load}"
+    );
+    assert_eq!(
+        view["presets"][0]["cards"][0]["text_template"],
+        "SAVED -- / #{cpu_pct} / #{ext.load}"
+    );
+    let authorized = ep.send(Request::State).unwrap().state.unwrap();
+    assert_eq!(authorized.config.cards[0].text_template, ACTIVE);
+    assert_eq!(authorized.config.presets[0].cards[0].text_template, SAVED);
+    assert!(authorized.reading.local_number.is_none());
+
+    let revoked = enable(&ep, allowed, false);
+    assert!(revoked.reading.local_number.is_none());
+    assert_eq!(wait(|| pixels(&ep).filter(|p| *p == missing)), missing);
+    assert!(!push(&path, "0").status.success());
+    assert!(
+        ep.send(Request::QuitMock {
+            instance: revoked.instance
+        })
+        .unwrap()
+        .ok
+    );
+}

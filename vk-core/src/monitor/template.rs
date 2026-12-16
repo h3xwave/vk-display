@@ -86,6 +86,9 @@ const FIELDS: &[Field] = &[
     ("fan_pwm", "唯一风扇 PWM (%)", |r| {
         number(r.sole_fan()?.duty_percent())
     }),
+    (crate::local_number::KEY, "本机推送数值", |r| {
+        number(r.local_number)
+    }),
 ];
 
 pub fn fields() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -106,16 +109,32 @@ pub fn local_json_keys(mut text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Disable the binding (not the layout) in either direction of portable theme sharing.
-pub(crate) fn strip_local_json_bindings(template: &mut String) {
-    if !template.contains("#{ext.") {
-        return;
+pub fn uses_cli_number(mut text: &str) -> bool {
+    std::iter::from_fn(|| next_token(&mut text)).any(|(_, key)| key == crate::local_number::KEY)
+}
+
+/// Hide the CLI input binding in the public control-status projection only.
+pub fn strip_cli_number_binding(template: &mut String) {
+    if template.contains("#{cli.value}") {
+        strip_bindings(template, |key| key == crate::local_number::KEY);
     }
+}
+
+/// Disable local bindings (not the layout) in either direction of theme sharing.
+pub(crate) fn strip_local_bindings(template: &mut String) {
+    if template.contains("#{ext.") || template.contains("#{cli.value}") {
+        strip_bindings(template, |key| {
+            key.starts_with("ext.") || key == crate::local_number::KEY
+        });
+    }
+}
+
+fn strip_bindings(template: &mut String, strip: impl Fn(&str) -> bool) {
     let mut text = template.as_str();
     let mut line = String::with_capacity(text.len());
     while let Some((literal, key)) = next_token(&mut text) {
         line.push_str(literal);
-        if key.starts_with("ext.") {
+        if strip(key) {
             line.push_str("--");
         } else {
             line.push_str("#{");
@@ -257,6 +276,51 @@ mod tests {
         cfg.cards[0].text_template = "读数 #{ext.zero}".into();
         cfg.cards[0].visible = false;
         assert!(!visible_reading_changed(&cfg, &none, &reading));
+    }
+
+    #[test]
+    fn local_number_renders_only_its_token_and_is_removed_from_status_and_shared_layout() {
+        let text = "本机 #{cli.value} / #{cpu_pct}% / #{ext.load}";
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: text.into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let absent = Reading {
+            cpu_pct: Some(20),
+            ..Reading::default()
+        };
+        let zero = Reading {
+            local_number: Some(crate::local_number::Value::try_from(0.).unwrap()),
+            local_json: [("load".into(), "31".into())].into(),
+            ..absent.clone()
+        };
+        assert!(uses_cli_number(text));
+        assert!(!uses_cli_number("#{cli.value") && !uses_cli_number("#{cli.other}"));
+        assert_eq!(expand(text, &absent), "本机 -- / 20% / --");
+        assert_eq!(expand(text, &zero), "本机 0 / 20% / 31");
+        assert!(zero.for_status().local_number.is_none());
+        let serialized = serde_json::to_value(&zero).unwrap();
+        assert_eq!(serialized, serde_json::to_value(zero.for_status()).unwrap());
+        assert!(serialized.get("local_number").is_none());
+
+        let mut renderer = Renderer::new();
+        let root = Path::new(".");
+        let live = renderer.render_live(&cfg, &zero, root, 0, 0, None).to_vec();
+        assert_ne!(renderer.render(&cfg, &absent, root, 0), live);
+        let mut literal = cfg.clone();
+        literal.cards[0].text_template = "本机 0 / 20% / 31".into();
+        assert_eq!(renderer.render(&literal, &absent, root, 0), live);
+
+        let mut preset = Preset::capture("local number".into(), &cfg);
+        let work_config = cfg.to_toml().unwrap();
+        crate::theme_file::strip_local_bindings(&mut preset);
+        assert_eq!(preset.cards[0].text_template, "本机 -- / #{cpu_pct}% / --");
+        assert_eq!(cfg.to_toml().unwrap(), work_config);
+        cfg.cards[0].visible = false;
+        assert!(!visible_reading_changed(&cfg, &absent, &zero));
     }
 
     #[test]

@@ -45,6 +45,7 @@ pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>
         "单行最多 {TEXT_TEMPLATE_LIMIT} 字，单位自行输入。未知或缺测显示 --。"
     ));
     ui.small("已在设备页授权的本地 JSON 键可写为 #{ext.load}；值只在后台实时画面中显示。");
+    ui.small("本机推送数值用 #{cli.value}，需在设备页启用；值只在后台实时画面中显示。");
     ui.label("组合指标");
     egui::ComboBox::from_id_salt("text_sum")
         .selected_text(card.text_sum.map_or("不使用组合指标", TextSum::label))

@@ -214,6 +214,9 @@ pub struct Reading {
     /// Only approved active text fields; never serialized or copied to Status.
     #[serde(skip)]
     pub local_json: crate::local_json::Values,
+    /// One ephemeral value for bound output text cards, never sent in status.
+    #[serde(skip)]
+    pub local_number: Option<crate::local_number::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_watts: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +298,7 @@ impl Reading {
             gpu_origin: None,
             calibration_input: None,
             local_json: Default::default(),
+            local_number: None,
             system_watts: self.system_watts,
             cpu_cores: self.cpu_cores,
             cpu_mhz: self.cpu_mhz,

@@ -79,7 +79,7 @@ pub fn import(path: &Path) -> io::Result<Preset> {
 }
 pub(crate) fn strip_local_bindings(theme: &mut Preset) {
     for card in &mut theme.cards {
-        crate::monitor::template::strip_local_json_bindings(&mut card.text_template);
+        crate::monitor::template::strip_local_bindings(&mut card.text_template);
     }
 }
 /// Remove local paths and bindings from either portable format. Only a package

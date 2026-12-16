@@ -2,6 +2,7 @@
 use crate::desktop::is_fullscreen;
 use crate::{
     live_banner::{LiveBanner, authorized_text},
+    local_number,
     page_rotation::Rotation,
     sensor_extrema::RunExtrema,
     sensors::{Basic, DisplaySmoothing, HealthSampler, set_demo_media},
@@ -148,6 +149,7 @@ impl SamplingPlan {
                 clock: current.clock,
                 clock_date: current.clock_date,
                 local_json: std::mem::take(&mut current.local_json),
+                local_number: current.local_number,
                 ..Reading::default()
             };
         }
@@ -206,6 +208,7 @@ impl SamplingPlan {
             hwinfo: "采样超时，等待恢复".into(),
             clock_date: current.clock_date,
             local_json: std::mem::take(&mut current.local_json),
+            local_number: current.local_number,
             ..Reading::default()
         };
         true
@@ -230,6 +233,7 @@ impl SamplingPlan {
         next.clock = current.clock;
         next.clock_date = current.clock_date;
         next.local_json.clone_from(&current.local_json);
+        next.local_number = current.local_number;
         // Instrument shapes can change without changing the underlying network stream.
         if cfg.cards.iter().any(|c| {
             c.style == CardStyle::Trend || c.metric == Metric::Network && c.instrument.is_some()
@@ -452,6 +456,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         })?;
     let mut reading = Reading::default();
     let mut local_json = crate::local_json::Source::load(&p, !opts.boot_profile && !opts.demo);
+    let mut number_input = local_number::Source::default();
     // Bind only after the first desktop-event drain has established the mask.
     let mut json_output_dirty = true;
     let mut sampling = SamplingPlan::new(&cfg);
@@ -667,6 +672,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         page_changed |= rotation.advance(&cfg, now, paused || black);
         controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
+        updated |= number_input.expire(now, &mut reading) && local_number::visible_on(output_cfg);
         if json_output_dirty || page_changed || lock_changed {
             updated |= local_json.bind_output(output_cfg, paused || output_black, &mut reading);
             json_output_dirty = false;
@@ -998,6 +1004,45 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             controls_changed |= banner.show(&mut renderer, text, Instant::now())
                         }
                         Err(error) => response = Response::err(error),
+                    }
+                }
+                Request::SetNumberInput {
+                    instance: req,
+                    base,
+                    generation,
+                    enabled,
+                } => {
+                    if req != instance || base != version.number {
+                        response = Response::err("后台或配置已变更，请刷新后重试");
+                    } else {
+                        match number_input.set_enabled(generation, enabled, &mut reading) {
+                            Ok(changed) => {
+                                updated |=
+                                    changed && local_number::visible_on(rotation.output(&cfg));
+                            }
+                            Err(error) => response = Response::err(error),
+                        }
+                    }
+                }
+                Request::PushNumber {
+                    instance: req,
+                    base,
+                    generation,
+                    value,
+                } => {
+                    state = false;
+                    if req != instance || base != version.number {
+                        response = Response::err("后台或配置已变更，请刷新后重试");
+                    } else if output_black || output_stopped(&cfg, &session_blank, paused, black) {
+                        response = Response::err("输出已暂停或清黑，未接受本机数值");
+                    } else {
+                        match number_input.push(generation, value, Instant::now(), &mut reading) {
+                            Ok(changed) => {
+                                updated |=
+                                    changed && local_number::visible_on(rotation.output(&cfg));
+                            }
+                            Err(error) => response = Response::err(error),
+                        }
                     }
                 }
                 Request::SetLocalJson {
@@ -1398,6 +1443,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     autostart_pending: false,
                     autostart_error: startup.error.map(str::to_owned),
                     local_json_configured: local_json.configured(),
+                    number_input: (!opts.boot_profile).then(|| number_input.status()),
                     #[cfg(windows)]
                     media_controls: if opts.demo
                         || !sampling.music
@@ -3211,6 +3257,64 @@ mod tests {
             let motion = FrameMotion::current(&cfg, &reading, false, false, false, || false);
             assert_eq!(motion.active(), rpm == Some(1200));
         }
+    }
+
+    #[test]
+    fn local_number_stays_independent_of_hardware_epochs_and_fixed_frame_cadence() {
+        use vk_core::{config::Card, local_number::Value};
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "#{cli.value}".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        cfg.background.effect = Effect::Off;
+        let mut plan = SamplingPlan::new(&cfg);
+        let start = plan.waiting_since;
+        let mut next_poll = start + cfg.sensor.sample_interval();
+        let mut reader = Reading {
+            local_json: [("load".into(), "7".into())].into(),
+            ..Default::default()
+        };
+        let mut source = local_number::Source::default();
+        assert!(!source.set_enabled(0, true, &mut reader).unwrap());
+        assert!(
+            source
+                .push(1, Value::try_from(5.75).unwrap(), start, &mut reader)
+                .unwrap()
+        );
+        assert!(!plan.sync_and_reschedule(&cfg, &mut reader, &mut next_poll, start));
+        assert_eq!(next_poll, start + cfg.sensor.sample_interval());
+        let mut cadence = FrameCadence::new(start, cfg.display.fps);
+        let motion = FrameMotion::current(&cfg, &reader, false, false, false, || false);
+        assert!(!motion.active());
+        assert_eq!(
+            cadence.frame(start, motion.fps(&cfg), true, false),
+            Some(true)
+        );
+        let at = start + cfg.sensor.sample_interval();
+        assert!(!plan.apply(
+            plan.epoch,
+            Reading {
+                cpu_pct: Some(18),
+                ..Default::default()
+            },
+            &mut reader,
+            &cfg,
+            at,
+            at
+        ));
+        assert_eq!(reader.local_number.map(f64::from), Some(5.75));
+        assert_eq!(reader.local_json["load"], "7");
+        assert!(plan.expire(at + plan.timeout(), &mut reader));
+        assert_eq!(reader.local_number.map(f64::from), Some(5.75));
+        assert!(reader.cpu_pct.is_none());
+        assert!(plan.status_reading(&reader).local_number.is_none());
+        assert!(local_number::visible_on(&cfg));
+        cfg.cards[0].visible = false;
+        assert!(!local_number::visible_on(&cfg));
+        assert_eq!(cadence.frame(at, motion.fps(&cfg), false, false), None);
     }
 
     #[test]

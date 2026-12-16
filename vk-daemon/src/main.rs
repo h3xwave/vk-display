@@ -2,6 +2,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod live_banner;
 mod local_json;
+mod local_number;
 mod output_color;
 mod page_rotation;
 #[cfg(any(windows, test))]
@@ -107,6 +108,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                         text,
                     }
                 }
+                Some("push-number") => {
+                    let value = ctl_number(&mut args)?;
+                    let current = Endpoint::client(&config)?.send(Request::State)?;
+                    let status = current
+                        .state
+                        .filter(|_| current.ok)
+                        .ok_or("unable to verify the current daemon")?;
+                    let input = status
+                        .number_input
+                        .ok_or("the connected daemon does not support local numbers")?;
+                    if !input.enabled {
+                        return Err("local number input is disabled in Studio".into());
+                    }
+                    Request::PushNumber {
+                        instance: status.instance,
+                        base: status.revision,
+                        generation: input.generation,
+                        value,
+                    }
+                }
                 Some("probe") => Request::Probe,
                 Some("pause") => Request::Pause,
                 Some("resume") => Request::Resume,
@@ -175,15 +196,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Err("actual USB test only supports Windows".into());
         }
         None | Some("--help") => println!(
-            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
+            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  ctl [--config PATH] push-number VALUE\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
         ),
         _ => return Err("unknown invocation; use --help".into()),
     }
     Ok(())
 }
 
-// This is a CLI display projection only. The authorized Studio reply and
-// working profile still need the selected file to edit and render the card.
+// A CLI display projection only. Authorized Studio editing and the working
+// profile retain the selected assets and their text bindings.
 fn redact_ctl_config(config: &mut Config) {
     for card in config.cards.iter_mut().chain(
         config
@@ -198,6 +219,7 @@ fn redact_ctl_config(config: &mut Config) {
         {
             rule.alternate_path.clear();
         }
+        vk_core::monitor::template::strip_cli_number_binding(&mut card.text_template);
     }
 }
 
@@ -222,6 +244,35 @@ mod cli_tests {
         redact_ctl_config(&mut cfg);
         expected["cards"][0]["image"]["gif_speed_role"] = "cpu".into();
         assert_eq!(serde_json::to_value(&cfg).unwrap(), expected);
+    }
+
+    #[test]
+    fn ctl_local_number_binding_is_hidden_only_in_public_active_and_saved_templates() {
+        let text = |line: &str| Card {
+            text_template: line.into(),
+            ..Card::metric(Metric::Text)
+        };
+        let mut working = Config {
+            cards: vec![text(
+                "本机 #{cli.value} · CPU #{cpu_pct}% · JSON #{ext.load}",
+            )],
+            ..Config::default()
+        };
+        let mut saved = Preset::capture("Saved".into(), &working);
+        saved.cards[0] = text("保存 #{cli.value} / #{cli.value} / #{sum} / #{ext.load}");
+        working.presets = vec![saved.clone()];
+        let mut projected = working.clone();
+        redact_ctl_config(&mut projected);
+
+        let mut expected = serde_json::to_value(&working).unwrap();
+        expected["cards"][0]["text_template"] =
+            "本机 -- · CPU #{cpu_pct}% · JSON #{ext.load}".into();
+        expected["presets"][0]["cards"][0]["text_template"] =
+            "保存 -- / -- / #{sum} / #{ext.load}".into();
+        assert_eq!(serde_json::to_value(projected).unwrap(), expected);
+        assert!(working.to_toml().unwrap().contains("#{cli.value}"));
+        saved.apply(&mut working);
+        assert_eq!(working.cards[0], saved.cards[0]);
     }
 
     #[test]
@@ -305,4 +356,29 @@ fn ctl_banner_is_one_bounded_argument_not_a_script_or_command_list() {
     assert!(parse(&["build", "done"]).is_err());
     assert!(parse(&[]).is_err());
     assert!(parse(&["build\ndone"]).is_err());
+}
+
+fn ctl_number(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<vk_core::local_number::Value, &'static str> {
+    let number = args
+        .next()
+        .and_then(|arg| arg.to_str()?.parse::<f64>().ok())
+        .ok_or("usage: ctl push-number VALUE")?;
+    if args.next().is_some() {
+        return Err("pass exactly one number");
+    }
+    number.try_into()
+}
+
+#[cfg(test)]
+#[test]
+fn ctl_local_number_accepts_one_number_only() {
+    use std::ffi::OsString;
+    let parse = |args: &[&str]| ctl_number(&mut args.iter().copied().map(OsString::from));
+    assert_eq!(parse(&["0"]).unwrap().to_string(), "0");
+    assert_eq!(parse(&["-24.125"]).unwrap().to_string(), "-24.125");
+    assert!(parse(&["no reading"]).is_err());
+    assert!(parse(&["3", "4"]).is_err());
+    assert!(parse(&[]).is_err());
 }

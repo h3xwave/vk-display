@@ -10,6 +10,7 @@ mod dual_fan;
 mod image_card;
 mod inspector;
 mod local_json;
+mod local_number;
 mod page_rotation;
 mod panels;
 #[cfg(test)]
@@ -1581,6 +1582,7 @@ impl App {
         ui.add_space(12.);
         calibration::settings(ui, &mut self.draft.sensor);
         self.local_json_settings(ui);
+        self.local_number_settings(ui);
         ui.add_space(8.);
         ui.label(RichText::new("实时传感器读数").strong());
         ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");
@@ -2800,6 +2802,7 @@ mod tests {
             autostart_error: None,
             media_controls: None,
             local_json_configured: None,
+            number_input: None,
             autostart_guarded: true,
             autostart_pending: false,
         }

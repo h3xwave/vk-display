@@ -44,6 +44,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "crate::image_card::ImageSlot::is_main")]
         slot: crate::image_card::ImageSlot,
     },
+    /// Explicit Studio setting for this daemon run; never a Config edit.
+    SetNumberInput {
+        instance: String,
+        base: u64,
+        generation: u64,
+        enabled: bool,
+    },
+    PushNumber {
+        instance: String,
+        base: u64,
+        generation: u64,
+        value: crate::local_number::Value,
+    },
     /// An explicit device-settings action. Never accepted through Config/Update.
     SetLocalJson {
         instance: String,
@@ -314,6 +327,13 @@ pub struct SessionLockStatus {
     pub state: SessionLockState,
 }
 
+/// Only the input authorization; never the current display value.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NumberInputStatus {
+    pub enabled: bool,
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,6 +396,8 @@ pub struct State {
     /// Only support and enabled state are public; not names, paths or data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_json_configured: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_input: Option<NumberInputStatus>,
 }
 impl State {
     pub fn output_is_black(&self) -> bool {

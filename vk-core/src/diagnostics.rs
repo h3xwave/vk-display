@@ -271,6 +271,7 @@ mod tests {
             autostart_pending: false,
             autostart_error: None,
             media_controls: None,
+            number_input: None,
             local_json_configured: None,
         }
     }
