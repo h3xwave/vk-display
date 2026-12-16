@@ -1,8 +1,8 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 09:39 UTC。当前主线：[`master` 的 `4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 09:43 UTC。当前主线：[`master` 的 `6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
 
-下一项：Studio 独立帧耗时 [候选 `6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c) 已通过功能性和代码双审，[Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49764707891) 尚在运行，未合入。
+下一项：传感器校准 [集成候选 `19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 尚未合入。VK03M 只读取证在它之后独立复验，不能替代手工真机验收。
 
 ## 当前任务
 
@@ -11,15 +11,16 @@
 | 开发优先级、十分钟检查和双审流程 | — | — | 已完成 |
 | P0：磁盘读写速率与实时双色渐变（[`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 已通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：后台单帧渲染与编码计时（[PR #3](https://github.com/h3xwave/vk-display/pull/3) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | GPT‑6.3 Astra | persistent | 已完成 |
-| P0：Studio「设备与自检」显示独立帧耗时（沿用现有状态轮询，分别显示渲染、USB 编码的帧号和微秒；保留 FPS 并区分缺值。以主题修订为前置；已通过双审，等待 Windows 原生 CI 和合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P0：Studio「设备与自检」显示独立帧耗时（沿用现有状态轮询，分别显示渲染、USB 编码的帧号和微秒；保留 FPS 并区分缺值；[`6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c) 已过双审与 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49764707891) 并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：图层显隐、锁定与置顶（[集成提交 `c8f21f3`](https://github.com/h3xwave/vk-display/commit/c8f21f3be7fc9da5b13bcbc0c24536cbe1fdeb6c52986fc0895d142b0ded83e9) 已合入，[CI](https://github.com/h3xwave/vk-display/actions/runs/49759081242) 已通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：离线鼠标触控演练（[`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 已通过并合入） | 未确认 | 未确认 | 已完成 |
+| P0：[Windows／VK03M 只读状态取证](evidence/REAL_MACHINE_GUIDE.md)（限量采集脱敏软件状态；以校准候选为前置，组合待复验，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | 未确认 | 未确认 | 已完成 |
 | P1：[单文件主题包](evidence/VK_THEME_PACKAGE.md)（[修订 `4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49763799495) 已通过，已合入 `master`；保留壁纸通道和位深） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：本地静态 PNG 图片组件（本地样例已回归，待按最新主线重放及验证；尚未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：其余图层操作、SVG/GIF/MP4 素材组件、字体/图标、模板与状态切图 | — | — | 未开始 |
-| P1：传感器校准（[候选分支](https://github.com/h3xwave/vk-display/tree/dot/vk-sensor-calibration)，[独立 CI](https://github.com/h3xwave/vk-display/actions/runs/49757722867) 已通过；CPU/GPU 温度与功耗仅校准显示值，待组合版本 CI 和合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：传感器校准（[集成候选 `19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6)；CPU/GPU 温度与功耗仅校准显示值，[该版本 CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 待完成，尚未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：外部数据入口、组合指标/峰值、采样平滑和副屏阈值告警 | — | — | 未开始 |
 | P2：原生 HID 触控、校准、全局手势、擦屏锁与组件详情 | — | — | 未开始 |
 | P2：多页画布、按应用切页、轮播、锁屏/睡眠与夜间显示 | — | — | 未开始 |
@@ -53,7 +54,8 @@
 | 2026-12-16 | Windows 容量卡：按本地盘符显示容量；读写速率仍明确为全机值。 | [`76c88c7`](https://github.com/h3xwave/vk-display/commit/76c88c71494a7e0f3bc2af6d1762777f80d20ff1b921bfe0d61ae831613f9ca7) · [PR #1](https://github.com/h3xwave/vk-display/pull/1) | [原提交 `c2587fc`](https://github.com/h3xwave/vk-display/commit/c2587fc655dd2943c1f17894c4a4ac1c93babadee8dc739da8f8cd1511e71be5) 的[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过，实际 Windows 盘符待验收。 |
 | 2026-12-16 | 后台状态接口报告渲染与 USB 编码独立的帧号和微秒耗时，清黑和缓存重发不会制造编码读数。 | [`523af28`](https://github.com/h3xwave/vk-display/commit/523af28bccea9b3b535527c86b1b52dadef852c2d8a68403906ee095a236e2f8) · [PR #3](https://github.com/h3xwave/vk-display/pull/3) | [原提交 `544ba70`](https://github.com/h3xwave/vk-display/commit/544ba703f7b922f468bbf1cc2ab09d54f9bb1dd68306d6000f8bf3e5df48f835) 的[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 和[组合 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过，实体 VK03M 待实测。没有同时合入 Studio 耗时界面。 |
 | 2026-12-16 | Studio 图层显隐、锁定和置顶；隐藏图层保留布局位置。 | [`c8f21f3`](https://github.com/h3xwave/vk-display/commit/c8f21f3be7fc9da5b13bcbc0c24536cbe1fdeb6c52986fc0895d142b0ded83e9) | 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49759081242) 已过，包含磁盘卡、渐变和离线触控回归；未验实体屏。 |
-| 2026-12-16 | Studio 单文件主题：画布及静态壁纸可分享，兼容旧 JSON；同名不覆盖，保存壁纸不占界面线程。 | [PR #2 组合候选](https://github.com/h3xwave/vk-display/pull/2)；以通过复验后进入 `master` 为准。 | [独立修订](https://github.com/h3xwave/vk-display/commit/1b0839ef9d0b5bd8c80de2413e6f138afd31d46830527f9a8b35cb79703ce17c) 双审及 [Linux/Windows CI](https://github.com/h3xwave/vk-display/actions/runs/49754398516) 已过；组合候选仍待复验。未包含 SVG、自定义字体或实体屏验证。 |
+| 2026-12-16 | Studio 单文件主题：画布及静态壁纸可分享，兼容旧 JSON；同名不覆盖，保存壁纸不占界面线程，保留壁纸通道与位深。 | [`4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989) · [PR #2](https://github.com/h3xwave/vk-display/pull/2) | 双审及 [Linux/Windows 独立 CI](https://github.com/h3xwave/vk-display/actions/runs/49763799495) 通过，已合入。未包含 SVG、自定义字体或实体屏验证。 |
+| 2026-12-16 | Studio「设备与自检」保留 FPS，分别显示后台渲染和 USB 编码的帧号与微秒，不额外轮询。 | [`6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c) | 双审、设备页回归及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49764707891) 已过；仅软件与模拟验证，实体 USB 传输及 VK03M 待实测。 |
 
 ## 可复验范围
 

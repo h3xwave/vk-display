@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create or check one offline, hand-filled Windows/VK03M worksheet."""
+"""Create/check a manual VK03M worksheet or sample read-only software status."""
 import argparse
 from datetime import date
 import json
@@ -7,6 +7,8 @@ import ntpath
 from pathlib import Path, PureWindowsPath
 import re
 import sys
+
+import status_snapshot as ss
 
 
 SCHEMA = "vk-display/windows-acceptance/1"
@@ -183,18 +185,57 @@ def summarize(record):
     return 0
 
 
-def local_json(path):
-    # Even with a .json suffix, Windows can interpret a name as a device or stream.
+def local_path(path):
+    # Windows can interpret ordinary names as devices/streams or nonlocal shares.
     win = PureWindowsPath(path)
     reserved = ntpath.isreserved(win) if hasattr(ntpath, "isreserved") else win.is_reserved()
-    return (path.suffix.lower() == ".json" and not reserved
-            and not win.drive.startswith("\\") and ":" not in str(win)[len(win.drive):])
+    return (not reserved and not win.drive.startswith("\\")
+            and ":" not in str(win)[len(win.drive):])
+
+
+def local_json(path):
+    return path.suffix.lower() == ".json" and local_path(path)
+
+
+def sample_status(args):
+    if args.from_json is not None:
+        if args.config is not None or args.samples is not None or args.interval is not None:
+            raise ValueError("--from-json replays one reply; do not combine it with sampling options")
+        if not local_json(args.from_json) or not args.from_json.is_file():
+            raise ValueError("--from-json requires an existing local .json file")
+        payload = args.from_json.read_bytes()
+
+        def read(instances):
+            return ss.summarize_reply(payload, instances)
+
+        count, interval, source = 1, 0, "replayed_reply"
+    else:
+        count, interval, source = args.samples or 5, args.interval or 1, "local_ctl_status"
+        daemon = args.daemon
+        if (not local_path(daemon) or daemon.name.lower() not in ("vk-daemon", "vk-daemon.exe")
+                or not daemon.is_file()):
+            raise ValueError("--daemon requires the local vk-daemon executable from the test build")
+        if args.config is not None and not local_path(args.config):
+            raise ValueError("--config must be a local path")
+        daemon = daemon.absolute()
+
+        def read(instances):
+            return ss.read_status(daemon, args.config, instances)
+
+    with args.file.open("x", encoding="utf-8") as out:
+        report = ss.capture(read, count, interval, source)
+        json.dump(report, out, ensure_ascii=False, indent=2)
+        out.write("\n")
+    print(f"Software observations only: {report['successful_samples']}/{count} usable "
+          f"status samples ({report['result']}). Manual hardware acceptance not evaluated.")
+    return 0 if report["result"] == "complete" else 1
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "No probing or device actions. Check exits: 0 all reported passed, "
-        "1 incomplete or failed, 2 input/format error. See evidence/REAL_MACHINE_GUIDE.md."))
+        "No probing or device actions. Check exits: 0 all reported passed, 1 incomplete or failed. "
+        "Sample exits: 0 all replies usable, 1 partial or unavailable. Input/output errors: 2. "
+        "See evidence/REAL_MACHINE_GUIDE.md."))
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="create a new UTF-8 JSON worksheet (no overwrite)")
     init.add_argument("file", type=Path)
@@ -202,11 +243,22 @@ def main():
     init.add_argument("--build", required=True, help="candidate revision or build ID")
     check = commands.add_parser("check", help="read one hand-filled worksheet without modifying it")
     check.add_argument("file", type=Path)
+    sample = commands.add_parser("sample", help="write a new sanitized software status report")
+    sample.add_argument("file", type=Path, help="new local report .json; no overwrite")
+    source = sample.add_mutually_exclusive_group(required=True)
+    source.add_argument("--daemon", type=Path, help="local test build's vk-daemon executable")
+    source.add_argument("--from-json", type=Path, help="replay one saved ctl status reply offline")
+    sample.add_argument("--config", type=Path, help="same config path as the running daemon")
+    sample.add_argument("--samples", type=int, choices=range(1, ss.MAX_SAMPLES + 1), help="default: 5")
+    sample.add_argument("--interval", type=int, choices=range(1, ss.MAX_INTERVAL + 1),
+                        help="seconds between status reads; default: 1")
     args = parser.parse_args()
     path = args.file
     if not local_json(path):
         parser.error("choose a local .json file")
     try:
+        if args.command == "sample":
+            return sample_status(args)
         if args.command == "init":
             record = template(args.bench, args.build)
             inspect(record)
@@ -222,7 +274,7 @@ def main():
     except FileExistsError:
         parser.error("file already exists; use a new file for each run")
     except OSError as exc:
-        parser.error(f"cannot access local worksheet (OS error {exc.errno})")
+        parser.error(f"cannot access local file (OS error {exc.errno})")
     except (ValueError, RecursionError) as exc:
         parser.error(str(exc))
 

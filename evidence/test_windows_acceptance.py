@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+import status_snapshot as ss
 import windows_acceptance as wa
 
 
@@ -23,6 +25,119 @@ def fixture():
     for name, ms in (("cooldown", 2500), ("wake", 10000), ("studio_close", 3000), ("login", 15000)):
         form["cases"][name]["observed_ms"] = ms
     return form
+
+
+def status_fixture():
+    return {
+        "ok": True, "error": None, "frame_timing": {
+            "render": {"frame_no": 21, "elapsed_us": 0},
+            "encode": {"frame_no": 18, "elapsed_us": 570},
+        },
+        "state": {
+            "instance": "private-instance-fixture", "daemon_version": "0.1.1",
+            "daemon_build": "a" * 64, "mock": False, "demo": False, "frame_no": 21,
+            "paused": False, "black": False, "device": "已发送到 MS9132",
+            "config": {"display": {"flip": True, "fps": 5}, "background": {
+                "path": r"C:\\Users\\PRIVATE-FIXTURE\\wallpaper.png",
+            }},
+            "reading": {"fans": [{"name": "private-fan-fixture"}],
+                        "music": {"title": "private-track-fixture"}},
+            "working_set": 1234, "cpu": 0.0, "effective_fps": 2.5, "new_frame_fps": 0.0,
+            "doctor": {"levels": {"usb": "pending", "descriptor": "attention",
+                                  "official": "private-level-fixture"},
+                       "usb": "private-probe-text-fixture", "descriptor_anomaly": False},
+            "diagnostic": "private-diagnostic-fixture",
+        },
+    }
+
+
+class StatusSnapshotTests(unittest.TestCase):
+    def test_shell_free_live_status_invocation_and_sanitized_projection(self):
+        raw = json.dumps(status_fixture())
+        daemon, config = Path("/local test/vk-daemon"), Path("/copy/test config.json")
+        with mock.patch.object(ss.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout=raw.encode("utf-8"))) as run:
+            report = ss.capture(lambda ids: ss.read_status(daemon, config, ids), 1, 1, "local_ctl_status")
+        run.assert_called_once_with(
+            [str(daemon), "ctl", "--config", str(config), "status"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ss.STATUS_TIMEOUT, check=False,
+        )
+        self.assertEqual(report["result"], "complete")
+        self.assertEqual(report["manual_acceptance"], "not_evaluated")
+        self.assertEqual(report["evidence_scope"], "software_observations_only")
+        self.assertRegex(report["samples"][0]["captured_at_utc"], r"^\d{4}-\d\d-\d\dT.+\+00:00$")
+        sample = report["samples"][0]["snapshot"]
+        self.assertEqual(sample["output"]["mode"], "usb_configured")
+        self.assertEqual(sample["output"]["usb_stage"], "submission_reported")
+        self.assertEqual(sample["output"]["new_frame_fps"], 0)
+        self.assertEqual(sample["display"], {"canvas_flip_180": True, "configured_fps": 5})
+        self.assertEqual(sample["frame_timing"], status_fixture()["frame_timing"])
+        self.assertEqual(sample["daemon_resources"], {"working_set_bytes": 1234, "cpu_percent_machine": 0})
+        self.assertEqual(sample["faults"]["checks"], {"usb": "pending", "descriptor": "attention"})
+        self.assertTrue(sample["faults"]["diagnostic_present"])
+        exported = json.dumps(report).lower()
+        for private in ("private", "wallpaper", "copy/test", "local test", "reading"):
+            self.assertNotIn(private, exported)
+
+    def test_missing_values_mock_and_daemon_restart_stay_distinct(self):
+        data = status_fixture()
+        state = data["state"]
+        state.update(mock=True, demo=True, device="private-device-error", device_fault="cooldown",
+                     diagnostic=None, cooldown_ms=2500, working_set=True)
+        del data["frame_timing"]
+        ids = {}
+        first = ss.summarize_reply(json.dumps(data), ids)[1]
+        self.assertEqual(first["instance_index"], 1)
+        self.assertEqual(first["output"]["mode"], "mock")
+        self.assertIsNone(first["output"]["usb_stage"])
+        self.assertIsNone(first["frame_timing"])
+        self.assertIsNone(first["daemon_resources"]["working_set_bytes"])
+        self.assertEqual(first["faults"]["cooldown_ms"], 2500)
+        self.assertEqual(first["faults"]["device_fault"], "cooldown")
+        data["frame_timing"] = {"render": {"frame_no": 41, "elapsed_us": 0}, "encode": None}
+        self.assertEqual(ss.summarize_reply(json.dumps(data), ids)[1]["instance_index"], 1)
+        state.update(instance="private-restarted", device_fault=r"private-C:\\Users\\diagnostic")
+        after = ss.summarize_reply(json.dumps(data), ids)[1]
+        self.assertEqual(after["instance_index"], 2)
+        self.assertEqual(after["frame_timing"]["render"]["elapsed_us"], 0)
+        self.assertIsNone(after["frame_timing"]["encode"])
+        self.assertEqual(after["faults"]["device_fault"], "unrecognized")
+        self.assertNotIn("private", json.dumps(after))
+        state.update(mock=False, device_fault="cooldown", device="传输停止／冷却：private-device-error")
+        retry = ss.summarize_reply(json.dumps(data), ids)[1]
+        self.assertEqual(retry["output"]["usb_stage"], "transfer_error_cooldown")
+        self.assertNotIn("private", json.dumps(retry))
+
+    def test_error_categories_and_partial_snapshot_without_raw_diagnostics(self):
+        def invoke(cause):
+            if isinstance(cause, BaseException):
+                wrapper = mock.patch.object(ss.subprocess, "run", side_effect=cause)
+            else:
+                wrapper = mock.patch.object(ss.subprocess, "run", return_value=cause)
+            with wrapper:
+                return ss.read_status(Path("vk-daemon"), None, {})
+
+        for cause, code in (
+            (subprocess.CompletedProcess([], 1, stdout=b""), "status_unavailable"),
+            (subprocess.CompletedProcess([], 1, stdout=b'{"ok":false,"error":"private"}'), "status_rejected"),
+            (subprocess.CompletedProcess([], 0, stdout=b'{"ok":true,"state":[]}'), "invalid_status"),
+            (subprocess.TimeoutExpired(["private"], ss.STATUS_TIMEOUT), "status_timeout"),
+            (OSError("private"), "status_could_not_start"),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(invoke(cause), (code, None))
+
+        read = mock.Mock(side_effect=[("ok", {}), ("status_timeout", None), KeyboardInterrupt()])
+        with mock.patch.object(ss.time, "sleep") as sleep:
+            report = ss.capture(read, 3, 5, "local_ctl_status")
+        self.assertEqual(sleep.call_args_list, [mock.call(5), mock.call(5)])
+        self.assertEqual(report["result"], "interrupted")
+        self.assertEqual(report["successful_samples"], 1)
+        self.assertEqual(len(report["samples"]), 2)
+        with mock.patch.object(ss.time, "sleep"):
+            report = ss.capture(mock.Mock(side_effect=[("ok", {}), ("status_timeout", None)]),
+                                2, 1, "local_ctl_status")
+        self.assertEqual(report["result"], "partial")
 
 
 class WorksheetTests(unittest.TestCase):
@@ -161,6 +276,43 @@ class CliTests(unittest.TestCase):
                                  (raw.replace('"FIXTURE-0"', '""'), "identity")):
             self.file.write_text(data, encoding="utf-8")
             self.assertIn(diagnostic, self.run_tool("check", self.file.name, code=2))
+
+    def test_offline_replay_writes_separate_utf8_report_keeps_worksheet_and_never_overwrites(self):
+        response = self.root / "private-input.json"
+        fixture = status_fixture()
+        fixture["state"].update(mock=True, demo=True)
+        fixture["frame_timing"].pop("encode")
+        response.write_text(json.dumps(fixture, ensure_ascii=False), encoding="utf-8")
+        self.run_tool("init", "worksheet.json", "--bench", "W11-A", "--build", "test-only")
+        worksheet = self.root / "worksheet.json"
+        manual_before = worksheet.read_bytes()
+        reply_before = response.read_bytes()
+        args = ("sample", self.file.name, "--from-json", response.name)
+        self.assertIn("Manual hardware acceptance not evaluated.", self.run_tool(*args))
+        written = self.file.read_bytes()
+        report = json.loads(written)
+        self.assertEqual(report["schema"], ss.SCHEMA)
+        self.assertEqual(report["source"], "replayed_reply")
+        self.assertEqual(report["samples"][0]["snapshot"]["output"]["mode"], "mock")
+        self.assertIsNone(report["samples"][0]["snapshot"]["frame_timing"]["encode"])
+        self.assertNotIn(b"private", written)
+        self.assertIn("already exists", self.run_tool(*args, code=2))
+        self.assertEqual(self.file.read_bytes(), written)
+        self.assertEqual(worksheet.read_bytes(), manual_before)
+        self.assertEqual(response.read_bytes(), reply_before)
+        self.assertIn("BLOCKED", self.run_tool("check", worksheet.name, code=1))
+
+    def test_offline_invalid_reply_gets_local_error_summary_and_bounds_are_enforced(self):
+        response = self.root / "response.json"
+        response.write_text("private-invalid-json", encoding="utf-8")
+        self.run_tool("sample", self.file.name, "--from-json", response.name, "--samples", "2", code=2)
+        self.run_tool("sample", self.file.name, "--daemon", "vk-daemon.exe", "--samples", "0", code=2)
+        self.run_tool("sample", self.file.name, "--daemon", "vk-daemon.exe", "--interval", "11", code=2)
+        self.assertFalse(self.file.exists())
+        self.assertIn("unavailable", self.run_tool("sample", self.file.name, "--from-json", response.name, code=1))
+        content = self.file.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(content)["samples"][0]["status"], "invalid_status")
+        self.assertNotIn("private", content)
 
     def test_invalid_arguments_never_create_output(self):
         for name in ("report.txt", "report.json:extra.json"):

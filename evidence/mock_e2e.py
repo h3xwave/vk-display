@@ -289,6 +289,23 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert "encode" not in ctl_status["frame_timing"], "mock output does not run the USB encoder"
         print("status reports real renderer timing, no mock USB timing: PASS")
 
+        # Exercise the same short evidence command documented for the operator.
+        status_file = d / "acceptance-status.json"
+        acceptance = Path(__file__).with_name("windows_acceptance.py").resolve()
+        subprocess.run([sys.executable, "-B", acceptance, "sample", status_file,
+                        "--daemon", daemon, *config_args, "--samples", "1"],
+                       check=True, timeout=8)
+        report = json.loads(status_file.read_text(encoding="utf-8"))
+        assert report["source"] == "local_ctl_status"
+        assert report["manual_acceptance"] == "not_evaluated"
+        observation = report["samples"][0]["snapshot"]
+        assert observation["output"]["mode"] == "mock"
+        assert observation["frame_timing"]["render"]["frame_no"] >= render["frame_no"]
+        assert observation["frame_timing"]["encode"] is None
+        assert observation["display"]["canvas_flip_180"] == ctl_status["state"]["config"]["display"]["flip"]
+        assert not {"instance", "config", "reading", "device", "diagnostic"}.intersection(observation)
+        print("read-only acceptance snapshot from real mock daemon: PASS")
+
         if a.gui:
             out=(ev or d)/"studio-live.png"
             switch=json.loads(json.dumps(config))
