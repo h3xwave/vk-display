@@ -1,6 +1,6 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 08:53 UTC。主线基准：[`master` 的 `523af28`](https://github.com/h3xwave/vk-display/commit/523af28bccea9b3b535527c86b1b52dadef852c2d8a68403906ee095a236e2f8)。已合入与组合 CI 的状态分开记录；模拟检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 08:55 UTC。主线基准：[`master` 的 `523af28`](https://github.com/h3xwave/vk-display/commit/523af28bccea9b3b535527c86b1b52dadef852c2d8a68403906ee095a236e2f8)。已合入与组合 CI 的状态分开记录；模拟检查不代替 Windows 主机与 VK03M 实屏验收。
 
 ## 当前任务
 
@@ -10,7 +10,7 @@
 | P0：磁盘读写速率与实时双色渐变（[`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 已通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：后台单帧渲染与编码计时（[PR #3](https://github.com/h3xwave/vk-display/pull/3) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 已通过，待组合主线复验） | GPT‑6.3 Astra | persistent | 进行中 |
 | P0：Studio「设备与自检」显示独立帧耗时（已做本地回归，待按当前主线复验后独立提交；此版主线还没有 UI） | GPT‑6.3 Astra | persistent | 进行中 |
-| P0：图层显隐与锁定（[`ce361a0`](https://github.com/h3xwave/vk-display/commit/ce361a059b7694ae8e787f593ff5c2dce4b444480f57dd4bf73a56ed4804a410) 已双审，待 [CI](https://github.com/h3xwave/vk-display/actions/runs/49753146267)） | 未确认 | 未确认 | 进行中 |
+| P0：图层显隐与锁定（[`ce361a0`](https://github.com/h3xwave/vk-display/commit/ce361a059b7694ae8e787f593ff5c2dce4b444480f57dd4bf73a56ed4804a410) 已双审，[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753146267) 已通过；最新主线集成候选 [`45ecf24`](https://github.com/h3xwave/vk-display/commit/45ecf248257e4914f72e7addc5323436047dd9789292d86acf97dcc232c70587) 待[复验](https://github.com/h3xwave/vk-display/actions/runs/49757323026)，尚未合入） | 未确认 | 未确认 | 进行中 |
 | P0：离线鼠标触控演练（[`5a2cbce`](https://github.com/h3xwave/vk-display/commit/5a2cbcea2e79a47cd246c6efce4bfa719cf27e764a24bc0db22d5244589bbb02) 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49755010063) 已通过并合入） | 未确认 | 未确认 | 已完成 |
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 已通过，待组合主线复验） | 未确认 | 未确认 | 进行中 |
