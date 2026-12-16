@@ -2,7 +2,7 @@
 use std::{
     fs::File,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -22,39 +22,40 @@ const MAX_SETTINGS: u64 = 4096;
 const SETTINGS_SUFFIX: &str = ".vk-display-local-json";
 const SETTINGS_FORMAT: &str = "vk-display-local-json/v1";
 
-struct ProfileStore {
-    owner: String,
-    file: AnchoredFile,
-}
+struct ProfileStore(AnchoredFile);
 
 impl ProfileStore {
     fn new(profile: &Path) -> Option<Self> {
-        let (path, owner) = settings_path(profile)?;
-        Some(Self {
-            owner: owner.to_owned(),
-            file: AnchoredFile::attach(&path).ok()?,
+        let absolute = std::path::absolute(profile).ok()?;
+        Some(Self(AnchoredFile::attach(&absolute).ok()?))
+    }
+
+    fn accepts(&self, file: &mut File, actual_owner: &str) -> Option<Settings> {
+        decode_settings(file, |saved_owner| {
+            saved_owner == actual_owner || self.0.resolves_profile_name(saved_owner, actual_owner)
         })
     }
 
     fn read(&self) -> Option<Settings> {
-        decode_settings(&mut self.file.read().ok()?, &self.owner)
+        let (sidecar, owner) = self.0.profile_companion(SETTINGS_SUFFIX).ok()?;
+        self.accepts(&mut sidecar.read().ok()?, &owner)
     }
 
     fn write(&self, settings: &Settings) -> io::Result<()> {
-        // A strict, versioned tuple: format, full profile filename, and settings.
-        let raw = serde_json::to_vec(&(SETTINGS_FORMAT, &self.owner, settings))
-            .map_err(io::Error::other)?;
-        self.file
-            .write_owned(&raw, |file| decode_settings(file, &self.owner).is_some())
+        let (sidecar, owner) = self.0.profile_companion(SETTINGS_SUFFIX)?;
+        // A strict, versioned tuple: format, full on-disk profile filename, and settings.
+        let raw =
+            serde_json::to_vec(&(SETTINGS_FORMAT, &owner, settings)).map_err(io::Error::other)?;
+        sidecar.write_owned(&raw, |file| self.accepts(file, &owner).is_some())
     }
 
     fn clear(&self) -> io::Result<()> {
-        self.file
-            .clear_owned(|file| decode_settings(file, &self.owner).is_some())
+        let (sidecar, owner) = self.0.profile_companion(SETTINGS_SUFFIX)?;
+        sidecar.clear_owned(|file| self.accepts(file, &owner).is_some())
     }
 }
 
-fn decode_settings(file: &mut File, owner: &str) -> Option<Settings> {
+fn decode_settings(file: &mut File, owns: impl FnOnce(&str) -> bool) -> Option<Settings> {
     let mut raw = Vec::new();
     file.take(MAX_SETTINGS + 1).read_to_end(&mut raw).ok()?;
     if raw.len() as u64 > MAX_SETTINGS {
@@ -62,7 +63,7 @@ fn decode_settings(file: &mut File, owner: &str) -> Option<Settings> {
     }
     let (format, profile, settings): (String, String, Settings) =
         serde_json::from_slice(&raw).ok()?;
-    (format == SETTINGS_FORMAT && profile == owner && settings.valid()).then_some(settings)
+    (format == SETTINGS_FORMAT && settings.valid() && owns(&profile)).then_some(settings)
 }
 
 pub(crate) fn output_cards(config: &Config, stopped: bool) -> &[Card] {
@@ -138,9 +139,13 @@ impl Source {
             let input = anchor_source(s)
                 .filter(|file| file.read().is_ok())
                 .ok_or("只接受已存在的本机固定磁盘普通 .json 文件和有效的数值键")?;
-            store
-                .write(s)
-                .map_err(|_| "无法保存本地 JSON 设置；不会覆盖不属于当前配置的文件")?;
+            store.write(s).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    "请先保存本机工作配置，再启用本地 JSON"
+                } else {
+                    "无法保存本地 JSON 设置；不会覆盖不属于当前配置的文件"
+                }
+            })?;
             self.input = Some(input);
             self.settings = setting;
         } else {
@@ -331,19 +336,6 @@ fn freshness(modified: SystemTime, now: SystemTime) -> Option<Duration> {
     let remaining =
         Duration::from_secs(FRESH_SECONDS).checked_sub(now.duration_since(modified).ok()?)?;
     (!remaining.is_zero()).then_some(remaining)
-}
-
-fn settings_path(profile: &Path) -> Option<(PathBuf, &str)> {
-    let absolute = if profile.is_absolute() {
-        profile.to_owned()
-    } else {
-        std::env::current_dir().ok()?.join(profile)
-    };
-    let owner = profile.file_name()?.to_str()?;
-    // An appended reserved suffix is never this profile's file or a JSON source.
-    // It retains the extension, unlike the ambiguous old with_extension scheme.
-    let name = format!("{owner}{SETTINGS_SUFFIX}");
-    Some((absolute.with_file_name(name), owner))
 }
 
 fn anchor_source(settings: &Settings) -> Option<Arc<AnchoredFile>> {
@@ -576,20 +568,10 @@ mod tests {
         assert_eq!(working.cards[0].text_template, "#{ext.work}");
     }
 
-    #[test]
-    fn sidecar_name_preserves_the_complete_profile_name_and_custom_extension() {
-        let root = std::env::temp_dir();
-        let standard = root.join("panel.toml");
-        let custom = root.join("panel.vk-local-json");
-        let (a, a_owner) = settings_path(&standard).unwrap();
-        let (b, b_owner) = settings_path(&custom).unwrap();
-        assert_eq!(a_owner, "panel.toml");
-        assert_eq!(b_owner, "panel.vk-local-json");
-        assert_eq!(a, root.join("panel.toml.vk-display-local-json"));
-        assert_eq!(b, root.join("panel.vk-local-json.vk-display-local-json"));
-        assert_ne!(a, b);
-        assert_ne!(a, custom);
-        assert_ne!(b, custom);
+    #[cfg(windows)]
+    fn sidecar_path_for(profile: &Path) -> std::path::PathBuf {
+        let name = profile.file_name().unwrap().to_str().unwrap();
+        profile.with_file_name(format!("{name}{SETTINGS_SUFFIX}"))
     }
 
     #[test]
@@ -601,7 +583,8 @@ mod tests {
             path: r"C:\Panel\numbers.json".into(),
             keys: vec!["flow".into()],
         };
-        let read = |owner| decode_settings(&mut File::open(&sidecar).unwrap(), owner);
+        let read =
+            |owner| decode_settings(&mut File::open(&sidecar).unwrap(), |saved| saved == owner);
         fs::write(&sidecar, Config::default().to_toml().unwrap()).unwrap();
         assert!(read("panel.toml").is_none());
         fs::write(&sidecar, serde_json::to_vec(&settings).unwrap()).unwrap();
@@ -616,6 +599,60 @@ mod tests {
         .unwrap();
         assert!(read("panel.toml").is_none());
         assert_eq!(read("panel.custom"), Some(settings));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_profile_case_alias_survives_atomic_save_accepts_update_and_clear() {
+        let root = std::env::temp_dir().join(vk_core::config::random_id().unwrap());
+        fs::create_dir(&root).unwrap();
+        let actual = root.join("Panel.Config");
+        let alias = root.join("pANEL.cONFIG");
+        let data = root.join("numbers.json");
+        fs::write(&data, br#"{"first":0,"second":72}"#).unwrap();
+        let setting = |key: &str| Settings {
+            path: data.to_str().unwrap().to_owned(),
+            keys: vec![key.to_owned()],
+        };
+        let mut live = Source::load(&alias, true);
+        let mut reading = Reading::default();
+        assert_eq!(live.configured(), Some(false));
+        assert!(
+            live.configure(Some(setting("first")), &[], &mut reading)
+                .is_err()
+        );
+        assert!(
+            !sidecar_path_for(&actual).exists(),
+            "only an existing saved profile owns settings"
+        );
+
+        let mut config = Config::default();
+        config.save(&actual).unwrap();
+        live.configure(Some(setting("first")), &[], &mut reading)
+            .unwrap();
+        assert!(sidecar_path_for(&actual).is_file());
+        assert_eq!(Source::load(&actual, true).settings, Some(setting("first")));
+        assert_eq!(Source::load(&alias, true).settings, Some(setting("first")));
+        // The existing Config save path normally replaces the file itself.
+        config.display.fps = 5;
+        config.save(&alias).unwrap();
+        assert_eq!(Config::load(&actual).unwrap().display.fps, 5);
+        let saved = fs::read(&actual).unwrap();
+        drop(live);
+
+        let mut restarted = Source::load(&actual, true);
+        assert_eq!(restarted.settings, Some(setting("first")));
+        restarted
+            .configure(Some(setting("second")), &[], &mut reading)
+            .unwrap();
+        let mut reopened = Source::load(&alias, true);
+        assert_eq!(reopened.settings, Some(setting("second")));
+        reopened.configure(None, &[], &mut reading).unwrap();
+        assert_eq!(Source::load(&actual, true).configured(), Some(false));
+        assert!(!sidecar_path_for(&actual).exists());
+        assert_eq!(fs::read(&actual).unwrap(), saved);
+        drop((restarted, reopened));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -649,6 +686,8 @@ mod tests {
             .unwrap();
         assert_eq!(Source::load(&second, true).configured(), Some(false));
         b.configure(Some(setting("b")), &[], &mut reading).unwrap();
+        assert!(sidecar_path_for(&first).is_file());
+        assert!(sidecar_path_for(&second).is_file());
         unchanged();
 
         a.configure(Some(setting("a")), &[], &mut reading).unwrap();
@@ -662,8 +701,8 @@ mod tests {
         b.configure(None, &[], &mut reading).unwrap();
         assert_eq!(Source::load(&second, true).configured(), Some(false));
         unchanged();
-        assert!(!settings_path(&first).unwrap().0.exists());
-        assert!(!settings_path(&second).unwrap().0.exists());
+        assert!(!sidecar_path_for(&first).exists());
+        assert!(!sidecar_path_for(&second).exists());
         drop((a, b));
         fs::remove_dir_all(root).unwrap();
     }
@@ -677,7 +716,7 @@ mod tests {
         let config = Config::default().to_toml().unwrap();
         fs::write(&profile, &config).unwrap();
         // Someone already uses this ordinary path as another custom config.
-        let reserved = settings_path(&profile).unwrap().0;
+        let reserved = sidecar_path_for(&profile);
         let bytes = format!("# another working config\n{config}");
         fs::write(&reserved, &bytes).unwrap();
         let data = root.join("numbers.json");
@@ -712,6 +751,7 @@ mod tests {
         assert!(AnchoredFile::attach(&ok).unwrap().read().is_ok());
         assert!(AnchoredFile::attach(&directory).unwrap().read().is_err());
         let profile = root.join("config.toml");
+        Config::default().save(&profile).unwrap();
         let settings = Settings {
             path: ok.to_str().unwrap().to_owned(),
             keys: vec!["temp".into()],
@@ -756,7 +796,7 @@ mod tests {
         assert!(reading.local_json.is_empty());
         assert!(!source.accept(generation, Some(in_flight), Instant::now(), &mut reading));
         assert_eq!(Source::load(&profile, true).configured(), Some(false));
-        assert!(!settings_path(&profile).unwrap().0.exists());
+        assert!(!sidecar_path_for(&profile).exists());
         assert!(
             ok.is_file(),
             "clearing only removes the settings, never the source"

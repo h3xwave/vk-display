@@ -19,6 +19,12 @@ mod unsupported {
         pub fn read(&self) -> io::Result<File> {
             Err(io::ErrorKind::Unsupported.into())
         }
+        pub fn profile_companion(&self, _: &str) -> io::Result<(Self, String)> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        pub fn resolves_profile_name(&self, _: &str, _: &str) -> bool {
+            false
+        }
         pub fn write_owned(&self, _: &[u8], _: impl FnOnce(&mut File) -> bool) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }

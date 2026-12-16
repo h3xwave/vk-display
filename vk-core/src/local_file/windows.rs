@@ -80,6 +80,46 @@ impl AnchoredFile {
         )
     }
 
+    /// Derive a companion relative to this same checked directory, using the
+    /// existing profile's actual directory-entry name rather than the spelling
+    /// used by the caller or the file ID changed by ordinary atomic saves.
+    pub fn profile_companion(&self, suffix: &str) -> io::Result<(Self, String)> {
+        let owner = self.actual_basename(&self.name)?;
+        let name = one_name(OsStr::new(&format!("{owner}{suffix}")))?;
+        Ok((
+            Self {
+                dir: self.dir.try_clone()?,
+                name,
+            },
+            owner,
+        ))
+    }
+
+    /// Compare historical spellings using the anchored parent filesystem's
+    /// matching rules. Case-sensitive directories retain two distinct names.
+    pub fn resolves_profile_name(&self, saved: &str, actual: &str) -> bool {
+        one_name(OsStr::new(saved))
+            .and_then(|name| self.actual_basename(&name))
+            .is_ok_and(|name| name == actual)
+    }
+
+    fn actual_basename(&self, name: &[u16]) -> io::Result<String> {
+        let profile = open_relative(
+            &self.dir,
+            name,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE,
+            FILE_OPEN,
+            false,
+        )?;
+        let path = normalized_path(&profile)?;
+        Path::new(&path)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .map(str::to_owned)
+            .ok_or_else(ordinary_only)
+    }
+
     /// Create a new sidecar or update an already owned file. When a name is
     /// present, the proof and the write use one exclusive ordinary-file handle.
     pub fn write_owned(&self, raw: &[u8], owns: impl FnOnce(&mut File) -> bool) -> io::Result<()> {
@@ -305,15 +345,22 @@ fn is_windows_directory(chosen: &File) -> io::Result<bool> {
         return Err(ordinary_only());
     }
     let system = directory(Path::new(&OsString::from_wide(&system[..len])))?;
-    let system = handle_name(&system)?;
-    let chosen = handle_name(chosen)?;
+    let system = windows_directory_key(&system)?;
+    let chosen = windows_directory_key(chosen)?;
     Ok(chosen == system
         || chosen
             .strip_prefix(&system)
             .is_some_and(|tail| tail.starts_with('\\')))
 }
 
-fn handle_name(file: &File) -> io::Result<String> {
+fn windows_directory_key(file: &File) -> io::Result<String> {
+    Ok(normalized_path(file)?
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase())
+}
+
+fn normalized_path(file: &File) -> io::Result<OsString> {
     let mut path = [0; 1024];
     // SAFETY: live checked filesystem handle; output buffer is measured in WCHARs.
     let len = unsafe {
@@ -327,9 +374,7 @@ fn handle_name(file: &File) -> io::Result<String> {
     if len == 0 || len >= path.len() {
         return Err(ordinary_only());
     }
-    Ok(String::from_utf16_lossy(&path[..len])
-        .trim_end_matches('\\')
-        .to_lowercase())
+    Ok(OsString::from_wide(&path[..len]))
 }
 
 fn mark_delete(file: &File) -> io::Result<()> {
