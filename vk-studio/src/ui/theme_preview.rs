@@ -458,7 +458,6 @@ mod tests {
         let source = root.join("sender");
         let receiver = root.join("receiver");
         std::fs::create_dir_all(&source).unwrap();
-        std::fs::create_dir_all(&receiver).unwrap();
         app.path = source.join("studio.toml");
         let wallpaper = source.join("original.png");
         let pixels = image::RgbaImage::from_pixel(12, 7, image::Rgba([65, 110, 218, 255]));
@@ -483,7 +482,7 @@ mod tests {
         settle(&mut app);
         assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
         assert!(package.is_file());
-        std::fs::remove_file(wallpaper).unwrap();
+        std::fs::remove_file(&wallpaper).unwrap();
 
         app.path = receiver.join("studio.toml");
         app.draft.background.path.clear();
@@ -492,7 +491,29 @@ mod tests {
         click(&mut app, &ctx, DESKTOP, "主题文件…");
         click(&mut app, &ctx, DESKTOP, "导入");
         settle(&mut app);
+        assert!(app.theme_notice.as_deref().unwrap().contains("失败"));
+        assert_eq!(app.draft, before, "a failed write must not add a preset");
+        assert!(!receiver.exists());
+
+        std::fs::create_dir_all(&receiver).unwrap();
+        let existing = Preset::capture("分享主题".into(), &app.draft);
+        app.draft.presets.push(existing.clone());
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导入");
+        let started = Instant::now();
+        while app.theme_notice.as_deref() != Some("正在保存主题壁纸…") {
+            assert!(app.theme_io.busy() && started.elapsed() < Duration::from_secs(10));
+            draw(&mut app, &ctx, DESKTOP, vec![]);
+            thread::sleep(Duration::from_millis(3));
+        }
+        // The worker's completed write must not replace edits made after
+        // validation, before the result is observed by Studio.
+        app.draft.cards[0].accent = [71, 90, 13, 255];
+        app.draft.background.dim = 82;
+        settle(&mut app);
         let restored = app.draft.presets.last().unwrap().clone();
+        assert_eq!(restored.name, "分享主题 (2)");
+        assert!(app.draft.presets.contains(&existing));
         assert_eq!(restored.cards[0].accent, [1, 3, 5, 255]);
         let path = &restored.visual.as_ref().unwrap().background.path;
         assert!(path.starts_with("vk-theme-") && path.ends_with(".png"));
@@ -500,14 +521,40 @@ mod tests {
             image::open(receiver.join(path)).unwrap().into_rgba8(),
             pixels
         );
-        assert_eq!(app.draft.cards, before.cards);
-        assert_eq!(app.draft.background, before.background);
+        assert_eq!(app.draft.cards[0].accent, [71, 90, 13, 255]);
+        assert_eq!(app.draft.background.dim, 82);
 
-        // A duplicate must not leave behind a second asset.
         click(&mut app, &ctx, DESKTOP, "主题文件…");
         click(&mut app, &ctx, DESKTOP, "导入");
         settle(&mut app);
+        assert_eq!(
+            app.theme_notice.as_deref(),
+            Some("此主题已导入，未重复添加。")
+        );
         assert_eq!(app.draft.presets.last(), Some(&restored));
+        assert_eq!(std::fs::read_dir(&receiver).unwrap().count(), 1);
+
+        // Different same-name layouts can use the same file without a new
+        // extraction or replacement.
+        let alternate = root.join("alternate.vktheme");
+        pixels.save(&wallpaper).unwrap();
+        app.path = source.join("studio.toml");
+        app.draft.background.path = "original.png".into();
+        app.draft.cards[0].accent = [190, 5, 77, 255];
+        app.theme_path = alternate.to_str().unwrap().to_owned();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导出当前主题");
+        settle(&mut app);
+        assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+        app.path = receiver.join("studio.toml");
+        app.draft.background.path.clear();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导入");
+        settle(&mut app);
+        let newest = app.draft.presets.last().unwrap();
+        assert_eq!(newest.name, "分享主题 (3)");
+        assert_eq!(newest.cards[0].accent, [190, 5, 77, 255]);
+        assert_eq!(newest.visual.as_ref().unwrap().background.path, *path);
         assert_eq!(std::fs::read_dir(&receiver).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }

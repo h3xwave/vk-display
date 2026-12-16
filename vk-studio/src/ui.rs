@@ -1540,7 +1540,7 @@ impl App {
             self.theme_preview.close();
         }
         let mut before = self.draft.clone();
-        self.poll_theme_file();
+        self.poll_theme_file(ctx);
         let dark = match self.appearance {
             Appearance::Dark => true,
             Appearance::Light => false,

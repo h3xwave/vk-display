@@ -1,7 +1,7 @@
 //! V1: an 8-byte magic, u32 little-endian JSON length, UTF-8 portable preset,
 //! then one optional PNG. There are no filenames or archive entries to extract.
 use crate::{
-    config::{Preset, random_id},
+    config::Preset,
     monitor::{load_wallpaper, wallpaper_limits},
     theme_file::{local_theme_path, verify_portable},
 };
@@ -125,17 +125,35 @@ impl Package {
         let asset = if png.is_empty() {
             None
         } else {
-            let name = format!("vk-theme-{}.png", random_id()?);
+            // The fingerprint is only a lookup key. Byte equality, not the
+            // hash, decides whether an existing file is safe to reuse.
+            let fingerprint = png.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x00000100000001b3)
+            });
+            let name = format!("vk-theme-{fingerprint:016x}.png");
+            let path = root.join(&name);
+            let reuse = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() == png.len() as u64 => {
+                    let mut bytes = Vec::new();
+                    File::open(&path)?
+                        .take((png.len() + 1) as u64)
+                        .read_to_end(&mut bytes)?;
+                    if bytes != png {
+                        return Err(invalid("同名本地壁纸内容不匹配，未覆盖原文件"));
+                    }
+                    true
+                }
+                Ok(_) => return Err(invalid("同名本地壁纸不是匹配的普通文件，未覆盖")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
             preset
                 .visual
                 .as_mut()
                 .expect("visual validated during import")
                 .background
-                .path = name.clone();
-            Some(Asset {
-                path: root.join(name),
-                png,
-            })
+                .path = name;
+            (!reuse).then_some(Asset { path, png })
         };
         Ok((preset, asset))
     }
@@ -147,8 +165,27 @@ pub struct Asset {
 }
 
 impl Asset {
-    pub fn save(self) -> io::Result<()> {
-        write_new(&self.path, |file| file.write_all(&self.png))
+    pub fn save(self) -> io::Result<SavedAsset> {
+        write_new(&self.path, |file| file.write_all(&self.png))?;
+        Ok(SavedAsset(Some(self.path)))
+    }
+}
+
+/// A successfully written file belongs to the import until the preset is
+/// accepted. Dropping an abandoned import removes only that newly created file.
+pub struct SavedAsset(Option<PathBuf>);
+
+impl SavedAsset {
+    pub fn keep(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for SavedAsset {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -172,7 +209,7 @@ fn write_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, random_id};
 
     #[test]
     fn package_round_trips_pixels_without_paths_and_never_overwrites() {
@@ -199,7 +236,7 @@ mod tests {
         let background = root.join(&visual.background.path);
         assert!(!background.exists());
         assert_eq!(visual.background.crop, original.background.crop);
-        asset.unwrap().save().unwrap();
+        asset.unwrap().save().unwrap().keep();
         assert_eq!(
             load_wallpaper(&visual.background.path, &root)
                 .unwrap()

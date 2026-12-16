@@ -1,5 +1,5 @@
 //! File I/O for the theme menu. The draft is only changed on the UI thread.
-use super::{App, Preset, egui};
+use super::{App, Config, Preset, egui};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -15,7 +15,8 @@ pub(super) enum Action {
 
 enum Finished {
     Json(Box<Preset>),
-    Package(theme_package::Package),
+    Package(Box<Preset>, Option<theme_package::Asset>),
+    Asset(Box<Preset>, theme_package::SavedAsset),
     Exported,
 }
 
@@ -29,26 +30,16 @@ impl ThemeIo {
         self.pending.is_some()
     }
 
-    fn start(&mut self, action: Action, root: PathBuf, ctx: egui::Context) -> io::Result<()> {
+    fn run(
+        &mut self,
+        ctx: egui::Context,
+        work: impl FnOnce() -> io::Result<Finished> + Send + 'static,
+    ) -> io::Result<()> {
         let (send, receive) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("vk-theme-file".into())
             .spawn(move || {
-                let result = match action {
-                    Action::Import(path) if theme_package::is_package(&path) => {
-                        theme_package::import(&path).map(Finished::Package)
-                    }
-                    Action::Import(path) => {
-                        theme_file::import(&path).map(Box::new).map(Finished::Json)
-                    }
-                    Action::Export(path, theme) if theme_package::is_package(&path) => {
-                        theme_package::export(&path, &root, *theme).map(|()| Finished::Exported)
-                    }
-                    Action::Export(path, theme) => {
-                        theme_file::export(&path, *theme).map(|()| Finished::Exported)
-                    }
-                };
-                let _ = send.send(result);
+                let _ = send.send(work());
                 ctx.request_repaint();
             })?;
         self.pending = Some(receive);
@@ -75,46 +66,102 @@ impl App {
         let root = self.theme_asset_root().to_owned();
         self.theme_notice = Some(
             self.theme_io
-                .start(action, root, ctx.clone())
+                .run(ctx.clone(), move || match action {
+                    Action::Import(path) if theme_package::is_package(&path) => {
+                        theme_package::import(&path)
+                            .and_then(|p| p.prepare(&root))
+                            .map(|(preset, asset)| Finished::Package(Box::new(preset), asset))
+                    }
+                    Action::Import(path) => {
+                        theme_file::import(&path).map(Box::new).map(Finished::Json)
+                    }
+                    Action::Export(path, theme) if theme_package::is_package(&path) => {
+                        theme_package::export(&path, &root, *theme).map(|()| Finished::Exported)
+                    }
+                    Action::Export(path, theme) => {
+                        theme_file::export(&path, *theme).map(|()| Finished::Exported)
+                    }
+                })
                 .map(|()| "正在处理主题文件…".into())
                 .unwrap_or_else(|e| format!("无法处理主题文件：{e}")),
         );
     }
 
-    pub(super) fn poll_theme_file(&mut self) {
+    pub(super) fn poll_theme_file(&mut self, ctx: &egui::Context) {
         if let Some(result) = self.theme_io.poll() {
             self.theme_notice = Some(
                 result
-                    .and_then(|done| self.finish_theme_file(done))
+                    .and_then(|done| self.finish_theme_file(done, ctx))
                     .map(str::to_owned)
                     .unwrap_or_else(|e| format!("主题文件操作失败：{e}")),
             );
         }
     }
 
-    fn finish_theme_file(&mut self, done: Finished) -> io::Result<&'static str> {
-        let (preset, asset) = match done {
-            Finished::Json(p) => (*p, None),
-            Finished::Package(p) => p.prepare(self.theme_asset_root())?,
-            Finished::Exported => return Ok("主题已导出。"),
-        };
-        if self.draft.presets.len() >= 12
-            || self
-                .draft
-                .presets
-                .iter()
-                .chain(Preset::reference_themes().iter())
-                .any(|p| p.name == preset.name)
-        {
-            return Err(io::Error::other("名称已存在或预设已满"));
+    fn finish_theme_file(
+        &mut self,
+        done: Finished,
+        ctx: &egui::Context,
+    ) -> io::Result<&'static str> {
+        match done {
+            Finished::Exported => Ok("主题已导出。"),
+            Finished::Json(preset) => self.accept_theme(&preset, false),
+            Finished::Package(preset, Some(asset)) => {
+                // Restore a missing asset even when its preset is already present.
+                self.draft_with_theme(&preset)?;
+                self.theme_io.run(ctx.clone(), move || {
+                    asset.save().map(|saved| Finished::Asset(preset, saved))
+                })?;
+                Ok("正在保存主题壁纸…")
+            }
+            Finished::Package(preset, None) => {
+                let has_asset = preset
+                    .visual
+                    .as_ref()
+                    .is_some_and(|v| !v.background.path.is_empty());
+                self.accept_theme(&preset, has_asset)
+            }
+            Finished::Asset(preset, saved) => {
+                // The draft and theme names may have changed while writing.
+                let notice = self.accept_theme(&preset, true)?;
+                saved.keep();
+                Ok(notice)
+            }
+        }
+    }
+
+    fn draft_with_theme(&self, preset: &Preset) -> io::Result<Option<Config>> {
+        let references = Preset::reference_themes();
+        let available = self.draft.presets.iter().chain(&references);
+        let mut first_free = None;
+        // At most this many occupied names. Check every candidate so an
+        // existing suffixed copy remains idempotent after another is removed.
+        for n in 1..=self.draft.presets.len() + references.len() + 1 {
+            let mut candidate = preset.clone();
+            if n != 1 {
+                candidate.name = suffixed_name(&preset.name, n);
+            }
+            if let Some(existing) = available.clone().find(|p| p.name == candidate.name) {
+                if existing == &candidate {
+                    return Ok(None);
+                }
+            } else if first_free.is_none() {
+                first_free = Some(candidate);
+            }
+        }
+        if self.draft.presets.len() >= 12 {
+            return Err(io::Error::other("预设已满，最多可保存 12 个主题"));
         }
         let mut next = self.draft.clone();
-        next.presets.push(preset);
+        next.presets.push(first_free.expect("one available name"));
         next.to_toml()?;
-        let has_asset = asset.is_some();
-        if let Some(asset) = asset {
-            asset.save()?;
-        }
+        Ok(Some(next))
+    }
+
+    fn accept_theme(&mut self, preset: &Preset, has_asset: bool) -> io::Result<&'static str> {
+        let Some(next) = self.draft_with_theme(preset)? else {
+            return Ok("此主题已导入，未重复添加。");
+        };
         self.draft = next;
         self.theme_filter = 0;
         self.search.clear();
@@ -124,4 +171,13 @@ impl App {
             "已导入主题；请先预览，再应用到草稿。"
         })
     }
+}
+
+fn suffixed_name(name: &str, n: usize) -> String {
+    let suffix = format!(" ({n})");
+    let mut end = name.len().min(80 - suffix.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", name[..end].trim_end(), suffix)
 }
