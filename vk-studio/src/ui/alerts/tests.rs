@@ -39,6 +39,21 @@ fn rules(seconds: u16) -> AlertSettings {
     }
 }
 
+#[test]
+fn calibration_does_not_suppress_existing_temperature_alerts() {
+    let mut sample = reading().reading;
+    let settings = rules(2);
+    let calibration = [(
+        vk_core::calibration::Channel::CpuTemp,
+        vk_core::calibration::Linear::from_coefficients(1., -20.).unwrap(),
+    )]
+    .into();
+    vk_core::calibration::apply(&calibration, &mut sample);
+    assert_eq!(sample.cpu_temp, Some(65));
+    assert!(Cpu.breached(&sample.for_status(), &settings));
+    assert!(Gpu.breached(&sample.for_status(), &settings));
+}
+
 fn at(t: Instant, ms: u64) -> Option<(Instant, Instant)> {
     let point = t + Duration::from_millis(ms);
     Some((point, point))

@@ -369,6 +369,8 @@ pub struct Sensors {
     pub adlx_gpu_id: Option<i32>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub nvml_gpu_uuid: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub calibration: crate::calibration::Calibrations,
 }
 impl Sensors {
     pub fn sample_interval(&self) -> Duration {
@@ -391,6 +393,7 @@ impl Default for Sensors {
             lhm_gpu_id: String::new(),
             adlx_gpu_id: None,
             nvml_gpu_uuid: String::new(),
+            calibration: Default::default(),
         }
     }
 }

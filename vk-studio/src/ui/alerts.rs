@@ -39,8 +39,8 @@ impl Channel {
 
     fn value(self, r: &Reading, settings: &AlertSettings) -> Option<i32> {
         let temp = match self {
-            Cpu => r.cpu_temp,
-            Gpu => r.gpu_temp,
+            Cpu => r.alert_raw_temperatures.map_or(r.cpu_temp, |raw| raw.cpu),
+            Gpu => r.alert_raw_temperatures.map_or(r.gpu_temp, |raw| raw.gpu),
             Fan => {
                 let id = settings.fan_id.as_deref()?;
                 return fan_rpm(r, id).map(i32::from);

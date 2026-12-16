@@ -1,5 +1,6 @@
 mod alerts;
 mod background;
+mod calibration;
 mod canvas_stage;
 mod diagnostic_export;
 mod dual_fan;
@@ -1425,6 +1426,8 @@ impl App {
             }
         });
         ui.add_space(12.);
+        calibration::settings(ui, &mut self.draft.sensor.calibration);
+        ui.add_space(8.);
         ui.label(RichText::new("实时传感器读数").strong());
         ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");
         if let Some(state) = &self.state {

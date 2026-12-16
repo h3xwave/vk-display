@@ -142,7 +142,7 @@ impl Basic {
                 },
                 ..Reading::default()
             };
-            finish_rows(&mut r, "演示", "演示", "演示");
+            finish_sample(&mut r, sensor, "演示", "演示", "演示");
             return r;
         }
         #[cfg(windows)]
@@ -349,7 +349,7 @@ impl Basic {
         if *source == SensorSource::Adlx {
             r.adlx = "AMD ADLX 仅在 Windows 可用".into();
         }
-        finish_rows(&mut r, "系统 API", cpu_source, gpu_source);
+        finish_sample(&mut r, sensor, "系统 API", cpu_source, gpu_source);
         r
     }
 }
@@ -357,7 +357,20 @@ impl Basic {
 fn clean_column(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
-fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
+fn finish_sample(r: &mut Reading, sensor: &Sensors, system: &str, cpu: &str, gpu: &str) {
+    use vk_core::calibration::{self, Channel, Linear};
+    let source = |name: &str, channel| {
+        if sensor
+            .calibration
+            .get(&channel)
+            .is_some_and(|&value| value != Linear::default())
+        {
+            format!("{name} · 校准")
+        } else {
+            name.to_owned()
+        }
+    };
+    calibration::apply(&sensor.calibration, r);
     let mut rows = Vec::with_capacity(18 + r.sensor_rows.len());
     let mut add = |source: &str, group: &str, name: &str, value: Option<String>, unit: &str| {
         rows.push(SensorRow {
@@ -382,12 +395,36 @@ fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
     row!(system, "CPU", "使用率", cpu_pct, "%");
     row!(system, "CPU", "物理核心", cpu_cores, "");
     row!(system, "CPU", "报告频率平均值", cpu_mhz, "MHz");
-    row!(cpu, "CPU", "温度", cpu_temp, "°C");
-    row!(cpu, "CPU", "功耗", cpu_watts, "W");
+    row!(
+        &source(cpu, Channel::CpuTemp),
+        "CPU",
+        "温度",
+        cpu_temp,
+        "°C"
+    );
+    row!(
+        &source(cpu, Channel::CpuWatts),
+        "CPU",
+        "功耗",
+        cpu_watts,
+        "W"
+    );
     row!(gpu, "GPU", "使用率", gpu_pct, "%");
-    row!(gpu, "GPU", "温度", gpu_temp, "°C");
+    row!(
+        &source(gpu, Channel::GpuTemp),
+        "GPU",
+        "温度",
+        gpu_temp,
+        "°C"
+    );
     row!(gpu, "GPU", "图形核心频率", gpu_mhz, "MHz");
-    row!(gpu, "GPU", "功耗", gpu_watts, "W");
+    row!(
+        &source(gpu, Channel::GpuWatts),
+        "GPU",
+        "功耗",
+        gpu_watts,
+        "W"
+    );
     row!(gpu, "GPU", "已用显存", vram_used, "B");
     row!(gpu, "GPU", "总显存", vram_total, "B");
     row!(system, "内存", "已用", ram_used, "B");
@@ -424,13 +461,55 @@ fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
 }
 #[cfg(test)]
 #[test]
+fn calibrated_demo_sample_and_normalized_rows_share_the_same_values() {
+    use vk_core::calibration::{Channel, Linear};
+    let sensor = Sensors {
+        calibration: [
+            (
+                Channel::CpuTemp,
+                Linear::from_coefficients(0.5, -2.).unwrap(),
+            ),
+            (
+                Channel::GpuWatts,
+                Linear::from_coefficients(1., -137.).unwrap(),
+            ),
+        ]
+        .into(),
+        ..Sensors::default()
+    };
+    let reading = Basic::new(true).sample_for(&sensor, false, Instant::now());
+    assert_eq!(reading.for_status().cpu_temp, Some(25));
+    assert_eq!(reading.for_status().gpu_watts, Some(0));
+    let cpu = reading
+        .sensor_rows
+        .iter()
+        .find(|row| row.group == "CPU" && row.name == "温度")
+        .unwrap();
+    assert_eq!(cpu.value, "25");
+    assert_eq!(cpu.source, "演示 · 校准");
+    let gpu = reading
+        .sensor_rows
+        .iter()
+        .find(|row| row.group == "GPU" && row.name == "功耗")
+        .unwrap();
+    assert_eq!(gpu.value, "0");
+}
+
+#[cfg(test)]
+#[test]
 fn disk_rows_and_status_preserve_zero_and_independently_missing_rates() {
     let mut reading = Reading {
         disk_read_bps: Some(0.),
         disk_write_bps: None,
         ..Reading::default()
     };
-    finish_rows(&mut reading, "系统 API", "未读取", "未读取");
+    finish_sample(
+        &mut reading,
+        &Sensors::default(),
+        "系统 API",
+        "未读取",
+        "未读取",
+    );
     let disk: Vec<_> = reading
         .sensor_rows
         .iter()
