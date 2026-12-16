@@ -19,7 +19,7 @@ use std::{
 use vk_core::{
     RGBA_BYTES,
     config::{CardStyle, Config, Effect, Metric, Sensors, default_path, random_id},
-    ipc::{Endpoint, FrameWriter, Request, Response, State},
+    ipc::{Endpoint, FrameStageTime, FrameTiming, FrameWriter, Request, Response, State},
     monitor::{
         ClockDate, Reading, Renderer, append_trends, has_animated_instruments,
         visible_reading_changed,
@@ -326,6 +326,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut frame = vec![0; RGBA_BYTES];
     let mut previous = vec![0; RGBA_BYTES];
     let mut frame_no = 0;
+    let mut last_render = None;
     let mut updated = true;
     let mut black = false;
     let mut frozen = None::<Vec<u8>>;
@@ -530,34 +531,43 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             if tick && motion.instrument {
                 instrument_phase = instrument_phase.wrapping_add(1);
             }
-            let out = if black {
+            let render_elapsed = if black {
                 frame.fill(0);
                 for p in frame.as_chunks_mut::<4>().0 {
                     p[3] = 255;
                 }
-                &frame[..]
+                None
             } else {
-                frame.copy_from_slice(renderer.render_with_instrument_phase(
+                let started = Instant::now();
+                let pixels = renderer.render_with_instrument_phase(
                     &cfg,
                     &reading,
                     profile_root,
                     background_phase,
                     instrument_phase,
-                ));
-                &frame[..]
+                );
+                let elapsed_us = started.elapsed().as_micros() as u64;
+                frame.copy_from_slice(pixels);
+                Some(elapsed_us)
             };
-            let changed = frame_no == 0 || out != previous;
+            let changed = frame_no == 0 || frame != previous;
             if changed {
                 new_frames += 1;
             }
             if changed || !cfg.display.dirty_check {
                 frame_no += 1;
-                previous.copy_from_slice(out);
+                if let Some(elapsed_us) = render_elapsed {
+                    last_render = Some(FrameStageTime {
+                        frame_no,
+                        elapsed_us,
+                    });
+                }
+                previous.copy_from_slice(&frame);
                 if !paused || black {
-                    sink.latest(out);
+                    sink.latest(frame_no, &frame);
                 }
             } else if controls_changed && !paused && !black {
-                sink.latest(out);
+                sink.latest(frame_no, &frame);
             }
             updated = false;
             controls_changed = false;
@@ -829,6 +839,12 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             if state {
                 let health = sink.health.lock().unwrap().clone();
+                if last_render.is_some() || health.last_encode.is_some() {
+                    response.frame_timing = Some(FrameTiming {
+                        render: last_render,
+                        encode: health.last_encode,
+                    });
+                }
                 response.state = Some(State {
                     daemon_version: Some(vk_core::VERSION.to_owned()),
                     daemon_build: vk_core::build_commit().map(str::to_owned),
