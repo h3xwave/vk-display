@@ -29,6 +29,9 @@ pub struct ImageCard {
     pub path: String,
     pub scale: u16,
     pub opacity: u8,
+    /// Flat RGB for this card; the image's alpha still shapes the result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature_swap: Option<TemperatureSwap>,
 }
@@ -39,6 +42,7 @@ impl Default for ImageCard {
             path: String::new(),
             scale: 100,
             opacity: 100,
+            tint: None,
             temperature_swap: None,
         }
     }
@@ -404,6 +408,7 @@ impl Cache {
         let right = (tile.x + tile.w).min(WIDTH as u32);
         let bottom = (tile.y + tile.h).min(HEIGHT as u32);
         let dst = frame.data_mut().as_chunks_mut::<4>().0;
+        let tint = card.tint;
         for y in tile.y..bottom {
             let sy = (f64::from(y) + 0.5 - cy) / scale + ih / 2.;
             if !(0. ..ih).contains(&sy) {
@@ -417,11 +422,11 @@ impl Cache {
                 let src = source.get_pixel(sx as u32, sy as u32).0;
                 let out = &mut dst[y as usize * WIDTH + x as usize];
                 let alpha = u16::from(src[3]) * u16::from(card.opacity) / 100;
-                for channel in 0..3 {
-                    out[channel] = ((u16::from(src[channel]) * alpha
-                        + u16::from(out[channel]) * (255 - alpha)
-                        + 127)
-                        / 255) as u8;
+                let rgb = tint.unwrap_or([src[0], src[1], src[2]]);
+                for (channel, color) in rgb.into_iter().enumerate() {
+                    out[channel] =
+                        ((u16::from(color) * alpha + u16::from(out[channel]) * (255 - alpha) + 127)
+                            / 255) as u8;
                 }
             }
         }
@@ -482,6 +487,17 @@ mod tests {
         for p in [(55, 115), (155, 115), (65, 150), (80, 170)] {
             assert_eq!(sample(&regular, p.0, p.1), [0, 0, 200, 255]);
         }
+        // Editing tint uses the already-cached PNG, even after its ordinary
+        // source is moved. Transparent pixels and the opacity blend stay put.
+        std::fs::remove_file(root.join("card.png")).unwrap();
+        config.cards[0].image.as_mut().unwrap().tint = Some([20, 200, 40]);
+        let tinted = render(&mut renderer, &config);
+        assert_eq!(sample(&tinted, 81, 115), [10, 100, 120, 255]);
+        assert_eq!(sample(&tinted, 155, 115), [0, 0, 200, 255]);
+        assert_eq!(sample(&tinted, 65, 150), [0, 0, 200, 255]);
+        config.cards[0].image.as_mut().unwrap().tint = None;
+        assert_eq!(render(&mut renderer, &config), regular);
+
         config.cards[0].image.as_mut().unwrap().scale = 200;
         let zoomed = render(&mut renderer, &config);
         assert_eq!(sample(&zoomed, 55, 115), [125, 0, 100, 255]);
@@ -743,6 +759,16 @@ mod tests {
                 .is_err()
         );
         assert_eq!(check(&mut renderer, &cfg, time(1000)), [blue, backdrop]);
+        cfg.cards[0].image.as_mut().unwrap().tint = Some([0, 100, 200]);
+        assert_eq!(
+            check(&mut renderer, &cfg, time(1000)),
+            [[1, 53, 105, 255], backdrop],
+        );
+        assert_eq!(
+            renderer.next_image_frame(),
+            None,
+            "tint does not restart the GIF"
+        );
         cfg.cards[0].visible = false;
         assert_eq!(check(&mut renderer, &cfg, time(1000)), [backdrop; 2]);
         assert_eq!(renderer.next_image_frame(), None);
@@ -790,14 +816,20 @@ mod tests {
         cfg.background.solid = Some([12, 18, 24]);
         cfg.background.dim = 0;
         let mut renderer = Renderer::new();
-        let pixels = |renderer: &mut Renderer| {
+        let pixels = |renderer: &mut Renderer, cfg: &Config| {
             let frame = renderer
-                .render(&cfg, &Reading::default(), &root, 0)
+                .render(cfg, &Reading::default(), &root, 0)
                 .as_chunks::<4>()
                 .0;
             [frame[110 * WIDTH + 100], frame[110 * WIDTH + 160]]
         };
-        assert_eq!(pixels(&mut renderer), [red, background]);
+        assert_eq!(pixels(&mut renderer, &cfg), [red, background]);
+        cfg.cards[0].image.as_mut().unwrap().tint = Some([19, 172, 102]);
+        assert_eq!(
+            pixels(&mut renderer, &cfg),
+            [[19, 172, 102, 255], background],
+        );
+        cfg.cards[0].image.as_mut().unwrap().tint = None;
 
         std::fs::write(
             &path,
@@ -808,16 +840,20 @@ mod tests {
             .reload_image(&root, &image, ImageSlot::Main)
             .unwrap_err();
         assert!(err.to_string().contains("将文字转成路径"));
-        assert_eq!(pixels(&mut renderer), [red, background]);
+        assert_eq!(pixels(&mut renderer, &cfg), [red, background]);
 
         std::fs::write(&path, draw("#043aef")).unwrap();
-        assert_eq!(pixels(&mut renderer), [red, background], "no path polling");
+        assert_eq!(
+            pixels(&mut renderer, &cfg),
+            [red, background],
+            "no path polling"
+        );
         assert!(
             renderer
                 .reload_image(&root, &image, ImageSlot::Main)
                 .unwrap()
         );
-        assert_eq!(pixels(&mut renderer), [blue, background]);
+        assert_eq!(pixels(&mut renderer, &cfg), [blue, background]);
         assert_eq!(renderer.next_image_frame(), None);
         std::fs::remove_dir_all(root).unwrap();
     }

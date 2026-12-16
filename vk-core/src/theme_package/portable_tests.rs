@@ -191,6 +191,62 @@ fn only_marked_primary_png_roundtrips_on_clean_profile_not_spare_or_rule() {
 }
 
 #[test]
+fn picture_tint_is_portable_in_json_v1_and_v2_without_its_local_source_name() {
+    let (parent, source, clean) = profile_pair();
+    let filename = "local-original-tint-test.png";
+    png(&source.join(filename), MAIN);
+    let mut config = template(vec![picture(filename, 50)]);
+    let color = [41, 84, 235];
+    config.cards[0].image.as_mut().unwrap().tint = Some(color);
+    let roundtrip: Config = toml::from_str(&config.to_toml().unwrap()).unwrap();
+    assert_eq!(roundtrip.cards, config.cards);
+    let legacy: ImageCard =
+        serde_json::from_str(r#"{"path":"ordinary.png","scale":100,"opacity":100}"#).unwrap();
+    assert!(legacy.tint.is_none());
+    assert!(!serde_json::to_string(&legacy).unwrap().contains("tint"));
+
+    let preset = Preset::capture("Portable colors".into(), &config);
+    let json = parent.join("visual.json");
+    let v1 = parent.join("visual-v1.vktheme");
+    let v2 = parent.join("visual-v2.vktheme");
+    crate::theme_file::export(&json, preset.clone()).unwrap();
+    export(&v1, &source, preset.clone()).unwrap();
+    export_with_components(&v2, &source, preset, &[0]).unwrap();
+    for file in [&json, &v1, &v2] {
+        expected_private(&fs::read(file).unwrap(), &[filename, "sender-directory"]);
+    }
+    for layout in [
+        crate::theme_file::import(&json).unwrap(),
+        import(&v1).unwrap().prepare(&clean).unwrap().0,
+    ] {
+        let image = layout.cards[0].image.as_ref().unwrap();
+        assert!(image.path.is_empty());
+        assert_eq!(image.tint, Some(color));
+    }
+    fs::remove_dir_all(source).unwrap();
+    let (restored, write) = import(&v2).unwrap().prepare(&clean).unwrap();
+    let image = restored.cards[0].image.as_ref().unwrap();
+    assert!(image.path.starts_with("vk-theme-art-"));
+    assert_eq!(image.tint, Some(color));
+    write.unwrap().save().unwrap().keep();
+    assert_eq!(
+        image::open(clean.join(&image.path))
+            .unwrap()
+            .into_rgba8()
+            .get_pixel(0, 0)
+            .0,
+        MAIN
+    );
+    let mut config = Config::default();
+    restored.apply(&mut config);
+    assert_eq!(
+        pixels(&config, &clean, &Reading::default()).0,
+        [41, 84, 235, 255]
+    );
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn ordinary_late_collision_or_cancellation_leaves_no_partial_theme_assets() {
     let (parent, source, clean) = profile_pair();
     png(&source.join("one.png"), MAIN);

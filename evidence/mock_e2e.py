@@ -518,6 +518,27 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert rgb(snap("conditional-png-main.bmp"), 130, 110) == blue
         print("temperature PNG switches actual pixels at equality and retains dirty-frame and reload behavior: PASS")
 
+        # A flat tint applies to the main and alternate picture equally.
+        # Crossing the threshold with identical alpha must not make a new frame.
+        tint = [33, 137, 206]
+        conditional["cards"][0]["image"]["tint"] = tint
+        current = state()
+        changed = request("update", instance=current["instance"], base=current["revision"],
+                          config=conditional)
+        assert changed["ok"]
+        wait_until(lambda: state()["frame_no"] > current["frame_no"])
+        assert rgb(snap("picture-tint-main.bmp"), 130, 110) == tint
+        colored = state()
+        rule.update(sensor="cpu", threshold_c=54)
+        changed = request("update", instance=colored["instance"], base=colored["revision"],
+                          config=conditional)
+        assert changed["ok"]
+        wait_until(lambda: state()["persisted"])
+        time.sleep(1.15)
+        assert state()["frame_no"] == colored["frame_no"]
+        assert rgb(snap("picture-tint-alternate.bmp"), 130, 110) == tint
+        print("single-color pictures preserve the same pixels and frame ID across the alternate switch: PASS")
+
         # Ordinary two-frame GIF: one-pixel screen, two palette colors and
         # GIF centisecond delays. No image library is needed on CI runners.
         gif_file = d / "motion.gif"

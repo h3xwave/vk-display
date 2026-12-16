@@ -99,6 +99,14 @@ fn actual_static_pixels_follow_only_selected_temperature_including_boundary_and_
         "a new reading on the same side must not dirty the actual frame",
     );
 
+    picture_mut(&mut cfg).tint = Some([20, 172, 87]);
+    let tinted = renderer.render(&cfg, &cold, &root, 0).to_vec();
+    assert_eq!(center(&mut renderer, &cfg, &root, &at), [20, 172, 87, 255]);
+    assert_eq!(renderer.render(&cfg, &at, &root, 0), tinted);
+    assert!(!visible_reading_changed(&cfg, &at, &above));
+    assert_eq!(renderer.next_image_frame(), None);
+    picture_mut(&mut cfg).tint = None;
+
     picture_mut(&mut cfg)
         .temperature_swap
         .as_mut()

@@ -131,6 +131,7 @@ impl App {
         inspector::section(ui, paint, |ui| {
             self.image_slot_controls(ui, ImageSlot::Main);
             let card = &mut self.draft.cards[self.active];
+            let [r, g, b, _] = card.accent;
             let image = card.image.get_or_insert_with(Default::default);
             ui.add(
                 egui::Slider::new(&mut image.scale, 10..=200)
@@ -143,6 +144,20 @@ impl App {
                     .suffix("%"),
             );
             ui.small("保留宽高比；放大部分裁在组件内。GIF 的动画见实时预览。");
+            ui.horizontal(|ui| {
+                let mut enabled = image.tint.is_some();
+                if ui
+                    .checkbox(&mut enabled, "单色着色")
+                    .on_hover_text("将图片换成一种颜色，保留原有透明度；只改变实时画面。")
+                    .changed()
+                {
+                    image.tint = enabled.then_some([r, g, b]);
+                }
+                if let Some(color) = &mut image.tint {
+                    ui.color_edit_button_srgb(color)
+                        .on_hover_text("图片着色颜色");
+                }
+            });
             if image.supports_temperature_swap() {
                 let mut enabled = image.temperature_swap.is_some();
                 if ui.checkbox(&mut enabled, "按温度切换 PNG").changed() {
@@ -282,6 +297,126 @@ mod tests {
     use super::*;
     use crate::ui::{View, tests::state};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn real_canvas_color_picker_and_history_keep_tint_in_the_image_draft() {
+        fn location(
+            shape: &egui::Shape,
+            test: &impl Fn(&egui::Shape) -> Option<egui::Pos2>,
+        ) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| location(shape, test)),
+                shape => test(shape),
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let (_, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Default::default(), Default::default(), None);
+        let mut initial = state("picture-tint", 8);
+        let seed = [49, 137, 203];
+        let mut card = Card::metric(Metric::Image);
+        card.accent = [49, 137, 203, 255];
+        card.image.as_mut().unwrap().path = "ordinary-art.png".into();
+        initial.config.cards = vec![card.clone()];
+        app.apply_status(initial);
+        app.view = View::Canvas;
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1650., 1080.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let find_text = |app: &mut App, label: &str| {
+            draw(app, vec![]).shapes.iter().find_map(|item| {
+                location(&item.shape, &|shape| match shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .filter(|pos| item.clip_rect.contains(*pos))
+            })
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click_at = |app: &mut App, pos| {
+            draw(app, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+            draw(app, vec![button(pos, false)]);
+        };
+        let click = |app: &mut App, label| {
+            let pos = find_text(app, label).unwrap_or_else(|| panic!("missing {label}"));
+            click_at(app, pos);
+        };
+        let tint = |app: &App| app.draft.cards[0].image.as_ref().unwrap().tint;
+
+        assert_eq!(tint(&app), None);
+        click(&mut app, "单色着色");
+        assert_eq!(tint(&app), Some(seed));
+        let row = find_text(&mut app, "单色着色").unwrap().y;
+        let rgb = egui::Color32::from_rgb(seed[0], seed[1], seed[2]);
+        let swatch = draw(&mut app, vec![])
+            .shapes
+            .iter()
+            .find_map(|item| {
+                location(&item.shape, &|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.fill == rgb => Some(rect.rect.center()),
+                    _ => None,
+                })
+                .filter(|pos| item.clip_rect.contains(*pos) && (pos.y - row).abs() < 11.)
+            })
+            .expect("visible picture color picker");
+        click_at(&mut app, swatch);
+        let red = find_text(&mut app, "R 49").expect("RGB selector exposes the red channel");
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(red), button(red, true)],
+        );
+        let drag = red + egui::vec2(25., 0.);
+        draw(&mut app, vec![egui::Event::PointerMoved(drag)]);
+        let end = red + egui::vec2(65., 0.);
+        draw(&mut app, vec![egui::Event::PointerMoved(end)]);
+        draw(&mut app, vec![button(end, false)]);
+        let changed = tint(&app).unwrap();
+        assert!(changed[0] > seed[0]);
+        assert_eq!(changed[1..], seed[1..]);
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        click(&mut app, "单色着色");
+        assert_eq!(tint(&app), None);
+        click(&mut app, "撤销");
+        assert_eq!(tint(&app), Some(changed));
+        click(&mut app, "重做");
+        assert_eq!(app.draft.cards[0], card);
+        app.draft.cards[0].locked = true;
+        assert!(find_text(&mut app, "单色着色").is_none());
+        assert!(
+            jobs.try_iter()
+                .all(|job| !matches!(job, crate::ui::Job::Request(Request::ReloadImage { .. }))),
+            "a visual edit never asks the daemon to reload the asset",
+        );
+    }
 
     #[test]
     fn studio_inspector_imports_local_images_and_preserves_good_assets_on_failure() {
