@@ -1,6 +1,7 @@
 //! Local single-pointer calibration board; it never sends device or OS actions.
 mod details;
 mod pages;
+mod quick_controls;
 mod standby;
 mod wipe_lock;
 
@@ -30,6 +31,7 @@ pub(super) struct Preview {
     pages: pages::Pages,
     wipe: wipe_lock::WipeLock,
     standby: standby::Standby,
+    controls_open: bool,
 }
 
 impl Preview {
@@ -76,24 +78,28 @@ impl Preview {
                 ui.set_width(width);
                 ui.heading(OPEN);
                 ui.label("用鼠标左键点按、长按或拖动。屏面左滑下一页、右滑上一页。不连接 HID，不控制实体屏或系统。");
+                ui.small("从测试板屏面顶部向下滑可打开离线快捷控制。");
+                let controls_were_open = self.controls_open;
                 let mut control_changed = false;
                 ui.horizontal(|ui| {
                     let locked = self.wipe.locked();
                     let black = self.standby.is_black();
                     ui.add_enabled(
-                        !locked && !black,
+                        !locked && !black && !controls_were_open,
                         egui::Checkbox::new(&mut self.flipped, "模拟画面旋转 180°"),
                     );
                     if ui.add_enabled(!locked, egui::Button::new(WIPE_ENABLE)).clicked() {
                         self.cancel();
                         self.standby = standby::Standby::default();
                         self.wipe.enable();
+                        self.controls_open = false;
                         control_changed = true;
                     }
                     let standby_label = if self.standby.is_black() { STANDBY_EXIT } else { STANDBY_ENTER };
                     if ui.add_enabled(!self.wipe.locked(), egui::Button::new(standby_label)).clicked() {
                         self.cancel();
                         self.standby.toggle();
+                        self.controls_open = false;
                         control_changed = true;
                     }
                 });
@@ -118,6 +124,13 @@ impl Preview {
                         }
                         if !input.focused {
                             self.cancel();
+                            self.controls_open = false;
+                            return None;
+                        }
+                        if controls_were_open {
+                            if quick_controls::cancelled(&input.events) {
+                                self.controls_open = false;
+                            }
                             return None;
                         }
                         let at_ms = (input.time * 1000.) as u64;
@@ -147,6 +160,11 @@ impl Preview {
                                 self.cancel();
                                 break; // Nothing else in the wake batch touched a visible board.
                             }
+                            if self.controls_open {
+                                self.cancel();
+                                self.controls_open = !quick_controls::cancelled(&input.events);
+                                break;
+                            }
                         }
                         let remaining = self.wipe.tick(
                             at_ms,
@@ -158,14 +176,16 @@ impl Preview {
                         }
                         remaining
                     });
+                    let painter = ui.painter().with_clip_rect(visible);
+                    let paint_black = || {
+                        painter.rect_filled(rect, 0., egui::Color32::BLACK);
+                    };
                     let black = self.standby.is_black();
                     let pointer = self.pointer.filter(|p| {
                         !black && !self.wipe.locked() && raw.to_canvas(point(*p)).is_some()
                     });
                     if black {
-                        ui.painter()
-                            .with_clip_rect(visible)
-                            .rect_filled(rect, 0., egui::Color32::BLACK);
+                        paint_black();
                     } else {
                         paint_board(
                             ui,
@@ -188,7 +208,17 @@ impl Preview {
                             paint.ink,
                         );
                     }
-                    if black {
+                    if self.controls_open
+                        && let Some(action) = quick_controls::show(ui, paint, visible, controls_were_open)
+                    {
+                        self.controls_open = false;
+                        self.cancel();
+                        if let quick_controls::Action::Black = action {
+                            self.standby.toggle();
+                            paint_black();
+                        }
+                    }
+                    if self.standby.is_black() {
                         ui.add(egui::Label::new(STANDBY_HINT).truncate())
                             .on_hover_text(STANDBY_HINT);
                     } else if let Some((r, m)) = pointer
@@ -206,6 +236,7 @@ impl Preview {
                     repaint_after
                 } else {
                     self.cancel();
+                    self.controls_open = false;
                     None
                 };
                 let label = self.last.map_or_else(
@@ -242,6 +273,7 @@ impl Preview {
             self.active = None;
             self.wipe.cancel_hold();
             self.standby.interrupt();
+            self.controls_open = false;
             self.last = None;
             self.pages.details_mut().clear();
             self.viewport = Some(viewport);
@@ -297,6 +329,10 @@ impl Preview {
                         self.standby.release(at_ms, gesture);
                     } else if let Some(gesture) = gesture {
                         self.last = Some(gesture);
+                        if quick_controls::from_top(gesture, self.flipped) {
+                            self.controls_open = true;
+                            return;
+                        }
                         if let GestureKind::Swipe(direction) = gesture.kind {
                             self.pages.swipe(direction, self.flipped);
                         }
@@ -1363,6 +1399,161 @@ mod tests {
                 .label()
                 .contains("读数快照")
         );
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    fn drag_board(f: &mut BoardFixture, from: egui::Pos2, to: egui::Pos2) -> egui::FullOutput {
+        f.draw(
+            0.08,
+            vec![egui::Event::PointerMoved(from), button(from, true)],
+        );
+        f.draw(0.08, vec![egui::Event::PointerMoved(to)]);
+        f.draw(0.08, vec![button(to, false)])
+    }
+
+    #[test]
+    fn real_quick_controls_use_the_physical_top_and_return_without_reflow() {
+        let mut f = BoardFixture::new();
+        let original = f.app.draft.clone();
+        let out = f.open();
+        let top = board_pos(&out, 465., 55.);
+        let just_outside = board_pos(&out, 465., 56.);
+        let inner = board_pos(&out, 465., 170.);
+        let viewport = f.app.touch_preview.viewport;
+        assert!(f.app.touch_preview.flipped);
+        f.draw(0.08, click(top));
+        assert!(!f.app.touch_preview.controls_open);
+        f.draw(0.08, vec![button(top, true)]);
+        f.draw(0.62, vec![button(top, false)]);
+        assert!(!f.app.touch_preview.controls_open);
+        drag_board(&mut f, top, board_pos(&out, 465., 4.));
+        assert!(!f.app.touch_preview.controls_open);
+        drag_board(&mut f, just_outside, inner);
+        assert!(!f.app.touch_preview.controls_open);
+
+        let out = drag_board(&mut f, top, inner);
+        assert!(f.app.touch_preview.controls_open);
+        assert_eq!(f.app.touch_preview.viewport, viewport);
+        let title = label_pos(&out, quick_controls::TITLE);
+        assert!(title.y > board_pos(&out, 465., 0.).y);
+        assert!(title.y < board_pos(&out, 465., 90.).y);
+        assert_eq!(
+            f.app.touch_preview.last.unwrap().kind,
+            GestureKind::Swipe(Direction::Up),
+        );
+
+        let last = f.app.touch_preview.last;
+        let out = f.draw(0.08, click(inner));
+        assert!(f.app.touch_preview.controls_open);
+        assert_eq!(f.app.touch_preview.last, last);
+        assert!(!f.repaint_from_board());
+        let mut coalesced = click(inner);
+        coalesced.extend(click(label_pos(&out, quick_controls::RETURN)));
+        f.draw(0.12, coalesced);
+        assert!(!f.app.touch_preview.controls_open);
+        assert_eq!(f.app.touch_preview.last, last);
+        assert!(
+            !f.app
+                .touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照")
+        );
+        let out = f.draw(0.12, click(inner));
+        assert!(
+            f.app
+                .touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照")
+        );
+
+        f.draw(0.1, click(label_pos(&out, "模拟画面旋转 180°")));
+        assert!(!f.app.touch_preview.flipped);
+        let out = f.draw(0.1, vec![]);
+        let (top, inner) = (board_pos(&out, 465., 22.), board_pos(&out, 465., 170.));
+        let out = drag_board(&mut f, top, inner);
+        label_pos(&out, quick_controls::TITLE);
+        assert_eq!(
+            f.app.touch_preview.last.unwrap().kind,
+            GestureKind::Swipe(Direction::Down),
+        );
+        label_pos(&out, "离线预演页 1/2 · 工作画布");
+        assert_eq!(f.app.draft, original);
+        assert_eq!(f.app.preview_demand.load(Ordering::Relaxed), PREVIEW_OFF);
+        assert!(!f.app.history.available(false));
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_quick_controls_drop_cancellation_and_open_only_the_local_black_rehearsal() {
+        let mut f = BoardFixture::new();
+        let original = f.app.draft.clone();
+        let out = f.open();
+        let top = board_pos(&out, 478., 25.);
+        let inner = board_pos(&out, 478., 190.);
+        f.draw(0.08, vec![button(top, true)]);
+        f.draw(
+            0.08,
+            vec![egui::Event::PointerMoved(inner), egui::Event::PointerGone],
+        );
+        f.draw(0.08, vec![button(inner, false)]);
+        assert!(!f.app.touch_preview.controls_open);
+
+        f.draw(0.08, vec![button(top, true)]);
+        f.draw(0.08, vec![egui::Event::PointerMoved(inner)]);
+        f.draw(
+            0.08,
+            vec![button(inner, false), egui::Event::WindowFocused(false)],
+        );
+        assert!(!f.app.touch_preview.controls_open);
+
+        let out = drag_board(&mut f, top, inner);
+        label_pos(&out, quick_controls::TITLE);
+        f.draw_with_focus(0.08, vec![], false);
+        assert!(!f.app.touch_preview.controls_open);
+
+        let out = drag_board(&mut f, top, inner);
+        label_pos(&out, quick_controls::TITLE);
+        f.draw(0.08, click(label_pos(&out, "关闭触控测试")));
+        assert!(!f.app.touch_preview.is_open());
+        assert!(!f.app.touch_preview.controls_open);
+        let out = f.open();
+        let top = board_pos(&out, 478., 25.);
+        let inner = board_pos(&out, 478., 190.);
+        drag_board(&mut f, top, inner);
+        let out = f.draw(0.08, vec![]);
+        let out = f.draw(0.08, click(label_pos(&out, quick_controls::BLACK)));
+        label_pos(&out, STANDBY_HINT);
+        assert!(f.app.touch_preview.standby.is_black());
+        assert!(!f.app.touch_preview.controls_open);
+        assert!(out.shapes.iter().rev().any(|item| matches!(
+            &item.shape, egui::Shape::Rect(rect)
+                if rect.fill == egui::Color32::BLACK
+                    && rect.rect.width() > 650.
+                    && rect.rect.contains(inner)
+        )));
+        drag_board(&mut f, top, inner);
+        assert!(f.app.touch_preview.standby.is_black());
+        assert!(!f.app.touch_preview.controls_open);
+        f.draw(0.08, click(inner));
+        let out = f.draw(0.15, click(inner));
+        assert!(!f.app.touch_preview.standby.is_black());
+        assert!(!f.app.touch_preview.controls_open);
+
+        f.lock(&out);
+        let out = drag_board(&mut f, top, inner);
+        label_pos(&out, WIPE_HINT);
+        assert!(!f.app.touch_preview.controls_open);
+        f.draw(0.08, click(label_pos(&out, "关闭触控测试")));
+        assert!(!f.app.touch_preview.is_open());
+        let out = f.open();
+        label_pos(&out, "离线预演页 1/2 · 工作画布");
+        assert!(!f.app.touch_preview.controls_open);
+        assert!(!f.app.touch_preview.wipe.locked());
+        assert_eq!(f.app.draft, original);
         assert!(f.jobs.try_recv().is_err());
     }
 
