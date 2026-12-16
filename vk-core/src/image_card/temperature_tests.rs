@@ -208,14 +208,18 @@ fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
     );
 
     let mut cfg = settings();
+    save(&root, "main-private.png", MAIN);
     picture_mut(&mut cfg).path = root.join("main-private.png").to_str().unwrap().into();
     let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
-    rule.alternate_path = root.join("alternate-private.png").to_str().unwrap().into();
+    // No alternate on disk: neither format may try to package it.
+    rule.alternate_path = root.join("alternate-private.svg").to_str().unwrap().into();
     let preset = Preset::capture("Local switch".into(), &cfg);
     let json = root.join("shared.json");
     let package = root.join("shared.vktheme");
+    let with_main = root.join("with-main.vktheme");
     theme_file::export(&json, preset.clone()).unwrap();
     theme_package::export(&package, &root, preset.clone()).unwrap();
+    theme_package::export_with_components(&with_main, &root, preset.clone(), &[0]).unwrap();
     let restored = theme_file::import(&json).unwrap();
     let (packaged, asset) = theme_package::import(&package)
         .unwrap()
@@ -230,11 +234,28 @@ fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
         .unwrap()
         .clear_local_assets();
     assert_eq!(restored, expected);
-    for output in [json, package] {
+    let receiver = root.join("fresh-profile");
+    std::fs::create_dir(&receiver).unwrap();
+    let (v2, primary) = theme_package::import(&with_main)
+        .unwrap()
+        .prepare(&receiver)
+        .unwrap();
+    primary.unwrap().save().unwrap().keep();
+    let v2_image = v2.cards[0].image.as_ref().unwrap();
+    assert!(v2_image.temperature_swap.is_none());
+    assert!(v2_image.source(ImageSlot::Alternate).is_none());
+    let restored_main = load(
+        v2_image.source(ImageSlot::Main).unwrap(),
+        &receiver,
+        ImageSlot::Main,
+    )
+    .unwrap();
+    assert_eq!(restored_main.get_pixel(0, 0).0, MAIN);
+    for output in [json, package, with_main] {
         let bytes = std::fs::read(output).unwrap();
         for private in [
             "main-private.png",
-            "alternate-private.png",
+            "alternate-private.svg",
             "temperature_swap",
         ] {
             assert!(
@@ -256,10 +277,21 @@ fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
 }
 
 #[test]
-fn only_a_png_primary_and_a_png_alternate_can_enable_the_rule() {
-    for non_png in ["picture.gif", "picture.svg", ""] {
+fn png_and_static_svg_can_mix_but_gif_and_empty_primaries_cannot() {
+    for main in ["main.png", "main.SVG"] {
+        for alternate in ["alternate.PNG", "alternate.svg"] {
+            let mut cfg = settings();
+            let picture = picture_mut(&mut cfg);
+            picture.path = main.into();
+            picture.temperature_swap.as_mut().unwrap().alternate_path = alternate.into();
+            cfg.validate().unwrap();
+            let parsed: Config = toml::from_str(&cfg.to_toml().unwrap()).unwrap();
+            assert_eq!(parsed.cards, cfg.cards);
+        }
+    }
+    for unsupported in ["picture.gif", ""] {
         let mut cfg = settings();
-        picture_mut(&mut cfg).path = non_png.into();
+        picture_mut(&mut cfg).path = unsupported.into();
         assert!(cfg.validate().is_err());
     }
     let mut cfg = settings();
@@ -277,4 +309,101 @@ fn only_a_png_primary_and_a_png_alternate_can_enable_the_rule() {
         &reading(Some(99), None),
         &Reading::default(),
     ));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_mixed_static_slots_render_and_reload_through_the_existing_loader() {
+    fn save_svg(root: &Path, name: &str, [r, g, b, _]: [u8; 4]) {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="#{r:02x}{g:02x}{b:02x}"/></svg>"##,
+        );
+        std::fs::write(root.join(name), svg).unwrap();
+    }
+
+    let root = workspace();
+    save(&root, "main.png", MAIN);
+    let mut cfg = settings();
+    picture_mut(&mut cfg)
+        .temperature_swap
+        .as_mut()
+        .unwrap()
+        .alternate_path = "alternate.svg".into();
+    cfg.validate().unwrap();
+    let cold = reading(Some(79), Some(95));
+    let hot = reading(Some(80), None);
+    let missing = reading(None, Some(100));
+    let mut renderer = Renderer::new();
+
+    assert_eq!(center(&mut renderer, &cfg, &root, &hot), MAIN);
+    save_svg(&root, "alternate.svg", HOT);
+    assert_eq!(center(&mut renderer, &cfg, &root, &hot), MAIN, "no polling");
+    assert!(
+        renderer
+            .reload_image(&root, picture(&cfg), ImageSlot::Alternate)
+            .unwrap()
+    );
+    assert_eq!(center(&mut renderer, &cfg, &root, &hot), HOT);
+    assert_eq!(center(&mut renderer, &cfg, &root, &cold), MAIN);
+    assert_eq!(center(&mut renderer, &cfg, &root, &missing), MAIN);
+    assert!(visible_reading_changed(&cfg, &cold, &hot));
+    assert!(!visible_reading_changed(&cfg, &cold, &missing));
+    assert_eq!(renderer.next_image_frame(), None);
+
+    save_svg(&root, "alternate.svg", NEW);
+    assert_eq!(center(&mut renderer, &cfg, &root, &hot), HOT);
+    assert!(
+        renderer
+            .reload_image(&root, picture(&cfg), ImageSlot::Alternate)
+            .unwrap()
+    );
+    assert_eq!(center(&mut renderer, &cfg, &root, &hot), NEW);
+    std::fs::remove_file(root.join("alternate.svg")).unwrap();
+    assert!(
+        renderer
+            .reload_image(&root, picture(&cfg), ImageSlot::Alternate)
+            .is_err()
+    );
+    assert_eq!(
+        center(&mut renderer, &cfg, &root, &hot),
+        NEW,
+        "keep the last good SVG"
+    );
+    assert_eq!(center(&mut Renderer::new(), &cfg, &root, &hot), MAIN);
+
+    save_svg(&root, "main.svg", MAIN);
+    save(&root, "alternate.png", HOT);
+    let image = picture_mut(&mut cfg);
+    image.path = "main.svg".into();
+    image.temperature_swap.as_mut().unwrap().alternate_path = "alternate.png".into();
+    cfg.validate().unwrap();
+    assert_eq!(center(&mut renderer, &cfg, &root, &hot), HOT);
+    assert_eq!(center(&mut renderer, &cfg, &root, &cold), MAIN);
+    assert_eq!(center(&mut renderer, &cfg, &root, &missing), MAIN);
+    assert_eq!(renderer.next_image_frame(), None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_configured_svg_alternate_does_not_extend_non_windows_file_loading() {
+    let root = workspace();
+    save(&root, "main.png", MAIN);
+    std::fs::write(
+        root.join("alternate.svg"),
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2"/></svg>"#,
+    ).unwrap();
+    let mut cfg = settings();
+    picture_mut(&mut cfg)
+        .temperature_swap
+        .as_mut()
+        .unwrap()
+        .alternate_path = "alternate.svg".into();
+    cfg.validate().unwrap();
+    assert!(load("alternate.svg", &root, ImageSlot::Alternate).is_err());
+    assert_eq!(
+        center(&mut Renderer::new(), &cfg, &root, &reading(Some(80), None)),
+        MAIN,
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

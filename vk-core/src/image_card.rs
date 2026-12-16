@@ -70,12 +70,13 @@ impl ImageCard {
                 self.supports_temperature_swap()
                     && TemperatureWarning::RANGE_C.contains(&rule.threshold_c)
                     && (rule.alternate_path.is_empty()
-                        || local_format(&rule.alternate_path) == Some(Format::Png))
+                        || local_format(&rule.alternate_path)
+                            .is_some_and(Format::is_static_picture))
             })
     }
 
     pub fn supports_temperature_swap(&self) -> bool {
-        local_format(&self.path) == Some(Format::Png)
+        local_format(&self.path).is_some_and(Format::is_static_picture)
     }
 
     pub fn source(&self, slot: ImageSlot) -> Option<&str> {
@@ -165,6 +166,12 @@ enum Format {
     Svg,
 }
 
+impl Format {
+    fn is_static_picture(self) -> bool {
+        matches!(self, Self::Png | Self::Svg)
+    }
+}
+
 fn local_format(name: &str) -> Option<Format> {
     if name.len() > 2048
         || name.contains("://")
@@ -210,9 +217,9 @@ impl Asset {
 
 fn decode(name: &str, root: &Path, slot: ImageSlot) -> io::Result<Asset> {
     let format = match (slot, local_format(name)) {
-        (ImageSlot::Alternate, Some(Format::Png)) => Format::Png,
+        (ImageSlot::Alternate, Some(format)) if format.is_static_picture() => format,
         (ImageSlot::Alternate, _) => {
-            return Err(io::Error::other("高温备用图片仅支持本地静态 PNG"));
+            return Err(io::Error::other("高温备用图片仅支持本地静态 PNG 或 SVG"));
         }
         (ImageSlot::Main, Some(format)) => format,
         (ImageSlot::Main, None) => {

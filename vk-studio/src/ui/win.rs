@@ -62,7 +62,7 @@ pub fn choose_card_image(slot: vk_core::image_card::ImageSlot) -> Option<String>
     use vk_core::image_card::ImageSlot;
     choose_with_filter(match slot {
         ImageSlot::Main => "PNG / GIF / SVG 图片\0*.png;*.gif;*.svg\0\0",
-        ImageSlot::Alternate => "PNG 图片\0*.png\0\0",
+        ImageSlot::Alternate => "PNG / SVG 静态图片\0*.png;*.svg\0\0",
     })
 }
 

@@ -45,8 +45,8 @@ fn import_label(slot: ImageSlot, repeat: bool) -> &'static str {
     match (slot, repeat) {
         (ImageSlot::Main, false) => "导入图片",
         (ImageSlot::Main, true) => "重新导入图片",
-        (ImageSlot::Alternate, false) => "导入备用 PNG",
-        (ImageSlot::Alternate, true) => "重新导入备用 PNG",
+        (ImageSlot::Alternate, false) => "导入备用图",
+        (ImageSlot::Alternate, true) => "重新导入备用图",
     }
 }
 
@@ -177,7 +177,7 @@ impl App {
             }
             if image.supports_temperature_swap() {
                 let mut enabled = image.temperature_swap.is_some();
-                if ui.checkbox(&mut enabled, "按温度切换 PNG").changed() {
+                if ui.checkbox(&mut enabled, "按温度切换图片").changed() {
                     image.temperature_swap = enabled.then(TemperatureSwap::default);
                     if !enabled {
                         self.image_import.alternate = SlotInput::default();
@@ -195,7 +195,7 @@ impl App {
                                 .range(TemperatureWarning::RANGE_C)
                                 .suffix(" °C"),
                         );
-                        ui.label("时显示备用 PNG");
+                        ui.label("时显示备用图");
                     });
                     ui.small("低于阈值、温度缺测或没有可用的备用图时显示主图。");
                     self.image_slot_controls(ui, ImageSlot::Alternate);
@@ -214,6 +214,7 @@ impl App {
         let hint = match slot {
             ImageSlot::Main if cfg!(windows) => "本地 PNG、GIF 或 SVG 路径",
             ImageSlot::Main => "本地 PNG 或 GIF 路径",
+            ImageSlot::Alternate if cfg!(windows) => "本地备用 PNG 或 SVG 路径",
             ImageSlot::Alternate => "本地备用 PNG 路径",
         };
         ui.add(egui::TextEdit::singleline(&mut self.image_import.input(slot).path).hint_text(hint));
@@ -222,7 +223,7 @@ impl App {
             if ui
                 .button(match slot {
                     ImageSlot::Main => "选择图片…",
-                    ImageSlot::Alternate => "选择备用 PNG…",
+                    ImageSlot::Alternate => "选择备用图…",
                 })
                 .clicked()
                 && let Some(path) = super::win::choose_card_image(slot)
@@ -582,7 +583,7 @@ mod tests {
                 .temperature_swap
                 .is_none()
         );
-        click(&mut app, "按温度切换 PNG");
+        click(&mut app, "按温度切换图片");
         click(&mut app, "GPU 温度");
         begin_slot_import(&mut app, ImageSlot::Alternate, "alternate.png");
         settle(&mut app);
@@ -784,6 +785,48 @@ mod tests {
                     .unwrap()
                     .contains("将文字转成路径")
             );
+
+            click(&mut app, "按温度切换图片");
+            begin_slot_import(&mut app, ImageSlot::Alternate, "alternate.png");
+            settle(&mut app);
+            let mixed_rule = app.draft.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .temperature_swap
+                .clone();
+            assert_eq!(mixed_rule.as_ref().unwrap().alternate_path, "alternate.png");
+            run_import(&mut app, "good.png");
+            assert_eq!(
+                app.draft.cards[0].image.as_ref().unwrap().temperature_swap,
+                mixed_rule,
+                "changing a static SVG main to PNG preserves the running rule",
+            );
+            begin_slot_import(&mut app, ImageSlot::Alternate, "outline.svg");
+            settle(&mut app);
+            assert_eq!(
+                app.draft.cards[0]
+                    .image
+                    .as_ref()
+                    .unwrap()
+                    .source(ImageSlot::Alternate),
+                Some("outline.svg"),
+            );
+            app.draft.validate().unwrap();
+            assert!(
+                jobs.try_recv().is_err(),
+                "new paths use normal draft updates"
+            );
+
+            app.state.as_mut().unwrap().config = app.draft.clone();
+            let before = app.draft.clone();
+            begin_slot_import(&mut app, ImageSlot::Alternate, "");
+            settle(&mut app);
+            assert_eq!(app.draft, before);
+            assert!(matches!(
+                jobs.try_recv(),
+                Ok(crate::ui::Job::Request(Request::ReloadImage { instance, base: 1, card: 0, slot: ImageSlot::Alternate })) if instance == "restarted"
+            ));
         }
         #[cfg(not(windows))]
         {
