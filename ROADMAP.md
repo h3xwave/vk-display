@@ -11,7 +11,7 @@
 | P0：后台单帧渲染与编码计时（[`544ba70`](https://github.com/h3xwave/vk-display/commit/544ba703f7b922f468bbf1cc2ab09d54f9bb1dd68306d6000f8bf3e5df48f835) 修正清黑恢复，代码复审已过，待功能复审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714)） | GPT‑6.3 Astra | persistent | 进行中 |
 | P0：Studio「设备与自检」显示独立帧耗时（待计时后端合入；不加轮询） | GPT‑6.3 Astra | persistent | 未开始 |
 | P0：图层显隐与锁定（[`ce361a0`](https://github.com/h3xwave/vk-display/commit/ce361a059b7694ae8e787f593ff5c2dce4b444480f57dd4bf73a56ed4804a410) 已双审，待 [CI](https://github.com/h3xwave/vk-display/actions/runs/49753146267)） | 未确认 | 未确认 | 进行中 |
-| P0：离线鼠标触控演练（[`957a561`](https://github.com/h3xwave/vk-display/commit/957a561a00edbcad59e9cd33863c71ee18c9c5a4e8caee2d38bb2f69a7693a28) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752658716) 已通过，待合入） | 未确认 | 未确认 | 进行中 |
+| P0：离线鼠标触控演练（[`957a561`](https://github.com/h3xwave/vk-display/commit/957a561a00edbcad59e9cd33863c71ee18c9c5a4e8caee2d38bb2f69a7693a28) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752658716) 已通过；本次合入候选基于最新路线图重新验证） | 未确认 | 未确认 | 候选复验中；本条所在提交进入主线后视为完成 |
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P1：磁盘容量读数与卡片 | 未确认 | 未确认 | 进行中 |
 | P1：`.vktheme` 单文件主题（[`07adfcc`](https://github.com/h3xwave/vk-display/commit/07adfccfaba02558ac1d1379950874961daeef1d68ce7eee9f65e4a341858004) 的正常同名导入被拒，且保存阻塞界面线程，待重审） | 未确认 | 未确认 | 打回重修 |
@@ -45,6 +45,7 @@
 | 日期（UTC） | 交付 | 主线提交 | 已验证及剩余 |
 |---|---|---|---|
 | 2026-12-16 | Windows 磁盘读写速率、实时线性与径向双色渐变。缺失的磁盘计数器独立重试，另一方向不中断。 | [`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) | 双审及 [Linux/Windows CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 通过，已合入。实体 VK03M 与实际主机磁盘读数待测试。 |
+| 2026-12-16 | Studio 离线鼠标触控：点／长按／滑动、十字准星、原始模拟坐标与 180° 画布坐标。 | [本次合入候选](https://github.com/h3xwave/vk-display/tree/dot/vk-land-touch)；以该提交进入 `master` 为准。 | [原实现](https://github.com/h3xwave/vk-display/commit/957a561a00edbcad59e9cd33863c71ee18c9c5a4e8caee2d38bb2f69a7693a28)双审和 CI 已通过；候选仍需复验。仅单鼠标模拟，未验实体 HID。 |
 
 ## 可复验范围
 
