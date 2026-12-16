@@ -723,25 +723,27 @@ impl App {
                 let (press_pos, pointer, release_pos, pressed, released) = ui.input(|input| {
                     let primary = egui::PointerButton::Primary;
                     let released = input.pointer.button_released(primary);
-                    // A later move in the same input batch must not change
-                    // whether the actual release was on the local banner.
-                    let release_pos = if released && tracks_release {
-                        primary_release_pos(input)
-                    } else {
-                        None
-                    };
                     (
                         input.pointer.press_origin(),
                         input.pointer.interact_pos(),
-                        release_pos,
+                        released.then(|| primary_release_pos(input)).flatten(),
                         input.pointer.button_pressed(primary),
                         released,
                     )
                 });
                 let batched_release = release_pos.filter(|pos| Some(*pos) != pointer);
-                let pointer = release_pos.or(pointer);
-                let over_banner =
-                    pointer.is_some_and(|p| banner.as_ref().is_some_and(|frame| frame.covers(p)));
+                let sort_pointer = release_pos.or(pointer);
+                // Free placement keeps its existing release semantics: only
+                // the rehearsal banner requires its separate release tracking.
+                let placement_pointer = if tracks_release {
+                    sort_pointer
+                } else {
+                    pointer
+                };
+                let banner_covers = |pos: Option<egui::Pos2>| {
+                    pos.is_some_and(|p| banner.as_ref().is_some_and(|frame| frame.covers(p)))
+                };
+                let over_banner = banner_covers(sort_pointer);
                 let visible = painter.clip_rect().intersect(r);
                 let view = PlacementView {
                     host: resp.id,
@@ -948,10 +950,9 @@ impl App {
                             }
                         }
                     }
-                    let item = if released
+                    let item = if release_pos.is_some_and(|pos| q.contains(pos))
                         && !block_drag
                         && !over_banner
-                        && release_pos.is_none_or(|pos| q.contains(pos))
                         && egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
                     {
                         if batched_release.is_none() {
@@ -985,8 +986,8 @@ impl App {
                         && drag.snapped == snapped;
                     if unchanged
                         && !block_drag
-                        && !over_banner
-                        && let Some(pointer) = pointer.filter(|p| visible.contains(*p))
+                        && !banner_covers(placement_pointer)
+                        && let Some(pointer) = placement_pointer.filter(|p| visible.contains(*p))
                     {
                         let target =
                             drag.target(pointer - drag.view.screen.min, drag.view.scale, &bounds);

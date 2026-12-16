@@ -1,10 +1,10 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 12:45 UTC。当前主线：`master` 的 [`e50cb13`](https://github.com/h3xwave/vk-display/commit/e50cb13f1a9b2231fbe7ba860e44d30022a36aca0b2971db5ff536cafa662b22)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 12:59 UTC。当前主线：`master` 的 [`8a3e4f3`](https://github.com/h3xwave/vk-display/commit/8a3e4f339d360bb36e6da46a8a14a21856217975537bec3b2a0ba7756414f06a)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
 
 合入顺序：传感器校准、VK03M 只读取证、传感器显示历史及本地静态 PNG 已合入。PNG 的独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052) 已通过。[文本卡 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5) 双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755) 已通过并合入。[手动画布页 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 已过双审与[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49772069097)，已合入。温度卡阈值变色与慢呼吸组合 [`2f541b6`](https://github.com/h3xwave/vk-display/commit/2f541b6fe93c426527d551df2cd0b2fe64cebe9b5a14b8ff2fb97b5239e92626) 已合入，[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49773069163) 通过。输出对比度／Gamma [`e30e578`](https://github.com/h3xwave/vk-display/commit/e30e5781be734121bbec538a77ee24b7437a47ad24d62f04d5f711ed56fc5067) 已合入，[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49774585462) 通过。GIF [`649a620`](https://github.com/h3xwave/vk-display/commit/649a620d5f78d01b396e28c5e14eca9dc53f70963709d031fae9d673c74476a4) 和定时画布页轮播 [`95e45ca`](https://github.com/h3xwave/vk-display/commit/95e45ca65c49ea8eb0184b2b75ff49f8be179e737c54b3231d49c5952e83b95d) 均通过双审及原生 CI，已依次合入（[GIF CI](https://github.com/h3xwave/vk-display/actions/runs/49781062425)、[轮播 CI](https://github.com/h3xwave/vk-display/actions/runs/49781938218)）。夜间软件调暗 [`5a9dcf7`](https://github.com/h3xwave/vk-display/commit/5a9dcf765247653fc432ec7c23c277ea3c6695c1b26eb1c2ec09083d0b61b937) 以轮播为父，双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49784128957)通过并已合入。本地 JSON 修订 [`d960909`](https://github.com/h3xwave/vk-display/commit/d9609090e4dab310104c1c84feafffd4fa71527f0f400f35ce1a19a11cecc0d0) 保留普通固定卷读取及授权变更，双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49790760393) 通过，已合入。静态 SVG [`40b9f7e`](https://github.com/h3xwave/vk-display/commit/40b9f7e08b61e6dec489e0a99a2af49d9ad17c96491ec5f7fae0e34475c47c41) 复用其共享文件句柄，独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49794616385) 通过，已合入。
 
-组合功耗一期 [`e50cb13`](https://github.com/h3xwave/vk-display/commit/e50cb13f1a9b2231fbe7ba860e44d30022a36aca0b2971db5ff536cafa662b22) 已通过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49797270697) 并合入。Windows 锁屏软件清黑以该提交为父，已有功能与代码预审；最终候选仍待独立复审和原生 CI。真实 Windows 会话通知和 VK03M 实屏另外验收。
+组合功耗一期 [`e50cb13`](https://github.com/h3xwave/vk-display/commit/e50cb13f1a9b2231fbe7ba860e44d30022a36aca0b2971db5ff536cafa662b22) 已通过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49797270697) 并合入。Windows 锁屏软件清黑 [`8a3e4f3`](https://github.com/h3xwave/vk-display/commit/8a3e4f339d360bb36e6da46a8a14a21856217975537bec3b2a0ba7756414f06a) 以该提交为父，已通过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49800158943) 并合入。验证覆盖 Windows 原生合成 WTS 会话通知，以及运行实际进程的并发 IPC 和帧模拟；真实 Windows 锁屏和 VK03M 实屏另验。
 
 ## 当前任务
 
@@ -26,6 +26,7 @@
 | P1：数值阈值驱动切图和动画倍速 | — | — | 未开始 |
 | P1：[本地 GIF 动图组件](evidence/PNG_COMPONENT.md)（沿用图片图层、文件时序与循环，GIF 自身不提高推流帧率；[`649a620`](https://github.com/h3xwave/vk-display/commit/649a620d5f78d01b396e28c5e14eca9dc53f70963709d031fae9d673c74476a4) 双审及[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49781062425)通过，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：[本地静态 SVG 图片组件](evidence/PNG_COMPONENT.md)（Windows 固定本地卷；路径、形状、填充和透明，文字须转成路径；已过双审和 Windows 原生软件验证并合入，未验实体屏） | GPT‑6.3 Astra | persistent | 已完成 |
+| P1：图层列表拖拽释放落点（主线已有拖拽排序和目标指示；候选只修列表与画布的实际主键落点，不改重排规则；未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：其余图层操作、MP4 素材组件、字体/图标 | — | — | 未开始 |
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启） | GPT‑6.3 Astra | persistent | 已完成 |
@@ -39,7 +40,7 @@
 | P2：原生 HID 触控、校准、全局手势、擦屏锁与组件详情 | — | — | 未开始 |
 | P2：手动画布页（用已有预设命名另存及切换；不改采样、画面方向和设备设置；重启恢复已保存画面，不持久化同画面的页名；[`7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 双审和原生 CI 通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P2：定时轮播已保存画布页（默认关闭；后台临时切换布局与背景，不写回工作画布；[`95e45ca`](https://github.com/h3xwave/vk-display/commit/95e45ca65c49ea8eb0184b2b75ff49f8be179e737c54b3231d49c5952e83b95d) 双审及[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49781938218)通过，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
-| P2：[Windows 锁屏时软件清黑](evidence/PERFORMANCE.md#windows-锁屏的软件输出)（可选，默认关闭；未确认会话状态时保持黑屏，可靠解锁不撤销手动暂停或清黑；不操作 Windows 锁屏、背光或电源。候选待最终双审及原生 CI；真实 Windows 会话及实屏待验） | GPT‑6.3 Astra | persistent | 进行中 |
+| P2：[Windows 锁屏时软件清黑](evidence/PERFORMANCE.md#windows-锁屏的软件输出)（可选，默认关闭；未确认会话状态时保持黑屏，可靠解锁不撤销手动暂停或清黑；不操作 Windows 锁屏、背光或电源。双审、原生合成 WTS 与真实进程并发模拟已过，已合入；真实 Windows 锁屏及实屏待验） | GPT‑6.3 Astra | persistent | 已完成 |
 | P2：按前台应用自动切换场景、独立睡眠联动 | — | — | 未开始 |
 | P2：[夜间定时软件调暗](evidence/PERFORMANCE.md#输出色彩校准)（默认关闭，按本机时间，可跨午夜；只改软件输出，不改背光或电源。精确集成候选双审及[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49784128957)通过，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P3：系统事件横幅、受控快捷动作、分应用混音和 WASAPI 频谱 | — | — | 未开始 |

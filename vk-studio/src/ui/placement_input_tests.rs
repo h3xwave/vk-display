@@ -927,3 +927,246 @@ fn undoing_a_real_reorder_releases_the_old_card_focus() {
         }
     }
 }
+
+fn rail_test_rows(out: &FullOutput, canvas_left: f32, label: &str) -> Vec<Pos2> {
+    fn all(shape: &egui::Shape, clip: Rect, canvas_left: f32, label: &str, hits: &mut Vec<Pos2>) {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                let center = t.pos + t.galley.size() / 2.;
+                if center.x < canvas_left && clip.contains(center) {
+                    hits.push(center);
+                }
+            }
+            egui::Shape::Vec(group) => {
+                for item in group {
+                    all(item, clip, canvas_left, label, hits);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut hits = Vec::new();
+    for item in &out.shapes {
+        all(&item.shape, item.clip_rect, canvas_left, label, &mut hits);
+    }
+    hits.sort_by(|a, b| a.y.total_cmp(&b.y));
+    hits
+}
+
+fn rail_reorder_editor(locked: bool) -> Canvas {
+    let mut c = Canvas::new(Zoom::Fit, false, false, false, vec2(1700., 980.));
+    let mut status = tests::state("placement", 4);
+    status.config = c.app.draft.clone();
+    status.config.cards = vec![
+        Card {
+            placement: Some(ORIGINAL),
+            locked,
+            accent: [12, 34, 56, 255],
+            ..Card::metric(Metric::Cpu)
+        },
+        Card {
+            accent: [45, 67, 89, 255],
+            ..Card::metric(Metric::Cpu)
+        },
+        Card::metric(Metric::Gpu),
+    ];
+    c.app.apply_status(status);
+    c.frame(vec![]);
+    c
+}
+
+fn drag_between_rail_rows(after_release: bool) {
+    let mut c = rail_reorder_editor(false);
+    let before = c.app.draft.clone();
+    let ready = c.frame(vec![]);
+    let cpus = rail_test_rows(&ready, c.screen.left(), Metric::Cpu.label());
+    let gpus = rail_test_rows(&ready, c.screen.left(), Metric::Gpu.label());
+    assert_eq!(cpus.len(), 2);
+    assert_eq!(gpus.len(), 1);
+    let source = cpus[0];
+    let target = if after_release { cpus[1] } else { gpus[0] };
+    c.frame(vec![Event::PointerMoved(source)]);
+    c.frame(vec![button(source, true)]);
+    c.frame(vec![Event::PointerMoved(target)]);
+    let over = c.frame(vec![Event::PointerMoved(target)]);
+    assert_eq!(c.app.draft, before);
+    assert!(!c.app.history.available(false));
+    assert!(egui::DragAndDrop::has_payload_of_type::<CardDrag>(&c.ctx));
+    let success = Paint::from(true, c.app.accent).success;
+    let normal = Paint::from(false, c.app.accent).success;
+    assert!(over.shapes.iter().any(|entry| matches!(&entry.shape,
+        egui::Shape::Rect(r) if r.rect.contains(target) && (r.stroke.color == success || r.stroke.color == normal))),
+        "a valid destination row gets an explicit green frame");
+    let mut events = vec![button(target, false)];
+    if after_release {
+        events.push(Event::PointerMoved(gpus[0]));
+    }
+    c.frame(events);
+    let mut expected = before.clone();
+    let new_index = if after_release { 1 } else { 2 };
+    let dragged = expected.cards.remove(0);
+    expected.cards.insert(new_index, dragged);
+    assert_eq!(c.app.draft, expected);
+    assert_eq!(c.app.active, new_index);
+    assert_eq!(c.app.draft.cards[new_index], before.cards[0]);
+    assert!(!egui::DragAndDrop::has_any_payload(&c.ctx));
+    assert!(c.app.history.available(false));
+    c.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+    assert_eq!(c.app.draft, before);
+    assert!(
+        !c.app.history.available(false),
+        "one release yields one undo entry"
+    );
+    c.frame(vec![key(Key::Y, Modifiers::COMMAND)]);
+    assert_eq!(c.app.draft, expected);
+}
+
+#[test]
+fn layer_rail_direct_drop_highlights_preserves_identity_and_undoes_once() {
+    drag_between_rail_rows(false);
+}
+
+#[test]
+fn layer_rail_batched_move_after_release_does_not_redirect_drop() {
+    drag_between_rail_rows(true);
+}
+
+#[test]
+fn layer_rail_locked_row_cannot_start_drag() {
+    let mut c = rail_reorder_editor(true);
+    let before = c.app.draft.clone();
+    let ready = c.frame(vec![]);
+    let source = rail_test_rows(&ready, c.screen.left(), Metric::Cpu.label())[0];
+    let target = rail_test_rows(&ready, c.screen.left(), Metric::Gpu.label())[0];
+    c.frame(vec![Event::PointerMoved(source)]);
+    c.frame(vec![button(source, true)]);
+    c.frame(vec![Event::PointerMoved(target)]);
+    assert!(!egui::DragAndDrop::has_any_payload(&c.ctx));
+    c.frame(vec![button(target, false)]);
+    assert_eq!(c.app.draft, before);
+    assert!(!c.app.history.available(false));
+}
+
+#[test]
+fn layer_rail_release_back_on_the_source_does_not_create_history() {
+    let mut c = rail_reorder_editor(false);
+    let before = c.app.draft.clone();
+    let ready = c.frame(vec![]);
+    let source = rail_test_rows(&ready, c.screen.left(), Metric::Cpu.label())[0];
+    let other = rail_test_rows(&ready, c.screen.left(), Metric::Gpu.label())[0];
+    c.frame(vec![Event::PointerMoved(source)]);
+    c.frame(vec![button(source, true)]);
+    c.frame(vec![Event::PointerMoved(other)]);
+    assert!(egui::DragAndDrop::has_payload_of_type::<CardDrag>(&c.ctx));
+    c.frame(vec![Event::PointerMoved(source)]);
+    c.frame(vec![button(source, false), Event::PointerMoved(other)]);
+    assert_eq!(c.app.draft, before);
+    assert!(!c.app.history.available(false));
+    assert!(c.app.pending_since.is_none());
+    assert!(!egui::DragAndDrop::has_any_payload(&c.ctx));
+}
+
+fn canvas_card_body(c: &Canvas, index: usize) -> Pos2 {
+    let tile = tiles(&c.app.draft)[index];
+    c.point((tile.x + 42) as f32, (tile.y + 62) as f32)
+}
+
+#[test]
+fn layer_rail_primary_drop_targets_both_surfaces_even_with_a_later_move() {
+    for from_rail in [true, false] {
+        for displaced in [false, true] {
+            let mut c = rail_reorder_editor(false);
+            let before = c.app.draft.clone();
+            let ready = c.frame(vec![]);
+            let cpus = rail_test_rows(&ready, c.screen.left(), Metric::Cpu.label());
+            let gpu = canvas_card_body(&c, 2);
+            let (source, target, later, from, to) = if from_rail {
+                (cpus[0], gpu, cpus[1], 0, 2)
+            } else {
+                (gpu, cpus[0], canvas_card_body(&c, 1), 2, 0)
+            };
+            c.frame(vec![Event::PointerMoved(source)]);
+            c.frame(vec![button(source, true)]);
+            c.frame(vec![Event::PointerMoved(target)]);
+            assert!(egui::DragAndDrop::has_payload_of_type::<CardDrag>(&c.ctx));
+            assert_eq!(c.app.draft, before);
+            let mut release = vec![button(target, false)];
+            if displaced {
+                release.push(Event::PointerMoved(later));
+            }
+            c.frame(release);
+            let mut expected = before.clone();
+            let card = expected.cards.remove(from);
+            expected.cards.insert(to, card);
+            assert_eq!(c.app.draft, expected);
+            assert_eq!(c.app.active, to);
+            assert!(c.app.history.available(false));
+            c.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+            assert_eq!(c.app.draft, before);
+            assert!(!c.app.history.available(false));
+        }
+    }
+}
+
+#[test]
+fn layer_rail_right_release_never_commits_a_primary_drag() {
+    for over_canvas in [false, true] {
+        let mut c = rail_reorder_editor(false);
+        let before = c.app.draft.clone();
+        let ready = c.frame(vec![]);
+        let start = rail_test_rows(&ready, c.screen.left(), Metric::Cpu.label())[0];
+        let target = if over_canvas {
+            canvas_card_body(&c, 2)
+        } else {
+            rail_test_rows(&ready, c.screen.left(), Metric::Gpu.label())[0]
+        };
+        c.frame(vec![Event::PointerMoved(start)]);
+        c.frame(vec![button(start, true)]);
+        c.frame(vec![Event::PointerMoved(target)]);
+        let secondary = |pressed| Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        c.frame(vec![secondary(true)]);
+        assert!(egui::DragAndDrop::has_payload_of_type::<CardDrag>(&c.ctx));
+        c.frame(vec![secondary(false)]);
+        assert_eq!(c.app.draft, before);
+        assert!(!c.app.history.available(false));
+        assert!(c.app.pending_since.is_none());
+        // egui's ordinary end-of-pass cancellation isn't a second drop.
+        c.frame(vec![button(target, false)]);
+        assert_eq!(c.app.draft, before);
+        assert!(!c.app.history.available(false));
+    }
+}
+
+#[test]
+fn layer_rail_leaves_other_payload_types_to_egui() {
+    struct OtherDrag;
+    let mut c = rail_reorder_editor(false);
+    let before = c.app.draft.clone();
+    let ready = c.frame(vec![]);
+    let target = rail_test_rows(&ready, c.screen.left(), Metric::Gpu.label())[0];
+    c.frame(vec![Event::PointerMoved(target)]);
+    c.frame(vec![button(target, true)]);
+    egui::DragAndDrop::set_payload(&c.ctx, OtherDrag);
+    let _ = c.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, c.window)),
+            events: vec![button(target, false)],
+            ..Default::default()
+        },
+        |ctx| {
+            c.app.draw_workspace(ctx);
+            assert!(
+                egui::DragAndDrop::has_payload_of_type::<OtherDrag>(ctx),
+                "the rail must not consume an unrelated payload before egui returns"
+            );
+        },
+    );
+    assert_eq!(c.app.draft, before);
+    assert!(!c.app.history.available(false));
+    assert!(!egui::DragAndDrop::has_any_payload(&c.ctx));
+}

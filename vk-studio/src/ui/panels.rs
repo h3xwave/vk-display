@@ -95,13 +95,15 @@ impl App {
             });
             ui.add_space(3.);
             let block_drag = self.local_banner.blocks_card_drag(ui.ctx());
-            let batched_release = if self.local_banner.tracks_release(ui.ctx()) {
-                ui.input(|input| {
-                    primary_release_pos(input).filter(|&p| Some(p) != input.pointer.interact_pos())
-                })
-            } else {
-                None
-            };
+            // A later pointer move in the same input batch cannot change
+            // where the user already released the card.
+            let (release_pos, batched_release) = ui.input(|input| {
+                let release = primary_release_pos(input);
+                (
+                    release,
+                    release.filter(|&p| Some(p) != input.pointer.interact_pos()),
+                )
+            });
             let mut moved = None;
             let mut layer_action = None;
             for (i, card) in self.draft.cards.iter().enumerate() {
@@ -234,13 +236,15 @@ impl App {
                         egui::StrokeKind::Inside,
                     );
                 }
-                if !block_drag {
-                    // The rail runs before the canvas; don't consume its
-                    // drop just because the pointer later moved over a row.
+                if !block_drag
+                    && release_pos.is_some()
+                    && egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
+                {
+                    // The rail runs before the canvas. Only take our sort
+                    // payload after the primary release at this row.
                     let payload = if let Some(p) = batched_release {
                         if row.interact_rect.contains(p)
                             && ui.ctx().layer_id_at(p) == Some(row.layer_id)
-                            && egui::DragAndDrop::has_payload_of_type::<CardDrag>(ui.ctx())
                         {
                             egui::DragAndDrop::take_payload::<CardDrag>(ui.ctx())
                         } else {
