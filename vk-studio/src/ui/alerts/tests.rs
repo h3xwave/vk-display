@@ -40,18 +40,55 @@ fn rules(seconds: u16) -> AlertSettings {
 }
 
 #[test]
-fn calibration_does_not_suppress_existing_temperature_alerts() {
-    let mut sample = reading().reading;
-    let settings = rules(2);
-    let calibration = [(
-        vk_core::calibration::Channel::CpuTemp,
-        vk_core::calibration::Linear::from_coefficients(1., -20.).unwrap(),
-    )]
-    .into();
-    vk_core::calibration::apply(&calibration, &mut sample);
-    assert_eq!(sample.cpu_temp, Some(65));
-    assert!(Cpu.breached(&sample.for_status(), &settings));
-    assert!(Gpu.breached(&sample.for_status(), &settings));
+fn active_temperature_alert_survives_power_and_temperature_calibration_edits() {
+    use vk_core::{
+        calibration::{self, Channel as CalibrationChannel, Linear},
+        config::SensorSource,
+    };
+    let cfg = rules(2);
+    let t = Instant::now() - Duration::from_secs(4);
+    let mut s = reading();
+    s.reading.cpu_watts = Some(47);
+    let mut alerts = Alerts::new(&cfg);
+    for (epoch, ms) in [(0, 0), (1, 1010), (2, 2020), (3, 3030)] {
+        update_epoch(&mut s, epoch, 0);
+        alerts.observe(Some(&s), &s, &cfg, at(t, ms));
+    }
+    assert!(alerts.active(Cpu, &cfg));
+    let elapsed = alerts.elapsed(Cpu);
+    assert!(elapsed.is_some());
+    let mut power = s.clone();
+    power.config.sensor.calibration.insert(
+        CalibrationChannel::CpuWatts,
+        Linear::from_coefficients(2., 0.).unwrap(),
+    );
+    calibration::apply(&power.config.sensor.calibration, &mut power.reading);
+    assert_eq!(power.reading.cpu_watts, Some(94));
+    power.reading = power.reading.for_status();
+    alerts.observe(Some(&s), &power, &cfg, None);
+    assert_eq!(alerts.elapsed(Cpu), elapsed);
+    assert!(alerts.active(Cpu, &cfg));
+
+    let mut temp = power.clone();
+    temp.reading = s.reading.clone();
+    temp.config.sensor.calibration.insert(
+        CalibrationChannel::CpuTemp,
+        Linear::from_coefficients(1., -20.).unwrap(),
+    );
+    calibration::apply(&temp.config.sensor.calibration, &mut temp.reading);
+    assert_eq!(temp.reading.cpu_temp, Some(65));
+    assert_eq!(temp.reading.hwinfo_alert, s.reading.hwinfo_alert);
+    temp.reading = temp.reading.for_status();
+    alerts.observe(Some(&power), &temp, &cfg, None);
+    assert_eq!(alerts.elapsed(Cpu), elapsed);
+    assert!(alerts.active(Cpu, &cfg));
+    assert!(alerts.active(Gpu, &cfg));
+
+    let mut source = temp.clone();
+    source.config.sensor.source = SensorSource::Basic;
+    alerts.observe(Some(&temp), &source, &cfg, None);
+    assert!(!alerts.active(Cpu, &cfg));
+    assert_eq!(alerts.elapsed(Cpu), None);
 }
 
 fn at(t: Instant, ms: u64) -> Option<(Instant, Instant)> {

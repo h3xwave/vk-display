@@ -86,12 +86,23 @@ impl SamplingPlan {
     }
     fn sync(&mut self, cfg: &Config, current: &mut Reading) -> bool {
         let music = Self::music_card(cfg);
-        if self.sensors == cfg.sensor && self.music == music {
+        let acquisition_changed = !self.sensors.same_acquisition(&cfg.sensor);
+        let schedule_changed = acquisition_changed || self.music != music;
+        if self.sensors.calibration != cfg.sensor.calibration
+            && !acquisition_changed
+            && self.last_sample.is_some()
+            && !self.stale
+        {
+            crate::sensors::apply_display_calibration(current, &cfg.sensor);
+        }
+        if self.sensors != cfg.sensor {
+            self.sensors.clone_from(&cfg.sensor);
+        }
+        if !schedule_changed {
             return false;
         }
         self.epoch = self.epoch.wrapping_add(1);
-        if self.sensors != cfg.sensor {
-            self.sensors = cfg.sensor.clone();
+        if acquisition_changed {
             self.waiting_since = Instant::now();
             self.last_sample = None;
             self.stale = false;
@@ -155,6 +166,7 @@ impl SamplingPlan {
         }
         self.last_sample = Some(started);
         self.stale = false;
+        crate::sensors::apply_display_calibration(&mut next, &cfg.sensor);
         next.clock = current.clock;
         next.clock_date = current.clock_date;
         // Instrument shapes can change without changing the underlying network stream.
@@ -1177,6 +1189,79 @@ mod tests {
         assert!(live.music.is_none());
         assert!(live.music_progress.is_none());
     }
+    #[test]
+    fn calibration_edits_reuse_raw_sample_and_accept_inflight_with_current_coefficients() {
+        use vk_core::{
+            calibration::{Channel, Linear},
+            config::SensorSource,
+            monitor::HwinfoAlertSample,
+        };
+        let mut cfg = Config::default();
+        let now = Instant::now();
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut reading = Reading::default();
+        let epoch = plan.epoch;
+        let mut sample = crate::sensors::Basic::new(true).sample_for(&cfg.sensor, false, now);
+        sample.hwinfo_alert = Some(HwinfoAlertSample {
+            epoch_secs: 12,
+            age_secs: 0,
+            cpu_temp_id: Some((1, 2)),
+            gpu_temp_id: None,
+        });
+        sample.sensor_rows.push(vk_core::monitor::SensorRow {
+            source: "HWiNFO 原始".into(),
+            group: "CPU".into(),
+            name: "温度".into(),
+            value: "54".into(),
+            unit: "°C".into(),
+        });
+        let inflight = sample.clone();
+        assert!(plan.apply(epoch, sample, &mut reading, &cfg, now, now));
+        cfg.sensor.calibration.insert(
+            Channel::CpuWatts,
+            Linear::from_coefficients(2., 0.).unwrap(),
+        );
+        assert!(!plan.sync(&cfg, &mut reading));
+        assert_eq!(reading.cpu_watts, Some(94));
+        assert_eq!(reading.hwinfo_alert, inflight.hwinfo_alert);
+        assert_eq!(plan.last_sample, Some(now));
+        let first = Linear::from_coefficients(1., -10.).unwrap();
+        cfg.sensor.calibration.insert(Channel::CpuTemp, first);
+        assert!(!plan.sync(&cfg, &mut reading));
+        assert_eq!(reading.cpu_temp, Some(44));
+        assert_eq!(reading.alert_raw_temperatures.unwrap().cpu, Some(54));
+        let second = Linear::from_coefficients(2., 0.).unwrap();
+        cfg.sensor.calibration.insert(Channel::CpuTemp, second);
+        assert!(!plan.sync(&cfg, &mut reading));
+        assert_eq!(
+            reading.cpu_temp,
+            Some(108),
+            "don't compound old coefficients"
+        );
+        assert_eq!(plan.epoch, epoch);
+        assert_eq!(plan.last_sample, Some(now));
+        assert_eq!(reading.sensor_rows.last().unwrap().value, "54");
+        let arrived = now + Duration::from_millis(100);
+        let _ = plan.apply(epoch, inflight.clone(), &mut reading, &cfg, now, arrived);
+        assert_eq!(
+            reading.cpu_temp,
+            Some(108),
+            "an in-flight raw sample uses current coefficients"
+        );
+        cfg.sensor.calibration.clear();
+        assert!(!plan.sync(&cfg, &mut reading));
+        assert_eq!(reading.cpu_temp, Some(54));
+        assert_eq!(reading.cpu_watts, Some(47));
+        assert!(reading.alert_raw_temperatures.is_none());
+        assert!(reading.calibration_input.is_none());
+        assert_eq!(reading.hwinfo_alert, inflight.hwinfo_alert);
+        cfg.sensor.source = SensorSource::Basic;
+        assert!(plan.sync(&cfg, &mut reading));
+        assert!(reading.hwinfo_alert.is_none());
+        assert!(reading.cpu_temp.is_none());
+        assert!(!plan.apply(epoch, inflight, &mut reading, &cfg, now, arrived));
+    }
+
     #[test]
     fn combined_clock_date_and_music_progress_survive_sensor_reconfiguration() {
         use vk_core::{

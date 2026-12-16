@@ -119,6 +119,9 @@ pub struct Reading {
     /// When displayed temperatures were corrected, the safety alerts still use these raw readings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert_raw_temperatures: Option<AlertTemperatures>,
+    /// Private baseline for reapplying new display coefficients to the current sample.
+    #[serde(skip)]
+    pub calibration_input: Option<crate::calibration::Input>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_watts: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +182,7 @@ impl Reading {
             fans: self.fan_channels().map(FanReading::for_status).collect(),
             hwinfo_alert: self.hwinfo_alert,
             alert_raw_temperatures: self.alert_raw_temperatures,
+            calibration_input: None,
             system_watts: self.system_watts,
             cpu_cores: self.cpu_cores,
             cpu_mhz: self.cpu_mhz,

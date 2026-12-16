@@ -263,7 +263,9 @@ impl Alerts {
     ) {
         let now = poll.map_or_else(Instant::now, |(_, now)| now);
         if previous.is_some_and(|old| {
-            old.instance != s.instance || old.config.sensor != s.config.sensor || old.mock != s.mock
+            old.instance != s.instance
+                || !old.config.sensor.same_acquisition(&s.config.sensor)
+                || old.mock != s.mock
         }) {
             self.sample = None;
             self.evidence = [const { None }; 3];

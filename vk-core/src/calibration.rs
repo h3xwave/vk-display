@@ -65,7 +65,16 @@ fn to_units(milli: i64) -> i64 {
 
 pub type Calibrations = BTreeMap<Channel, Linear>;
 
-/// Apply exactly once to a freshly normalized sample, after source selection.
+/// The four uncorrected normalized readings, kept only inside the display pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Input {
+    cpu_temp: Option<i16>,
+    gpu_temp: Option<i16>,
+    cpu_watts: Option<u16>,
+    gpu_watts: Option<u16>,
+}
+
+/// Recompute from the original reading even after coefficients change mid-sample.
 pub fn apply(settings: &Calibrations, reading: &mut Reading) {
     let enabled = |channel| {
         settings
@@ -73,14 +82,25 @@ pub fn apply(settings: &Calibrations, reading: &mut Reading) {
             .copied()
             .filter(|setting| *setting != Linear::default())
     };
-    if reading.hwinfo_alert.is_some()
-        && (enabled(Channel::CpuTemp).is_some() || enabled(Channel::GpuTemp).is_some())
-    {
-        reading.alert_raw_temperatures = Some(AlertTemperatures {
-            cpu: reading.cpu_temp,
-            gpu: reading.gpu_temp,
-        });
+    let active = settings
+        .values()
+        .any(|&setting| setting != Linear::default());
+    if !active && reading.calibration_input.is_none() {
+        return;
     }
+    let raw = reading.calibration_input.unwrap_or(Input {
+        cpu_temp: reading.cpu_temp,
+        gpu_temp: reading.gpu_temp,
+        cpu_watts: reading.cpu_watts,
+        gpu_watts: reading.gpu_watts,
+    });
+    reading.alert_raw_temperatures = (reading.hwinfo_alert.is_some()
+        && (enabled(Channel::CpuTemp).is_some() || enabled(Channel::GpuTemp).is_some()))
+    .then_some(AlertTemperatures {
+        cpu: raw.cpu_temp,
+        gpu: raw.gpu_temp,
+    });
+    reading.calibration_input = active.then_some(raw);
     let temperature = |value: Option<i16>, channel| {
         if let Some(setting) = enabled(channel) {
             value.and_then(|x| i16::try_from(to_units(setting.millivalue(i32::from(x)))).ok())
@@ -100,10 +120,10 @@ pub fn apply(settings: &Calibrations, reading: &mut Reading) {
             value
         }
     };
-    reading.cpu_temp = temperature(reading.cpu_temp, Channel::CpuTemp);
-    reading.gpu_temp = temperature(reading.gpu_temp, Channel::GpuTemp);
-    reading.cpu_watts = watts(reading.cpu_watts, Channel::CpuWatts);
-    reading.gpu_watts = watts(reading.gpu_watts, Channel::GpuWatts);
+    reading.cpu_temp = temperature(raw.cpu_temp, Channel::CpuTemp);
+    reading.gpu_temp = temperature(raw.gpu_temp, Channel::GpuTemp);
+    reading.cpu_watts = watts(raw.cpu_watts, Channel::CpuWatts);
+    reading.gpu_watts = watts(raw.gpu_watts, Channel::GpuWatts);
 }
 
 #[cfg(test)]

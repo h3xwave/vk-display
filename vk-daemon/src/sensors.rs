@@ -92,6 +92,7 @@ impl Basic {
             adlx_error: String::new(),
         }
     }
+    /// Produce an uncalibrated acquisition; the service applies current display coefficients.
     pub fn sample_for(&mut self, sensor: &Sensors, music: bool, now: Instant) -> Reading {
         let source = &sensor.source;
         if self.demo {
@@ -142,7 +143,7 @@ impl Basic {
                 },
                 ..Reading::default()
             };
-            finish_sample(&mut r, sensor, "演示", "演示", "演示");
+            finish_rows(&mut r, "演示", "演示", "演示");
             return r;
         }
         #[cfg(windows)]
@@ -349,7 +350,7 @@ impl Basic {
         if *source == SensorSource::Adlx {
             r.adlx = "AMD ADLX 仅在 Windows 可用".into();
         }
-        finish_sample(&mut r, sensor, "系统 API", cpu_source, gpu_source);
+        finish_rows(&mut r, "系统 API", cpu_source, gpu_source);
         r
     }
 }
@@ -357,20 +358,40 @@ impl Basic {
 fn clean_column(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
-fn finish_sample(r: &mut Reading, sensor: &Sensors, system: &str, cpu: &str, gpu: &str) {
+/// Refresh only the leading normalized counterparts, not the separately appended raw rows.
+pub(crate) fn apply_display_calibration(r: &mut Reading, sensor: &Sensors) {
     use vk_core::calibration::{self, Channel, Linear};
-    let source = |name: &str, channel| {
-        if sensor
-            .calibration
-            .get(&channel)
-            .is_some_and(|&value| value != Linear::default())
-        {
-            format!("{name} · 校准")
-        } else {
-            name.to_owned()
-        }
-    };
+    if sensor.calibration.is_empty() && r.calibration_input.is_none() {
+        return;
+    }
     calibration::apply(&sensor.calibration, r);
+    for (channel, group, name, value) in [
+        (Channel::CpuTemp, "CPU", "温度", r.cpu_temp.map(i32::from)),
+        (Channel::CpuWatts, "CPU", "功耗", r.cpu_watts.map(i32::from)),
+        (Channel::GpuTemp, "GPU", "温度", r.gpu_temp.map(i32::from)),
+        (Channel::GpuWatts, "GPU", "功耗", r.gpu_watts.map(i32::from)),
+    ] {
+        if let Some(row) = r
+            .sensor_rows
+            .iter_mut()
+            .find(|row| row.group == group && row.name == name)
+        {
+            const MARK: &str = " · 校准";
+            let changed = sensor
+                .calibration
+                .get(&channel)
+                .is_some_and(|&value| value != Linear::default());
+            if changed && !row.source.ends_with(MARK) {
+                row.source.push_str(MARK);
+            } else if !changed && row.source.ends_with(MARK) {
+                row.source.truncate(row.source.len() - MARK.len());
+            }
+            row.value = value.map_or_else(|| "--".into(), |n| n.to_string());
+        }
+    }
+}
+
+fn finish_rows(r: &mut Reading, system: &str, cpu: &str, gpu: &str) {
     let mut rows = Vec::with_capacity(18 + r.sensor_rows.len());
     let mut add = |source: &str, group: &str, name: &str, value: Option<String>, unit: &str| {
         rows.push(SensorRow {
@@ -395,36 +416,12 @@ fn finish_sample(r: &mut Reading, sensor: &Sensors, system: &str, cpu: &str, gpu
     row!(system, "CPU", "使用率", cpu_pct, "%");
     row!(system, "CPU", "物理核心", cpu_cores, "");
     row!(system, "CPU", "报告频率平均值", cpu_mhz, "MHz");
-    row!(
-        &source(cpu, Channel::CpuTemp),
-        "CPU",
-        "温度",
-        cpu_temp,
-        "°C"
-    );
-    row!(
-        &source(cpu, Channel::CpuWatts),
-        "CPU",
-        "功耗",
-        cpu_watts,
-        "W"
-    );
+    row!(cpu, "CPU", "温度", cpu_temp, "°C");
+    row!(cpu, "CPU", "功耗", cpu_watts, "W");
     row!(gpu, "GPU", "使用率", gpu_pct, "%");
-    row!(
-        &source(gpu, Channel::GpuTemp),
-        "GPU",
-        "温度",
-        gpu_temp,
-        "°C"
-    );
+    row!(gpu, "GPU", "温度", gpu_temp, "°C");
     row!(gpu, "GPU", "图形核心频率", gpu_mhz, "MHz");
-    row!(
-        &source(gpu, Channel::GpuWatts),
-        "GPU",
-        "功耗",
-        gpu_watts,
-        "W"
-    );
+    row!(gpu, "GPU", "功耗", gpu_watts, "W");
     row!(gpu, "GPU", "已用显存", vram_used, "B");
     row!(gpu, "GPU", "总显存", vram_total, "B");
     row!(system, "内存", "已用", ram_used, "B");
@@ -477,7 +474,8 @@ fn calibrated_demo_sample_and_normalized_rows_share_the_same_values() {
         .into(),
         ..Sensors::default()
     };
-    let reading = Basic::new(true).sample_for(&sensor, false, Instant::now());
+    let mut reading = Basic::new(true).sample_for(&sensor, false, Instant::now());
+    apply_display_calibration(&mut reading, &sensor);
     assert_eq!(reading.for_status().cpu_temp, Some(25));
     assert_eq!(reading.for_status().gpu_watts, Some(0));
     let cpu = reading
@@ -503,13 +501,7 @@ fn disk_rows_and_status_preserve_zero_and_independently_missing_rates() {
         disk_write_bps: None,
         ..Reading::default()
     };
-    finish_sample(
-        &mut reading,
-        &Sensors::default(),
-        "系统 API",
-        "未读取",
-        "未读取",
-    );
+    finish_rows(&mut reading, "系统 API", "未读取", "未读取");
     let disk: Vec<_> = reading
         .sensor_rows
         .iter()
