@@ -19,8 +19,10 @@ mod live_banner;
 mod music;
 mod temperature_warning;
 pub mod template;
+mod text_font;
 pub use clock::ClockDate;
 pub use music::MusicProgress;
+pub use text_font::TextFont;
 use tiny_skia::{Paint, Pixmap, Rect, Transform};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -680,6 +682,7 @@ pub struct Renderer {
     wallpaper_dim: Option<u8>,
     gradient: Option<((BackgroundGradient, u8), Pixmap)>,
     font: FontSystem,
+    text_font: Option<TextFont>,
     swash: SwashCache,
     small: Buffer,
     medium: Buffer,
@@ -707,12 +710,28 @@ impl Renderer {
             big: Buffer::new(&mut font, Metrics::new(32., 40.)),
             readout_digit_step: [None; 3],
             font,
+            text_font: None,
             warning_breathing: Default::default(),
             live_banner: None,
             spectrum: None,
             wallpaper_warning: None,
         }
     }
+    pub fn text_font_locale(&self) -> &str {
+        self.font.locale()
+    }
+
+    pub fn has_text_font(&self) -> bool {
+        self.text_font.is_some()
+    }
+
+    /// Swap only the text-card cache. The system renderer is never modified.
+    pub fn set_text_font(&mut self, font: Option<TextFont>) -> bool {
+        let changed = self.text_font.is_some() || font.is_some();
+        self.text_font = font;
+        changed
+    }
+
     /// Display-only input, separate from sensor readings, IPC, and persisted layout.
     pub fn set_spectrum(&mut self, bands: Option<crate::spectrum::Bands>) -> bool {
         if self.spectrum == bands {
@@ -1296,32 +1315,7 @@ impl Renderer {
         } else {
             Weight::NORMAL
         });
-        buffer.set_wrap(f, Wrap::None);
-        buffer.set_size(f, None, None);
-        let cleaned: String = text.chars().filter(|c| !c.is_control()).take(180).collect();
-        let measured = |buffer: &mut Buffer, font: &mut FontSystem, s: &str| {
-            buffer.set_text(font, s, &attr, Shaping::Advanced);
-            buffer.layout_runs().next().map_or(0., |r| r.line_w)
-        };
-        if measured(buffer, f, &cleaned) > max as f32 {
-            let mut ends = cleaned
-                .grapheme_indices(true)
-                .map(|(a, _)| a)
-                .collect::<Vec<_>>();
-            ends.push(cleaned.len());
-            let mut lo = 0;
-            let mut hi = ends.len() - 1;
-            while lo < hi {
-                let mid = (lo + hi).div_ceil(2);
-                let s = format!("{}…", &cleaned[..ends[mid]]);
-                if measured(buffer, f, &s) <= max as f32 {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            measured(buffer, f, &format!("{}…", &cleaned[..ends[lo]]));
-        }
+        fit_display_text(buffer, f, &attr, text, max);
         let x = if center {
             x + buffer
                 .layout_runs()
@@ -1336,6 +1330,35 @@ impl Renderer {
             Color::rgb(rgba[0], rgba[1], rgba[2]),
             text_pixels(&mut self.frame, (x, y), max, rgba),
         );
+    }
+}
+
+fn fit_display_text(buffer: &mut Buffer, f: &mut FontSystem, attr: &Attrs, text: &str, max: u32) {
+    buffer.set_wrap(f, Wrap::None);
+    buffer.set_size(f, None, None);
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).take(180).collect();
+    let measured = |buffer: &mut Buffer, font: &mut FontSystem, s: &str| {
+        buffer.set_text(font, s, attr, Shaping::Advanced);
+        buffer.layout_runs().next().map_or(0., |r| r.line_w)
+    };
+    if measured(buffer, f, &cleaned) > max as f32 {
+        let mut ends = cleaned
+            .grapheme_indices(true)
+            .map(|(a, _)| a)
+            .collect::<Vec<_>>();
+        ends.push(cleaned.len());
+        let mut lo = 0;
+        let mut hi = ends.len() - 1;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let s = format!("{}…", &cleaned[..ends[mid]]);
+            if measured(buffer, f, &s) <= max as f32 {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        measured(buffer, f, &format!("{}…", &cleaned[..ends[lo]]));
     }
 }
 

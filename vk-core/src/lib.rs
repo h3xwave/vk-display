@@ -18,6 +18,7 @@ pub mod preview;
 mod protocol;
 pub mod recovery;
 pub mod spectrum;
+pub mod text_font;
 pub mod theme_file;
 pub mod theme_package;
 

@@ -64,6 +64,13 @@ pub enum Request {
         generation: u64,
         value: crate::local_number::Value,
     },
+    /// An explicit local choice for the running daemon, never a Config edit.
+    SetTextFont {
+        instance: String,
+        base: u64,
+        generation: u64,
+        choice: Option<crate::text_font::Choice>,
+    },
     /// An explicit device-settings action. Never accepted through Config/Update.
     SetLocalJson {
         instance: String,
@@ -416,6 +423,8 @@ pub struct State {
     /// Capability and opt-in only; no acoustic data or endpoint identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_spectrum_permission: Option<RuntimePermission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_font: Option<crate::text_font::Status>,
 }
 impl State {
     pub fn output_is_black(&self) -> bool {

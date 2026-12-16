@@ -189,6 +189,11 @@ impl Renderer {
         ink: [u8; 4],
     ) {
         let line = expand_card(card, reading);
+        if let Some(font) = &mut self.text_font
+            && font.draw(&mut self.frame, tile, &line, ink)
+        {
+            return;
+        }
         let width = tile.w - 20;
         let size = self.clock_text_size(&line, width, 2);
         let buffer = [&self.small, &self.medium, &self.big][usize::from(size)];

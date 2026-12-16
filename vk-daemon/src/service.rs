@@ -468,6 +468,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     #[cfg(windows)]
     let mut media_due = Instant::now();
     let mut renderer = Renderer::new();
+    let mut text_font = crate::text_font::Import::default();
+    let text_font_supported = cfg!(windows) && !opts.demo && !opts.boot_profile;
     let mut spectrum =
         crate::output_spectrum::Session::new(cfg!(windows) && !opts.demo && !opts.boot_profile);
     let mut banner = LiveBanner::default();
@@ -682,6 +684,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         page_changed |= rotation.advance(&cfg, now, paused || black);
         controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
+        updated |= text_font.poll(&mut renderer)
+            && !paused
+            && !output_black
+            && crate::text_font::visible_on(output_cfg);
         let spectrum_has_target =
             crate::output_spectrum::has_target(now, last_preview_delivery, last_usb_submit);
         updated |= renderer.set_spectrum(spectrum.update(
@@ -1081,6 +1087,31 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             Ok(changed) => {
                                 updated |=
                                     changed && local_number::visible_on(rotation.output(&cfg));
+                            }
+                            Err(error) => response = Response::err(error),
+                        }
+                    }
+                }
+                Request::SetTextFont {
+                    instance: expected,
+                    base,
+                    generation,
+                    choice,
+                } => {
+                    if !text_font_supported {
+                        response = Response::err("文字卡字体仅在 Windows 普通后台中可用");
+                    } else {
+                        match text_font.apply(
+                            &mut renderer,
+                            (&instance, version.number),
+                            (&expected, base),
+                            generation,
+                            choice,
+                        ) {
+                            Ok(changed) => {
+                                updated |= changed
+                                    && !output_stopped(&cfg, &session_blank, paused, black)
+                                    && crate::text_font::visible_on(rotation.output(&cfg));
                             }
                             Err(error) => response = Response::err(error),
                         }
@@ -1489,6 +1520,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     local_json_configured: local_json.configured(),
                     number_input: (!opts.boot_profile).then(|| number_input.status()),
                     output_spectrum_permission: spectrum.permission(),
+                    text_font: text_font_supported.then(|| text_font.status(&renderer)),
                     #[cfg(windows)]
                     media_controls: if opts.demo
                         || !sampling.music

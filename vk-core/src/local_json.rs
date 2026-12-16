@@ -48,51 +48,7 @@ pub fn valid_key(key: &str) -> bool {
 
 /// Syntax only. The Windows reader also checks the actual drive and file type.
 pub fn windows_path(path: &str) -> bool {
-    let [drive, b':', b'\\' | b'/', ..] = path.as_bytes() else {
-        return false;
-    };
-    if !drive.is_ascii_alphabetic() || path.encode_utf16().count() > 255 {
-        return false;
-    }
-    let mut parts = path[3..].split(['\\', '/']).peekable();
-    while let Some(part) = parts.next() {
-        if part.is_empty()
-            || part.ends_with(['.', ' '])
-            || part
-                .chars()
-                .any(|ch| ch.is_control() || "<>:\"|?*".contains(ch))
-            || reserved_name(part)
-        {
-            return false;
-        }
-        if parts.peek().is_none() {
-            return part
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"));
-        }
-    }
-    false
-}
-
-fn reserved_name(part: &str) -> bool {
-    let stem = part
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|s| {
-            matches!(
-                s,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
+    crate::local_file::windows_path_with_extension(path, "json")
 }
 
 struct Numbers(BTreeMap<String, f64>);

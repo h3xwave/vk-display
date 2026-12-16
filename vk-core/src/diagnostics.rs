@@ -273,6 +273,7 @@ mod tests {
             media_controls: None,
             number_input: None,
             output_spectrum_permission: None,
+            text_font: None,
             local_json_configured: None,
         }
     }

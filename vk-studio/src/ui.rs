@@ -22,6 +22,7 @@ mod resize;
 mod runtime;
 mod safe_canvas;
 mod sensor_extrema;
+mod text_font;
 mod theme_io;
 mod theme_preview;
 mod touch_preview;
@@ -306,6 +307,7 @@ struct App {
     descriptor_help: bool,
     wallpaper: wallpaper::CropPreview,
     local_json_form: local_json::Form,
+    text_font_path: String,
     #[cfg(windows)]
     lhm_gpu_entry: Option<String>,
 }
@@ -394,6 +396,7 @@ impl App {
             descriptor_help: false,
             wallpaper: wallpaper::CropPreview::default(),
             local_json_form: local_json::Form::default(),
+            text_font_path: String::new(),
             #[cfg(windows)]
             lhm_gpu_entry: None,
         }
@@ -566,6 +569,7 @@ impl App {
             .is_none_or(|old| old.instance != s.instance)
         {
             self.frame_timing = None;
+            self.text_font_path.clear();
         }
         self.alerts
             .observe(self.state.as_ref(), &s, &self.preferences.alerts, poll);
@@ -1583,6 +1587,7 @@ impl App {
         ui.add_space(12.);
         calibration::settings(ui, &mut self.draft.sensor);
         self.local_json_settings(ui);
+        self.text_font_settings(ui);
         self.local_number_settings(ui);
         self.output_spectrum_settings(ui);
         ui.add_space(8.);
@@ -2806,6 +2811,7 @@ mod tests {
             local_json_configured: None,
             number_input: None,
             output_spectrum_permission: None,
+            text_font: None,
             autostart_guarded: true,
             autostart_pending: false,
         }

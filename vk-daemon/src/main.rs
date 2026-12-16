@@ -13,6 +13,7 @@ mod sensors;
 mod service;
 mod session_blank;
 mod startup;
+mod text_font;
 mod thermal_history;
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("vk-display supports Windows and Linux simulation");
