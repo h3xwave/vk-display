@@ -8,6 +8,7 @@ mod preset_menu;
 mod sensor_extrema;
 mod sensors;
 mod service;
+mod session_blank;
 mod startup;
 mod thermal_history;
 #[cfg(not(any(windows, target_os = "linux")))]

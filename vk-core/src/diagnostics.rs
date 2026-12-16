@@ -92,7 +92,7 @@ impl Backend {
             } else {
                 BackendMode::Usb
             },
-            output_policy: if state.black {
+            output_policy: if state.output_is_black() {
                 OutputPolicy::Black
             } else if state.paused {
                 OutputPolicy::Paused
@@ -243,6 +243,7 @@ mod tests {
             page_rotation: None,
             paused: false,
             black: false,
+            session_lock: None,
             demo: false,
             mock: true,
             diagnostic: None,

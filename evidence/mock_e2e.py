@@ -255,19 +255,89 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert rgb(night, 959, 0) == [43, 58, 84]
         assert state()["config"]["display"]["night_dimming"] == colored_config["display"]["night_dimming"]
 
+        def signal_session(locked):
+            assert request("simulate_session_lock", locked=locked)["ok"]
+            return wait_until(lambda: state()["session_lock"]["blanked"] == locked)
+
+        # A freshly started demo has not yet delivered any lock/unlock state.
+        # Enabling the policy without reliable evidence must not expose a frame.
+        assert state()["session_lock"]["state"] == "unknown"
+        assert not state()["session_lock"]["blanked"]
+        lock_config = json.loads(json.dumps(colored_config))
+        lock_config["display"]["blank_on_lock"] = True
+        original = state()
+        assert request("update", instance=original["instance"], base=original["revision"],
+                       config=lock_config)["ok"]
+        wait_until(lambda: state()["persisted"])
+        wait_until(lambda: state()["session_lock"]["blanked"])
+        assert state()["session_lock"]["state"] == "unknown"
+        assert not any(snap("session-state-unknown.bmp", output=True))
+        pending_frame = state()["frame_no"]
+        signal_session(False)
+        wait_until(lambda: state()["frame_no"] > pending_frame)
+        assert rgb(snap("session-state-confirmed.bmp"), 0, 0) == [100, 78, 53]
+        saved_lock_config = cfg.read_bytes()
+        saved_lock_revision = state()["revision"]
+        prior_frame = state()["frame_no"]
+        signal_session(True)
+        wait_until(lambda: state()["frame_no"] > prior_frame)
+        assert not any(snap("session-lock.bmp", output=True))
+        automatic_frame = state()["frame_no"]
+        assert not state()["black"] and not state()["paused"]
+        time.sleep(.25)
+        assert state()["frame_no"] == automatic_frame
+        signal_session(False)
+        wait_until(lambda: state()["frame_no"] > automatic_frame)
+        assert rgb(snap("session-unlocked.bmp"), 0, 0) == [100, 78, 53]
+        assert cfg.read_bytes() == saved_lock_config and state()["revision"] == saved_lock_revision
+
+        assert request("pause")["state"]["paused"]
+        assert list(snap("session-before-lock-paused.bmp", output=True)[:3]) == [100, 78, 53]
+        prior_frame = state()["frame_no"]
+        signal_session(True)
+        wait_until(lambda: state()["frame_no"] > prior_frame)
+        assert not any(snap("session-lock-while-paused.bmp", output=True))
+        signal_session(False)
+        assert state()["paused"] and not state()["black"]
+        assert not any(snap("session-unlocked-still-paused.bmp", output=True))
+        paused_frame = state()["frame_no"]
+        # Both requests are already connected before either command is sent.
+        with connect() as resuming, connect() as pausing:
+            send_command(resuming, "resume")
+            send_command(pausing, "pause")
+            early_resume = response(resuming)
+            kept_pause = response(pausing)
+        assert early_resume["ok"] and kept_pause["ok"]
+        for result in (early_resume, kept_pause):
+            assert result["state"]["paused"] and result["state"]["frame_no"] == paused_frame
+        assert not any(snap("session-resume-cancelled.bmp", output=True))
+        assert state()["frame_no"] == paused_frame
+
+        resumed = request("resume")
+        assert resumed["ok"] and resumed["state"]["paused"]
+        resume_frame = resumed["state"]["frame_no"]
+        fresh = wait_until(lambda: result if (result := state())["frame_no"] > resume_frame else None)
+        assert not fresh["paused"] and fresh["frame_no"] == resume_frame + 1
+        assert list(snap("session-unlocked-manually-resumed.bmp", output=True)[:3]) == [100, 78, 53]
+
         # A 75% contrast curve lifts ordinary source black; explicit blackout must bypass it.
         black = request("black")["state"]
         wait_until(lambda: state()["frame_no"] > black["frame_no"])
         assert not any(snap("output-color-black.bmp"))
         assert state()["black"]
+        signal_session(True)
         black = state()
         assert request("update", instance=black["instance"], base=black["revision"], config=config)["ok"]
+        wait_until(lambda: not state()["session_lock"]["blanked"])
+        assert state()["session_lock"]["state"] == "locked"
+        assert state()["black"], "disabling the lock policy must not undo manual clear"
+        assert not any(snap("session-option-off-while-black.bmp", output=True))
         resumed = request("resume")["state"]
         wait_until(lambda: state()["frame_no"] > resumed["frame_no"])
         neutral = snap("output-color-reset.bmp")
         assert rgb(neutral, 0, 0) == gradient_colors[1]
         assert rgb(neutral, 959, 0) == gradient_colors[0]
-        print("output color and night schedule adjust shared mock RGB, preserve orientation and bypass blackout: PASS")
+        print("color/night output and opt-in session masking preserve orientation, manual controls and clear black: PASS")
 
         original = state()
         round_config = json.loads(json.dumps(config))

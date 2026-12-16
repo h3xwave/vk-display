@@ -592,6 +592,8 @@ pub struct Display {
     pub dirty_check: bool,
     pub clear_on_exit: bool,
     #[serde(skip_serializing_if = "disabled")]
+    pub blank_on_lock: bool,
+    #[serde(skip_serializing_if = "disabled")]
     pub grid_snap: bool,
     #[serde(skip_serializing_if = "DisplayColor::is_identity")]
     pub color: DisplayColor,
@@ -605,6 +607,7 @@ impl Default for Display {
             flip: false,
             dirty_check: true,
             clear_on_exit: true,
+            blank_on_lock: false,
             grid_snap: false,
             color: DisplayColor::default(),
             night_dimming: NightDimming::default(),
@@ -1361,6 +1364,23 @@ mod tests {
             };
             assert!(config.to_toml().is_err());
         }
+    }
+
+    #[test]
+    fn blank_on_lock_defaults_off_and_portable_themes_cannot_change_it() {
+        let mut cfg: Config = toml::from_str("[display]\nfps = 3\n").unwrap();
+        assert!(!cfg.display.blank_on_lock);
+        assert!(!cfg.to_toml().unwrap().contains("blank_on_lock"));
+        cfg.display.blank_on_lock = true;
+        assert_eq!(
+            toml::from_str::<Config>(&cfg.to_toml().unwrap()).unwrap(),
+            cfg
+        );
+        let mut another = Config::default();
+        Preset::capture("Personal".into(), &cfg).apply(&mut another);
+        assert!(!another.display.blank_on_lock);
+        Preset::capture("Default".into(), &another).apply(&mut cfg);
+        assert!(cfg.display.blank_on_lock);
     }
 
     #[test]

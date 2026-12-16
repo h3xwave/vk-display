@@ -109,6 +109,7 @@ pub struct Reqs {
     #[cfg(windows)]
     pub quit: bool,
     pub black: bool,
+    pub session_blank: bool,
     #[cfg(windows)]
     pub clear_on_exit: bool,
     #[cfg(windows)]
@@ -117,13 +118,18 @@ pub struct Reqs {
 #[cfg(any(windows, test))]
 impl Reqs {
     pub fn take_pending(&mut self) -> Self {
-        // Reconnect, probe and shutdown are edges; pause and black are levels.
+        // Reconnect, probe and shutdown are edges; output masks are levels.
         let retained = Self {
             pause: self.pause,
             black: self.black,
+            session_blank: self.session_blank,
             ..Self::default()
         };
         std::mem::replace(self, retained)
+    }
+
+    pub fn blackout(&self) -> bool {
+        self.black || self.session_blank
     }
 
     /// A clean resend reuses the complete last wire frame. Blackout has its
@@ -135,7 +141,7 @@ impl Reqs {
         wire: &'a mut [u8],
         black: &'a [u8],
     ) -> Result<(&'a [u8], Option<u64>), &'static str> {
-        if self.black {
+        if self.blackout() {
             return Ok((black, None));
         }
         let elapsed_us = if refresh {
@@ -149,7 +155,9 @@ impl Reqs {
     }
 
     pub fn should_send(&self, has_frame: bool, dirty: bool, resend_due: bool) -> bool {
-        if self.black {
+        if self.session_blank {
+            dirty
+        } else if self.black {
             dirty || (!self.pause && resend_due)
         } else {
             has_frame && !self.pause && (dirty || resend_due)
@@ -226,15 +234,26 @@ impl Sink {
         Ok(())
     }
     pub fn latest(&self, number: u64, rgba: &[u8], blackout: bool) {
-        if !self.hard {
-            self.health.lock().unwrap().count += 1;
-            return;
-        }
         // The USB worker sends its own pre-encoded black frame in response to
-        // control. Keep the normal RGB frame available if Resume wakes it before
-        // the renderer produces another image.
-        if blackout {
-            return;
+        // control; never replace its normal image cache with preview black.
+        if !blackout || !self.hard {
+            let _ = self.submit(number, rgba, false); // Failure is shown in device health.
+        }
+    }
+
+    pub fn resume_with_frame(&self, number: u64, rgba: &[u8]) -> io::Result<()> {
+        self.submit(number, rgba, true)
+    }
+
+    fn submit(&self, number: u64, rgba: &[u8], resume: bool) -> io::Result<()> {
+        if !self.hard {
+            if resume {
+                let mut q = self.mail.lock().unwrap();
+                q.requests.pause = false;
+                q.requests.black = false;
+            }
+            self.health.lock().unwrap().count += 1;
+            return Ok(());
         }
         let mut q = self.mail.lock().unwrap();
         let mut v = q
@@ -247,8 +266,14 @@ impl Sink {
         }
         v.copy_from_slice(rgba);
         q.next = Some((number, v));
+        if resume {
+            // Release a paused black frame only with the real replacement in
+            // the same mailbox transaction; the worker cannot see stale RGB.
+            q.requests.pause = false;
+            q.requests.black = false;
+        }
         drop(q);
-        let _ = self.notify(); // The failure is visible in device health.
+        self.notify()
     }
     pub fn control(&self, f: impl FnOnce(&mut Reqs)) -> io::Result<()> {
         f(&mut self.mail.lock().unwrap().requests);
@@ -356,6 +381,55 @@ mod shutdown_tests {
                 assert_eq!(first.should_send(false, true, false), black);
                 assert!(!first.should_send(true, false, false));
                 assert_eq!(first.should_send(true, false, true), !pause);
+            }
+        }
+    }
+
+    #[test]
+    fn session_lock_sends_one_black_frame_and_preserves_the_manual_policy_on_unlock() {
+        let normal = vec![255; RGBA_BYTES];
+        let mut wire = vec![0; vk_core::FRAME_BYTES];
+        let mut black_wire = wire.clone();
+        vk_core::encode(
+            &vec![0; RGBA_BYTES],
+            &mut black_wire,
+            vk_core::Rotation::Cw90,
+        )
+        .unwrap();
+        for (pause, black) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut req = Reqs {
+                pause,
+                black,
+                session_blank: true,
+                ..Reqs::default()
+            };
+            let locked = req.take_pending();
+            assert!(locked.blackout());
+            assert!(locked.should_send(true, true, false));
+            assert!(
+                !locked.should_send(true, false, true),
+                "no black payload resends"
+            );
+            let (packet, timing) = locked
+                .wire_frame(true, &normal, &mut wire, &black_wire)
+                .unwrap();
+            assert_eq!(packet, black_wire);
+            assert_eq!(timing, None);
+            assert_eq!(
+                (req.pause, req.black, req.session_blank),
+                (pause, black, true)
+            );
+
+            req.session_blank = false;
+            let manual = req.take_pending();
+            assert_eq!(manual.blackout(), black);
+            assert_eq!(manual.should_send(true, true, true), black || !pause);
+            if !pause && !black {
+                let (packet, timing) = manual
+                    .wire_frame(true, &normal, &mut wire, &black_wire)
+                    .unwrap();
+                assert_ne!(packet, black_wire);
+                assert!(timing.is_some());
             }
         }
     }

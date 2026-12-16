@@ -50,6 +50,10 @@ pub enum Request {
     SimulateDoctor {
         mode: DemoDoctor,
     },
+    /// Deterministic demo only; never changes the host session.
+    SimulateSessionLock {
+        locked: bool,
+    },
     Update {
         instance: String,
         base: u64,
@@ -278,6 +282,23 @@ pub struct PageRotationStatus {
     pub ready: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLockState {
+    #[default]
+    Unknown,
+    Locked,
+    Unlocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLockStatus {
+    pub listening: bool,
+    pub blanked: bool,
+    #[serde(default)]
+    pub state: SessionLockState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +318,9 @@ pub struct State {
     pub paused: bool,
     #[serde(default)]
     pub black: bool,
+    /// Automatic masking, separate from the user's manual Black/Pause state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_lock: Option<SessionLockStatus>,
     #[serde(default)]
     pub demo: bool,
     pub mock: bool,
@@ -332,6 +356,12 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_json_configured: Option<bool>,
 }
+impl State {
+    pub fn output_is_black(&self) -> bool {
+        self.black || self.session_lock.is_some_and(|status| status.blanked)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensorPage {
     pub rows: Vec<crate::monitor::SensorRow>,

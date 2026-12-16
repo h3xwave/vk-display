@@ -1,22 +1,28 @@
 use crate::preset_menu::PresetMenu;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     env, io,
     mem::{size_of, zeroed},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    ptr::{null, null_mut},
+    ptr::{addr_of, null, null_mut},
     sync::{Arc, mpsc},
     thread,
 };
-use vk_core::config::Preset;
+use vk_core::{config::Preset, ipc::SessionLockState};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
-        Threading::CREATE_NO_WINDOW,
+        RemoteDesktop::{
+            NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE,
+            WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW,
+            WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
+            WTSUnRegisterSessionNotification,
+        },
+        Threading::{CREATE_NO_WINDOW, GetCurrentProcessId},
     },
     UI::{
         HiDpi::{
@@ -45,6 +51,7 @@ pub enum Event {
     Reconnect,
     Preset { shown: Arc<[Preset]>, index: usize },
     Quit,
+    SessionLock(SessionLockState),
     SessionEnd(mpsc::SyncSender<()>),
 }
 pub struct Desktop {
@@ -83,6 +90,95 @@ struct Local {
     presets: Arc<PresetMenu>,
     tray: bool,
 }
+struct Window {
+    local: RefCell<Local>,
+    lock: Option<SessionWatch>,
+}
+
+struct SessionWatch {
+    session: u32,
+    registered: Cell<bool>,
+    out: mpsc::Sender<Event>,
+}
+impl SessionWatch {
+    fn for_process(out: mpsc::Sender<Event>) -> Option<Self> {
+        let mut session = 0;
+        (unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } != 0).then(|| Self {
+            session,
+            registered: Cell::new(false),
+            out,
+        })
+    }
+
+    fn refresh(&self, hwnd: HWND) {
+        if !self.registered.get() {
+            let ok = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0;
+            if !ok {
+                return;
+            }
+            self.registered.set(true);
+        }
+        // Only once at startup/on the existing resume message. An unknown
+        // snapshot is never interpreted as an unlock.
+        let _ = self.out.send(Event::SessionLock(self.query()));
+    }
+
+    fn notification(&self, state: WPARAM, session: LPARAM) {
+        if !self.registered.get() || session != self.session as LPARAM {
+            return;
+        }
+        let state = match state as u32 {
+            WTS_SESSION_LOCK => SessionLockState::Locked,
+            WTS_SESSION_UNLOCK => SessionLockState::Unlocked,
+            _ => return,
+        };
+        let _ = self.out.send(Event::SessionLock(state));
+    }
+
+    fn stop(&self, hwnd: HWND) {
+        if self.registered.replace(false) {
+            unsafe {
+                WTSUnRegisterSessionNotification(hwnd);
+            }
+        }
+    }
+
+    fn query(&self) -> SessionLockState {
+        let mut buf = null_mut();
+        let mut bytes = 0;
+        let ok = unsafe {
+            WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                self.session,
+                WTSSessionInfoEx,
+                &mut buf,
+                &mut bytes,
+            )
+        };
+        if ok == 0 || buf.is_null() {
+            return SessionLockState::Unknown;
+        }
+        let mut state = SessionLockState::Unknown;
+        let info = buf.cast::<WTSINFOEXW>();
+        // Read just the level, session identity and flags, not name/domain data.
+        if bytes as usize >= size_of::<WTSINFOEXW>()
+            && unsafe { addr_of!((*info).Level).read_unaligned() } == 1
+            && unsafe { addr_of!((*info).Data.WTSInfoExLevel1.SessionId).read_unaligned() }
+                == self.session
+        {
+            let flags =
+                unsafe { addr_of!((*info).Data.WTSInfoExLevel1.SessionFlags).read_unaligned() };
+            state = match flags as u32 {
+                WTS_SESSIONSTATE_LOCK => SessionLockState::Locked,
+                WTS_SESSIONSTATE_UNLOCK => SessionLockState::Unlocked,
+                _ => SessionLockState::Unknown,
+            };
+        }
+        unsafe { WTSFreeMemory(buf.cast()) };
+        state
+    }
+}
+
 // Only the Win32 UI thread changes awareness. The daemon's sensor, USB and
 // fullscreen-detection threads are unaffected. Look up the API dynamically so
 // older Windows 10 builds can still load the daemon.
@@ -106,7 +202,13 @@ fn enable_ui_thread_dpi() {
     }
 }
 
-pub fn start(tray: bool, cfg: PathBuf, initial: &[Preset]) -> Desktop {
+pub fn start(
+    tray: bool,
+    cfg: PathBuf,
+    initial: &[Preset],
+    watch_lock: bool,
+    blank_on_lock: bool,
+) -> Desktop {
     let (out, events) = mpsc::channel();
     let presets = Arc::new(PresetMenu::default());
     presets.publish(initial);
@@ -116,12 +218,17 @@ pub fn start(tray: bool, cfg: PathBuf, initial: &[Preset]) -> Desktop {
         .name("vk-tray".into())
         .spawn(move || {
             enable_ui_thread_dpi();
-            let data = RefCell::new(Local {
-                out,
-                cfg,
-                presets: first,
-                tray,
-            });
+            let data = Window {
+                lock: watch_lock
+                    .then(|| SessionWatch::for_process(out.clone()))
+                    .flatten(),
+                local: RefCell::new(Local {
+                    out,
+                    cfg,
+                    presets: first,
+                    tray,
+                }),
+            };
             let class = w("VKDisplayDaemonMsgV2");
             let instance = unsafe { GetModuleHandleW(null()) };
             let mut wc: WNDCLASSW = unsafe { zeroed() };
@@ -152,13 +259,27 @@ pub fn start(tray: bool, cfg: PathBuf, initial: &[Preset]) -> Desktop {
                 return;
             }
             unsafe {
-                SetWindowLongPtrW(
-                    hwnd,
-                    GWLP_USERDATA,
-                    (&data as *const RefCell<Local>) as isize,
-                );
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&data as *const Window) as isize);
             }
-            let _ = ready.send(hwnd as usize);
+            // With an existing opt-in, observe an already-locked session
+            // before the normal startup render. The same old ready timeout
+            // bounds the fallback if the Windows notification service stalls.
+            if blank_on_lock && let Some(lock) = &data.lock {
+                lock.refresh(hwnd);
+            }
+            if ready.send(hwnd as usize).is_err() {
+                if let Some(lock) = &data.lock {
+                    lock.stop(hwnd);
+                }
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DestroyWindow(hwnd);
+                }
+                return;
+            }
+            if !blank_on_lock && let Some(lock) = &data.lock {
+                lock.refresh(hwnd);
+            }
             if tray {
                 icon(hwnd, NIM_ADD);
             }
@@ -168,6 +289,9 @@ pub fn start(tray: bool, cfg: PathBuf, initial: &[Preset]) -> Desktop {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+            }
+            if let Some(lock) = &data.lock {
+                lock.stop(hwnd);
             }
         });
     let hwnd = await_ready
@@ -197,9 +321,24 @@ fn icon(h: HWND, mode: u32) {
     }
 }
 unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Local>;
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Window;
     let data = unsafe { p.as_ref() };
-    if let Some(mut data) = data.and_then(|x| x.try_borrow_mut().ok()) {
+    let lock = data.and_then(|state| state.lock.as_ref());
+    // A modal tray menu can reenter the window procedure while Local is
+    // borrowed. Lock/unlock notifications do not depend on that borrow.
+    if msg == WM_WTSSESSION_CHANGE {
+        if let Some(lock) = lock {
+            lock.notification(wp, lp);
+        }
+        return 0;
+    }
+    if msg == WM_POWERBROADCAST
+        && wp == PBT_APMRESUMEAUTOMATIC as WPARAM
+        && let Some(lock) = lock
+    {
+        lock.refresh(hwnd);
+    }
+    if let Some(mut data) = data.and_then(|x| x.local.try_borrow_mut().ok()) {
         let d = &mut *data;
         match msg {
             TRAY => {
@@ -228,6 +367,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 return 0;
             }
             CLOSE_REQUEST | WM_CLOSE => {
+                if let Some(lock) = lock {
+                    lock.stop(hwnd);
+                }
                 if d.tray {
                     icon(hwnd, NIM_DELETE);
                 }
@@ -547,7 +689,7 @@ mod dpi_tests {
     // registration, USB access or system setting is needed.
     #[test]
     fn hidden_tray_owner_is_per_monitor_v2() {
-        let desktop = start(false, PathBuf::new(), &[]);
+        let desktop = start(false, PathBuf::new(), &[], false, false);
         assert_ne!(desktop.hwnd, 0, "could not create the hidden tray owner");
         unsafe {
             let context = GetWindowDpiAwarenessContext(desktop.hwnd as HWND);
@@ -557,5 +699,36 @@ mod dpi_tests {
                 "the popup owner is not Per-Monitor V2"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn only_the_registered_own_session_generates_lock_unlock_events() {
+        let (out, events) = mpsc::channel();
+        let watch = SessionWatch {
+            session: 42,
+            registered: Cell::new(false),
+            out,
+        };
+        watch.notification(WTS_SESSION_LOCK as WPARAM, 42);
+        assert!(events.try_recv().is_err());
+        watch.registered.set(true);
+        watch.notification(WTS_SESSION_LOCK as WPARAM, 43);
+        watch.notification(WTS_SESSION_LOGOFF as WPARAM, 42);
+        assert!(events.try_recv().is_err());
+        watch.notification(WTS_SESSION_LOCK as WPARAM, 42);
+        watch.notification(WTS_SESSION_UNLOCK as WPARAM, 42);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::SessionLock(SessionLockState::Locked))
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::SessionLock(SessionLockState::Unlocked))
+        ));
+        assert!(events.try_recv().is_err());
     }
 }

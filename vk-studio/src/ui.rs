@@ -47,7 +47,10 @@ use vk_core::ipc::AutostartTarget;
 use vk_core::{
     HEIGHT, RGBA_BYTES, WIDTH,
     config::{Card, CardPlacement, Config, Effect, Metric, Preset, SensorSource, layout},
-    ipc::{CheckLevel, Endpoint, FrameReader, FrameTiming, MediaControlError, Request, State},
+    ipc::{
+        CheckLevel, Endpoint, FrameReader, FrameTiming, MediaControlError, Request,
+        SessionLockState, State,
+    },
     monitor::{Tile, column_guides, fonts, tiles, wallpaper_thumbnail},
 };
 use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
@@ -1021,7 +1024,7 @@ impl App {
         if let Some(frame) = banner {
             self.draw_local_banner(ui, frame, paint);
         }
-        if self.clean && self.state.as_ref().is_some_and(|s| s.black) {
+        if self.clean && self.state.as_ref().is_some_and(State::output_is_black) {
             let overlay = egui::Rect::from_center_size(r.center(), egui::vec2(112., 31.));
             if ui.put(overlay, egui::Button::new("恢复推流")).clicked() {
                 self.send(Request::Resume);
@@ -1303,6 +1306,14 @@ impl App {
                         self.send(Request::SimulateDoctor { mode });
                     }
                 }
+                if self.state.as_ref().and_then(|s| s.session_lock).is_some() {
+                    if u.button("模拟锁屏").clicked() {
+                        self.send(Request::SimulateSessionLock { locked: true });
+                    }
+                    if u.button("模拟解锁").clicked() {
+                        self.send(Request::SimulateSessionLock { locked: false });
+                    }
+                }
             });
         }
         ui.label(RichText::new("推流与传感器配置").strong());
@@ -1354,6 +1365,20 @@ impl App {
                 u.small("按本机时间，可跨午夜；到结束时间恢复原亮度。起止相同不调暗。");
                 u.small("只调暗副屏和实时／模拟预览的像素，不控制硬件背光。");
             });
+            if cfg!(windows) || self.state.as_ref().and_then(|s| s.session_lock).is_some() {
+                ui.checkbox(&mut self.draft.display.blank_on_lock, "Windows 锁屏时清黑并暂停副屏推流");
+                if let Some(lock) = self.state.as_ref().filter(|_| self.online).and_then(|s| s.session_lock) {
+                    if lock.blanked && lock.state == SessionLockState::Unknown {
+                        ui.small("未确认 Windows 已解锁，副屏保持清黑。可关闭本设置恢复手动控制。");
+                    } else if lock.blanked && !lock.listening {
+                        ui.small("上次确认会话已锁定，通知现已断开。副屏保持清黑，可关闭本设置。");
+                    } else if lock.blanked {
+                        ui.small("会话已锁定。解锁不会解除手动暂停或清黑；手动暂停需主动恢复推流。");
+                    } else if lock.state == SessionLockState::Unknown && self.draft.display.blank_on_lock {
+                        ui.small("未确认 Windows 已解锁，启用后副屏将保持清黑。");
+                    }
+                }
+            }
             ui.horizontal_wrapped(|u| {
                 u.add(egui::Slider::new(&mut self.draft.display.fps, 1..=5).text("静态 FPS"));
                 u.checkbox(&mut self.draft.display.dirty_check, "跳过相同帧");
@@ -2472,7 +2497,7 @@ fn worker(
                 Ok(v) if v.ok => {
                     if let Some(s) = v.state {
                         animated = !s.paused
-                            && !s.black
+                            && !s.output_is_black()
                             && (s.config.background.effect != Effect::Off
                                 || vk_core::monitor::has_animated_instruments(
                                     &s.config, &s.reading,
@@ -2734,6 +2759,7 @@ mod tests {
             page_rotation: None,
             paused: false,
             black: false,
+            session_lock: None,
             demo: false,
             mock: true,
             diagnostic: None,

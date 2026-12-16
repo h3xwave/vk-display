@@ -23,6 +23,13 @@ impl App {
             {
                 ("设备需要处理", paint.error)
             }
+            Some(s)
+                if s.session_lock
+                    .is_some_and(|l| l.blanked && l.state == SessionLockState::Unknown) =>
+            {
+                ("待确认解锁，已清黑", paint.warning)
+            }
+            Some(s) if s.session_lock.is_some_and(|l| l.blanked) => ("会话锁屏清黑", paint.warning),
             Some(s) if s.paused => ("推流已暂停", paint.warning),
             Some(s) if s.mock => ("模拟模式", paint.success),
             Some(_) => ("USB 模式", paint.success),
@@ -1485,6 +1492,79 @@ mod status_tests {
             click(find_painted_label(&view, "重置色彩").center()),
         );
         assert!(app.draft.display.color.is_identity());
+    }
+
+    #[test]
+    fn device_lock_checkbox_and_rehearsal_use_separate_draft_and_mock_requests() {
+        use vk_core::ipc::SessionLockStatus;
+        let (jobs, requests) = mpsc::sync_channel(8);
+        let (_, replies) = mpsc::sync_channel(4);
+        let ctx = egui::Context::default();
+        let mut app = App::new(jobs, replies, Default::default(), PathBuf::new(), None);
+        let mut state = super::super::tests::state("lock-fixture", 3);
+        state.mock = true;
+        state.demo = true;
+        state.config.display.blank_on_lock = true;
+        state.session_lock = Some(SessionLockStatus {
+            listening: false,
+            blanked: true,
+            state: SessionLockState::Unknown,
+        });
+        app.apply_status(state);
+        app.view = View::Device;
+        app.inflight = true;
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1500., 1500.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let press = |app: &mut App, label| {
+            let view = draw(app, vec![]);
+            draw(app, click(find_painted_label(&view, label).center()));
+        };
+        let view = draw(&mut app, vec![]);
+        find_painted_label(
+            &view,
+            "未确认 Windows 已解锁，副屏保持清黑。可关闭本设置恢复手动控制。",
+        );
+        press(&mut app, "Windows 锁屏时清黑并暂停副屏推流");
+        assert!(!app.draft.display.blank_on_lock);
+        app.inflight = false;
+        app.pending_since = Some(Instant::now() - Duration::from_millis(100));
+        draw(&mut app, vec![]);
+        let (instance, base, cfg) = requests
+            .try_iter()
+            .find_map(|job| match job {
+                Job::DraftUpdate(Request::Update {
+                    instance,
+                    base,
+                    config,
+                }) => Some((instance, base, config)),
+                _ => None,
+            })
+            .expect("normal display config draft");
+        assert_eq!((instance.as_str(), base), ("lock-fixture", 3));
+        let mut expected = app.state.as_ref().unwrap().config.clone();
+        expected.display.blank_on_lock = false;
+        assert_eq!(*cfg, expected);
+        press(&mut app, "模拟锁屏");
+        press(&mut app, "模拟解锁");
+        let simulated: Vec<_> = requests
+            .try_iter()
+            .filter_map(|job| match job {
+                Job::Request(Request::SimulateSessionLock { locked }) => Some(locked),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(simulated, [true, false]);
     }
 
     #[test]

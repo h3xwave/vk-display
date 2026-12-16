@@ -428,8 +428,8 @@ pub fn production(
             let mut m = mail.lock().unwrap();
             (m.requests.take_pending(), m.next.take())
         };
-        dirty |= was_black != q.black;
-        was_black = q.black;
+        dirty |= was_black != q.blackout();
+        was_black = q.blackout();
         if let Some((number, pixels)) = buf {
             rgb.copy_from_slice(&pixels);
             mail.lock().unwrap().spare = pixels;

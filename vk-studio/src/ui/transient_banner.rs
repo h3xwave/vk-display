@@ -80,7 +80,12 @@ impl App {
         if self.monitor || self.clean || self.view != View::Canvas {
             return Some("只在画布编辑模式中演练。");
         }
-        if self.online && self.state.as_ref().is_some_and(|s| s.black) {
+        if self.online
+            && self
+                .state
+                .as_ref()
+                .is_some_and(vk_core::ipc::State::output_is_black)
+        {
             return Some("清黑屏时不显示演练提示。");
         }
         window_interrupted(ctx).then_some("工作室窗口未激活。")

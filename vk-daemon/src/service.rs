@@ -4,6 +4,7 @@ use crate::{
     page_rotation::Rotation,
     sensor_extrema::RunExtrema,
     sensors::{Basic, DisplaySmoothing, HealthSampler, set_demo_media},
+    session_blank::SessionBlank,
     sink::Sink,
 };
 use interprocess::local_socket::prelude::*;
@@ -21,7 +22,10 @@ use std::{
 use vk_core::{
     RGBA_BYTES,
     config::{CardStyle, Config, Effect, Metric, NightDimming, Sensors, default_path, random_id},
-    ipc::{Endpoint, FrameStageTime, FrameTiming, FrameWriter, Request, Response, State},
+    ipc::{
+        Endpoint, FrameStageTime, FrameTiming, FrameWriter, Request, Response, SessionLockState,
+        State,
+    },
     monitor::{
         ClockDate, Reading, Renderer, append_trends, has_animated_instruments,
         has_breathing_temperature_warnings, visible_reading_changed,
@@ -382,7 +386,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let flag = quit.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
     #[cfg(windows)]
-    let desktop = crate::desktop::start(opts.tray, p.clone(), &cfg.presets);
+    let desktop = crate::desktop::start(
+        opts.tray,
+        p.clone(),
+        &cfg.presets,
+        !opts.boot_profile && !opts.demo,
+        cfg.display.blank_on_lock,
+    );
     #[cfg(windows)]
     let mut media = crate::media::Media::default();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -403,7 +413,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         })?;
     let mut reading = Reading::default();
     let mut local_json = crate::local_json::Source::load(&p, !opts.boot_profile && !opts.demo);
-    local_json.bind_output(&cfg, false, &mut reading);
+    // Bind only after the first desktop-event drain has established the mask.
+    let mut json_output_dirty = true;
     let mut sampling = SamplingPlan::new(&cfg);
     let mut rotation = Rotation::default();
     rotation.configure(&cfg);
@@ -421,10 +432,17 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut frozen_page: Option<String> = None;
     let mut updated = true;
     let mut black = false;
+    let mut session_blank = SessionBlank::new(opts.demo);
+    let session_lock_supported = (cfg!(windows) && !opts.boot_profile) || opts.demo;
+    let lock_enabled = |config: &Config| session_lock_supported && config.display.blank_on_lock;
+    let json_stopped = |config: &Config, lock: &SessionBlank, paused, black| {
+        paused || black || lock.masks_output(lock_enabled(config))
+    };
     let mut frozen = None::<Vec<u8>>;
     let mut frozen_map = None::<(String, FrameWriter)>;
     let mut frozen_seen = None::<Instant>;
     let mut paused = false;
+    let mut black_resume = BlackResume::default();
     let mut save_due: Option<Instant> = None;
     let mut diagnostics = None;
     let mut map: Option<(String, FrameWriter)> = None;
@@ -460,9 +478,29 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     while !quit.load(Ordering::Relaxed) {
         let now = Instant::now();
         #[cfg(windows)]
-        while let Ok(event) = desktop.events.try_recv() {
+        loop {
             use crate::desktop::Event;
+            let event = match desktop.events.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if !opts.demo {
+                        session_blank.disconnected();
+                    }
+                    break;
+                }
+            };
             match event {
+                Event::SessionLock(locked) => {
+                    session_blank.observed(locked);
+                    if session_blank.masks_output(lock_enabled(&cfg)) {
+                        // Revoke now, even if another queued message (including
+                        // an unlock) is processed in this same drain.
+                        updated |=
+                            local_json.bind_output(rotation.output(&cfg), true, &mut reading);
+                        json_output_dirty = true;
+                    }
+                }
                 Event::Quit => quit.store(true, Ordering::Relaxed),
                 Event::SessionEnd(ack) => {
                     session_ack = Some(ack);
@@ -478,6 +516,16 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     controls_changed = true;
                 }
                 Event::Pause => {
+                    if black_resume.cancel() {
+                        if let Err(e) = sink.control(|q| q.black = black) {
+                            diagnostics = Some(e.to_string());
+                        }
+                        continue;
+                    }
+                    if black_resume.stage(paused, frozen.as_deref()) {
+                        black = false;
+                        continue;
+                    }
                     paused = !paused && !black;
                     if paused {
                         image_clock.stop(Instant::now());
@@ -489,7 +537,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     if !paused {
                         black = false;
                     }
-                    local_json.bind_output(rotation.output(&cfg), paused || black, &mut reading);
+                    updated |= local_json.bind_output(
+                        rotation.output(&cfg),
+                        json_stopped(&cfg, &session_blank, paused, black),
+                        &mut reading,
+                    );
                     if let Err(e) = sink.control(|q| {
                         q.pause = paused;
                         q.black = black;
@@ -513,7 +565,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             Ok(_) => {
                                 cfg = next;
                                 rotation.configure(&cfg);
-                                local_json.bind_output(&cfg, paused || black, &mut reading);
+                                local_json.bind_output(
+                                    &cfg,
+                                    json_stopped(&cfg, &session_blank, paused, black),
+                                    &mut reading,
+                                );
                                 version.number += 1;
                                 version.dirty = true;
                                 save_due = Some(now + Duration::from_millis(300));
@@ -532,11 +588,29 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         if quit.load(Ordering::Relaxed) {
             break;
         }
+        let lock_changed = session_blank.refresh(lock_enabled(&cfg));
+        let auto_blank = session_blank.status().blanked;
+        let output_black = black || auto_blank;
+        if lock_changed {
+            if auto_blank {
+                // Covers listener-loss/unknown transitions even without a
+                // lock event; revoke before any normal work this iteration.
+                updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
+                image_clock.stop(now);
+            }
+            if let Err(e) = sink.control(|q| q.session_blank = auto_blank) {
+                diagnostics = Some(e.to_string());
+            }
+            controls_changed = true;
+        }
+        // The scheduled scene, media and hardware collection still use the
+        // existing manual-control policy. Local JSON is tied to visible output.
         let page_changed = rotation.advance(&cfg, now, paused || black);
         controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
-        if page_changed {
-            updated |= local_json.bind_output(output_cfg, paused || black, &mut reading);
+        if json_output_dirty || page_changed || lock_changed {
+            updated |= local_json.bind_output(output_cfg, paused || output_black, &mut reading);
+            json_output_dirty = false;
         }
         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
             #[cfg(windows)]
@@ -643,16 +717,24 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             save_due = None;
         }
-        let redraw_now = controls_changed || (night_level_changed && !black);
-        let next_frame = if redraw_now || cadence.is_due(now) {
+        let resume_ready = paused && black_resume.ready(output_black);
+        let redraw_now = resume_ready || controls_changed || (night_level_changed && !output_black);
+        let next_frame = if auto_blank && !lock_changed {
+            None
+        } else if redraw_now || cadence.is_due(now) {
             let (next_image, animated_image) = gif_schedule(
                 &renderer,
                 output_cfg,
                 presented_page.as_deref() != rotation.page(),
-                controls_changed,
+                controls_changed || resume_ready,
             );
-            let next_motion =
-                FrameMotion::current(output_cfg, &reading, animated_image, paused, black, || {
+            let next_motion = FrameMotion::current(
+                output_cfg,
+                &reading,
+                animated_image,
+                paused && !resume_ready,
+                output_black,
+                || {
                     // Long GIF frames can leave the render deadline elapsed. Cache
                     // both results with GIFs; preserve the old check otherwise.
                     if now >= fullscreen_retry || !animated_image && !was_fullscreen {
@@ -660,7 +742,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         fullscreen_retry = now + Duration::from_millis(100);
                     }
                     was_fullscreen
-                });
+                },
+            );
             if motion.temperature && !next_motion.temperature {
                 renderer.hold_temperature_breathing();
             }
@@ -688,10 +771,19 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             if tick && motion.instrument {
                 instrument_phase = instrument_phase.wrapping_add(1);
             }
-            let render_elapsed = if black {
+            let render_elapsed = if output_black {
                 frame.fill(0);
                 for p in frame.as_chunks_mut::<4>().0 {
                     p[3] = 255;
+                }
+                if auto_blank && paused {
+                    if frozen.is_none() {
+                        frozen_page.clone_from(&presented_page);
+                    }
+                    if let Err(e) = freeze_black_output(&frame, &mut frozen, &mut frozen_map) {
+                        frozen_map = None;
+                        diagnostics = Some(format!("清黑预览失败：{e}"));
+                    }
                 }
                 None
             } else {
@@ -723,7 +815,43 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 );
                 Some(elapsed_us)
             };
-            let changed = frame_no == 0 || frame != previous;
+            let changed_in_editor = frame_no == 0 || frame != previous;
+            let changes_frozen_black = resume_ready
+                && frozen
+                    .as_deref()
+                    .is_some_and(|pixels| pixels != frame.as_slice());
+            let resume_committed = if resume_ready {
+                // Commit the actual replacement and unpause together, after
+                // processing the entire preceding control drain.
+                let next_no = frame_no
+                    + u64::from(
+                        changed_in_editor || changes_frozen_black || !cfg.display.dirty_check,
+                    );
+                match sink.resume_with_frame(next_no, &frame) {
+                    Ok(()) => {
+                        paused = false;
+                        local_json.bind_output(output_cfg, false, &mut reading);
+                        rotation.restart_wait();
+                        frozen = None;
+                        frozen_page = None;
+                        frozen_map = None;
+                        frozen_seen = None;
+                        true
+                    }
+                    Err(e) => {
+                        // The worker is gone, so no ordinary pixels were sent.
+                        let _ = sink.control(|q| q.pause = true);
+                        diagnostics = Some(e.to_string());
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if resume_ready {
+                black_resume.cancel();
+            }
+            let changed = changed_in_editor || (resume_committed && changes_frozen_black);
             if changed {
                 new_frames += 1;
             }
@@ -736,11 +864,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     });
                 }
                 previous.copy_from_slice(&frame);
-                if !paused || black {
-                    sink.latest(frame_no, &frame, black);
+                if !resume_committed && (!paused || output_black) {
+                    sink.latest(frame_no, &frame, output_black);
                 }
-            } else if controls_changed && !paused && !black {
-                sink.latest(frame_no, &frame, black);
+            } else if !resume_committed && controls_changed && !paused && !output_black {
+                sink.latest(frame_no, &frame, false);
             }
             updated = false;
             controls_changed = false;
@@ -792,8 +920,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         response = Response::err("后台已重启，请先刷新");
                     } else {
                         controls_changed = true;
-                        let cards =
-                            crate::local_json::output_cards(rotation.output(&cfg), paused || black);
+                        let cards = crate::local_json::output_cards(
+                            rotation.output(&cfg),
+                            json_stopped(&cfg, &session_blank, paused, black),
+                        );
                         if let Err(error) = local_json.configure(settings, cards, &mut reading) {
                             response = Response::err(error);
                         }
@@ -807,7 +937,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     ));
                 }
 
-                Request::OutputFrame if paused && !black && frozen.is_some() => {
+                Request::OutputFrame if paused && !black && !auto_blank && frozen.is_some() => {
                     state = false;
                     frozen_seen = Some(Instant::now());
                     if frozen_map.is_none()
@@ -864,6 +994,23 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         *h = next;
                     }
                 }
+                Request::SimulateSessionLock { locked } => {
+                    if opts.demo && !opts.usb {
+                        session_blank.observed(if locked {
+                            SessionLockState::Locked
+                        } else {
+                            SessionLockState::Unlocked
+                        });
+                        if session_blank.masks_output(lock_enabled(&cfg)) {
+                            updated |=
+                                local_json.bind_output(rotation.output(&cfg), true, &mut reading);
+                            json_output_dirty = true;
+                        }
+                    } else {
+                        response = Response::err("会话锁屏演练只允许在模拟模式中使用");
+                        state = false;
+                    }
+                }
                 Request::ReloadImage {
                     instance: req,
                     base,
@@ -915,7 +1062,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     } else {
                         cfg = *config;
                         rotation.configure(&cfg);
-                        local_json.bind_output(&cfg, paused || black, &mut reading);
+                        local_json.bind_output(
+                            &cfg,
+                            json_stopped(&cfg, &session_blank, paused, black),
+                            &mut reading,
+                        );
                         #[cfg(windows)]
                         desktop.presets.publish(&cfg.presets);
                         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
@@ -943,7 +1094,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         response = Response::err("画布页轮播未启用");
                     } else if rotation.set_hold(hold) {
                         controls_changed = true;
-                        local_json.bind_output(&cfg, paused || black, &mut reading);
+                        local_json.bind_output(
+                            &cfg,
+                            json_stopped(&cfg, &session_blank, paused, black),
+                            &mut reading,
+                        );
                     }
                 }
                 Request::Save => match cfg.save(&p) {
@@ -955,6 +1110,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     Err(e) => response = Response::err(e),
                 },
                 Request::Pause => {
+                    let cancelled = black_resume.cancel();
                     if !paused {
                         frozen = (frame_no != 0).then(|| frame.clone());
                         frozen_page = frozen.as_ref().and(presented_page.clone());
@@ -964,28 +1120,42 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
-                    if let Err(e) = sink.control(|q| q.pause = true) {
+                    if let Err(e) = sink.control(|q| {
+                        q.pause = true;
+                        if cancelled {
+                            q.black = black;
+                        }
+                    }) {
                         response = Response::err(e);
                     }
                 }
                 Request::Resume => {
-                    paused = false;
-                    rotation.restart_wait();
-                    frozen = None;
-                    frozen_page = None;
-                    frozen_map = None;
-                    frozen_seen = None;
-                    black = false;
-                    local_json.bind_output(rotation.output(&cfg), false, &mut reading);
-                    if let Err(e) = sink.control(|q| {
-                        q.pause = false;
-                        q.black = false;
-                    }) {
-                        response = Response::err(e);
+                    if black_resume.stage(paused, frozen.as_deref()) {
+                        black = false;
+                    } else {
+                        paused = false;
+                        rotation.restart_wait();
+                        frozen = None;
+                        frozen_page = None;
+                        frozen_map = None;
+                        frozen_seen = None;
+                        black = false;
+                        local_json.bind_output(
+                            rotation.output(&cfg),
+                            json_stopped(&cfg, &session_blank, paused, black),
+                            &mut reading,
+                        );
+                        if let Err(e) = sink.control(|q| {
+                            q.pause = false;
+                            q.black = false;
+                        }) {
+                            response = Response::err(e);
+                        }
+                        controls_changed = true;
                     }
-                    controls_changed = true;
                 }
                 Request::Black => {
+                    black_resume.cancel();
                     black = true;
                     local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                     image_clock.stop(Instant::now());
@@ -1092,6 +1262,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     page_rotation: Some(rotation.status()),
                     paused,
                     black,
+                    session_lock: session_lock_supported.then(|| session_blank.status()),
                     demo: opts.demo,
                     mock: !opts.usb,
                     diagnostic: diagnostics
@@ -1162,6 +1333,53 @@ pub fn run(mut opts: Options) -> io::Result<()> {
 fn frame_rates(changed: u64, sent: u64, elapsed: Duration) -> (f32, f32) {
     let seconds = elapsed.as_secs_f32();
     (changed as f32 / seconds, sent as f32 / seconds)
+}
+
+/// Keep an already-paused output consistent with the black frame actually
+/// submitted to USB. Removing the automatic mask does not restore the old
+/// frozen color; the existing manual Resume path alone clears this freeze.
+fn freeze_black_output(
+    frame: &[u8],
+    frozen: &mut Option<Vec<u8>>,
+    map: &mut Option<(String, FrameWriter)>,
+) -> io::Result<()> {
+    if let Some(pixels) = frozen {
+        pixels.copy_from_slice(frame);
+    } else {
+        *frozen = Some(frame.to_vec());
+    }
+    if let Some((_, writer)) = map {
+        writer.publish(frame)?;
+    }
+    Ok(())
+}
+
+/// A black freeze stays authoritative until a real visible replacement is
+/// ready. A manual Pause in the same control drain cancels before publication.
+#[derive(Default)]
+struct BlackResume {
+    pending: bool,
+}
+impl BlackResume {
+    fn stage(&mut self, paused: bool, frozen: Option<&[u8]>) -> bool {
+        self.pending = paused
+            && frozen.is_some_and(|pixels| {
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == [0, 0, 0, 255])
+            });
+        self.pending
+    }
+
+    fn ready(&self, masked: bool) -> bool {
+        self.pending && !masked
+    }
+
+    fn cancel(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
 }
 
 fn set_preview_page(
@@ -1897,6 +2115,144 @@ mod tests {
             Some(35),
             "expired data must not affect restart"
         );
+    }
+
+    #[test]
+    fn batched_resume_then_pause_keeps_black_without_advancing_until_the_real_resume() {
+        let mut sink = Sink::new(false).unwrap();
+        sink.hard = true; // Inspect the normal USB worker mailbox without opening a device.
+        sink.control(|q| q.pause = true).unwrap();
+        let mut action = BlackResume::default();
+        let mut black = vec![0; RGBA_BYTES];
+        let mut color = vec![0; RGBA_BYTES];
+        for p in black.as_chunks_mut::<4>().0 {
+            *p = [0, 0, 0, 255];
+        }
+        for p in color.as_chunks_mut::<4>().0 {
+            *p = [100, 78, 53, 255];
+        }
+        let editor_previous = color.clone(); // The static editor already painted on unlock.
+        let mut frozen_pixels = Some(editor_previous.clone());
+        freeze_black_output(&black, &mut frozen_pixels, &mut None).unwrap();
+        let frozen = frozen_pixels.as_deref();
+        let frame_no = 41;
+
+        assert!(action.stage(true, frozen));
+        {
+            let mail = sink.mail.lock().unwrap();
+            assert!(mail.requests.pause && mail.next.is_none());
+        }
+        // Both IPC controls have been processed before the next draw.
+        assert!(action.cancel());
+        assert!(!action.ready(false));
+        assert_eq!(frozen, Some(black.as_slice()));
+        assert_eq!(color, editor_previous); // No fresh render or counter advance for the pair.
+        {
+            let mail = sink.mail.lock().unwrap();
+            assert!(mail.requests.pause && mail.next.is_none());
+        }
+
+        assert!(action.stage(true, frozen));
+        assert!(
+            !action.ready(true),
+            "manual clear or an automatic mask cannot resume"
+        );
+        assert!(action.ready(false));
+        let next_no =
+            frame_no + u64::from(color != editor_previous || Some(color.as_slice()) != frozen);
+        assert_eq!(next_no, frame_no + 1);
+        sink.resume_with_frame(next_no, &color).unwrap();
+        let mut mail = sink.mail.lock().unwrap();
+        assert!(!mail.requests.pause);
+        let (published, pixels) = mail.next.take().unwrap();
+        assert_eq!((published, pixels), (next_no, color));
+        assert!(
+            !action.stage(true, Some(&editor_previous)),
+            "ordinary paused color uses the old path"
+        );
+        assert!(!action.stage(false, frozen));
+    }
+
+    #[test]
+    fn paused_output_preview_retains_the_same_black_frame_as_usb_until_manual_resume() {
+        use crate::sink::Reqs;
+        use vk_core::{FRAME_BYTES, Rotation as WireRotation, encode, ipc::FrameReader};
+
+        let root = std::env::temp_dir().join(random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let id = random_id().unwrap();
+        let mut writer = FrameWriter::create(&root, &id).unwrap();
+        let mut color = vec![0; RGBA_BYTES];
+        for pixel in color.as_chunks_mut::<4>().0 {
+            *pixel = [82, 142, 207, 255];
+        }
+        let mut black = vec![0; RGBA_BYTES];
+        for pixel in black.as_chunks_mut::<4>().0 {
+            *pixel = [0, 0, 0, 255];
+        }
+        let mut frozen = Some(color.clone());
+        let old_seq = writer.publish(&color).unwrap();
+        let reader = FrameReader::open(&root, &id).unwrap();
+        let mut mapped = Some((id, writer));
+        let mut copied = vec![0; RGBA_BYTES];
+        assert!(reader.read(0, &mut copied).unwrap().is_some());
+        assert_eq!(copied, color);
+        let mut blank = SessionBlank::new(false);
+        blank.observed(SessionLockState::Unlocked);
+        assert!(!blank.refresh(true));
+
+        let mut request = Reqs {
+            pause: true,
+            ..Reqs::default()
+        };
+        blank.observed(SessionLockState::Locked);
+        assert!(blank.refresh(true));
+        request.session_blank = blank.status().blanked;
+        freeze_black_output(&black, &mut frozen, &mut mapped).unwrap();
+        assert!(reader.read(old_seq, &mut copied).unwrap().is_some());
+        assert_eq!(copied, black);
+        let mut black_wire = vec![0; FRAME_BYTES];
+        let mut wire = vec![0; FRAME_BYTES];
+        encode(&black, &mut black_wire, WireRotation::Cw90).unwrap();
+        assert!(request.should_send(true, true, false));
+        assert_eq!(
+            request
+                .wire_frame(true, &color, &mut wire, &black_wire)
+                .unwrap()
+                .0,
+            black_wire
+        );
+
+        blank.disconnected();
+        assert!(!blank.refresh(true));
+        assert!(blank.refresh(false));
+        request.session_blank = blank.status().blanked;
+        assert!(
+            !request.should_send(true, true, true),
+            "disabling the option is not Resume"
+        );
+        assert_eq!(frozen.as_deref(), Some(black.as_slice()));
+        assert!(blank.refresh(true));
+        blank.observed(SessionLockState::Unlocked);
+        assert!(blank.refresh(true));
+        request.session_blank = blank.status().blanked;
+        // The OutputFrame handshake selects this frozen buffer when paused.
+        assert!(request.pause && !request.blackout());
+        assert!(!request.should_send(true, true, true));
+        assert_eq!(frozen.take().unwrap(), black);
+        // A manual Resume clears the freeze and may finally show fresh pixels.
+        request.pause = false;
+        assert!(request.should_send(true, true, true));
+        assert_ne!(
+            request
+                .wire_frame(true, &color, &mut wire, &black_wire)
+                .unwrap()
+                .0,
+            black_wire
+        );
+        drop(reader);
+        drop(mapped);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

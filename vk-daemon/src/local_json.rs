@@ -481,6 +481,75 @@ mod tests {
     }
 
     #[test]
+    fn session_blackout_revokes_queued_reads_and_rebinds_only_visible_output() {
+        use crate::session_blank::SessionBlank;
+        use vk_core::ipc::SessionLockState::{Locked, Unlocked};
+
+        let mut source = Source {
+            settings: Some(Settings {
+                path: r"C:\Panel
+umbers.json"
+                    .into(),
+                keys: vec!["watts".into()],
+            }),
+            ..Source::default()
+        };
+        let cfg = Config {
+            cards: vec![Card {
+                text_template: "#{ext.watts}".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let mut reading = Reading::default();
+        let mut session = SessionBlank::new(false);
+        session.observed(Unlocked);
+        assert!(!session.refresh(true));
+        source.bind_output(&cfg, false, &mut reading);
+        let queued = source.authorization.current();
+        let now = Instant::now();
+        let sample = || Sample {
+            valid_until: now + Duration::from_secs(1),
+            values: Values::from([("watts".into(), "65".into())]),
+        };
+        assert!(source.accept(queued, Some(sample()), now, &mut reading));
+
+        // Coalescing lock and unlock in one drain must still invalidate the
+        // queued job while it is waiting at the existing admission gate.
+        session.observed(Locked);
+        assert!(source.bind_output(&cfg, session.masks_output(true), &mut reading));
+        assert!(reading.local_json.is_empty());
+        session.observed(Unlocked);
+        assert!(!session.refresh(true));
+        let mut calls = 0;
+        assert_eq!(
+            source.authorization.read_if_current(queued, || {
+                calls += 1;
+                Some(())
+            }),
+            None
+        );
+        assert_eq!(calls, 0);
+        assert!(!source.accept(queued, Some(sample()), now, &mut reading));
+        assert!(reading.local_json.is_empty());
+
+        for (paused, manual_black) in [(true, false), (false, true)] {
+            let output_black = manual_black || session.status().blanked;
+            source.bind_output(&cfg, paused || output_black, &mut reading);
+            assert!(source.active_keys.is_empty());
+        }
+        source.bind_output(&cfg, false, &mut reading);
+        assert_eq!(source.active_keys, ["watts"]);
+        assert_ne!(source.authorization.current(), queued);
+        assert_eq!(
+            source
+                .authorization
+                .read_if_current(source.authorization.current(), || Some(())),
+            Some(())
+        );
+    }
+
+    #[test]
     fn rotating_output_rebinds_only_visible_keys_and_stops_when_paused() {
         use crate::page_rotation::Rotation;
         use vk_core::config::Preset;
