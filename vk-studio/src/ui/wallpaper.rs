@@ -4,6 +4,27 @@ use super::{
     Color32, ColorImage, TextureHandle, TextureOptions, crop_from_drag, egui, wallpaper_thumbnail,
 };
 use std::{io, path::Path, sync::mpsc, thread};
+use vk_core::config::{Background, WallpaperFit};
+
+pub(super) fn fit_controls(ui: &mut egui::Ui, background: &mut Background) {
+    ui.add_enabled_ui(!background.path.is_empty(), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("构图");
+            ui.selectable_value(
+                &mut background.wallpaper_fit,
+                WallpaperFit::Cover,
+                "铺满裁剪",
+            )
+            .on_hover_text("保持比例填满副屏，可能裁掉所选区域的边缘。");
+            ui.selectable_value(
+                &mut background.wallpaper_fit,
+                WallpaperFit::Contain,
+                "完整显示",
+            )
+            .on_hover_text("将所选裁切区完整居中显示，不足处留黑。");
+        });
+    });
+}
 
 struct Decoder {
     requests: mpsc::SyncSender<String>,
@@ -218,7 +239,7 @@ impl CropPreview {
             egui::Stroke::new(2.0_f32, Color32::LIGHT_BLUE),
             egui::StrokeKind::Inside,
         );
-        ui.small("在缩略图上拖出裁切区；后台保持屏幕比例填满。");
+        ui.small("在缩略图上拖出裁切区；实际构图以画布预览为准。");
     }
 }
 
@@ -382,6 +403,11 @@ mod tests {
         };
         draw(&mut app, vec![]);
         assert!(app.wallpaper.decoder.is_none());
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Cover);
+        click(&mut app, "完整显示");
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Contain);
+        assert_eq!(app.draft.background.crop, [500, 500, 4000, 5000]);
+        assert!(app.wallpaper.decoder.is_none());
         click(&mut app, "载入裁切图");
         assert!(matches!(app.wallpaper.status, Status::Failed(_)));
         let path = dir.join("fixture.png");
@@ -414,6 +440,9 @@ mod tests {
         );
         draw(&mut app, vec![egui::Event::PointerMoved(end)]);
         draw(&mut app, vec![button(end, false)]);
+        assert_eq!(app.draft.background.crop, [2000, 2000, 6000, 6000]);
+        click(&mut app, "铺满裁剪");
+        assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Cover);
         assert_eq!(app.draft.background.crop, [2000, 2000, 6000, 6000]);
         click(&mut app, "重新载入裁切图");
         assert!(matches!(app.wallpaper.status, Status::Failed(_)));
