@@ -2,14 +2,15 @@
 use super::{Tile, fit_display_text, text_pixels};
 use crate::text_font::Choice;
 use cosmic_text::{
-    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap, fontdb,
-    ttf_parser,
+    Attrs, AttrsOwned, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
+    fontdb, ttf_parser,
 };
 use std::{io, sync::Arc};
 use tiny_skia::Pixmap;
 
 pub struct TextFont {
     font: FontSystem,
+    attrs: AttrsOwned,
     swash: SwashCache,
     sizes: [Buffer; 3],
 }
@@ -35,18 +36,32 @@ impl TextFont {
         let [id] = &faces[..] else {
             return Err(error());
         };
-        let family = db
-            .face(*id)
-            .and_then(|face| face.families.first())
-            .map(|(name, _)| name.clone())
-            .ok_or_else(error)?;
-        db.set_sans_serif_family(family);
+        let face = db.face(*id).ok_or_else(error)?;
+        let (family, _) = face.families.first().ok_or_else(error)?;
+        // Shape with this single face's declared attributes, not the default
+        // regular sans-serif request. The same match also applies to elision.
+        let attrs = Attrs::new()
+            .family(Family::Name(family))
+            .style(face.style)
+            .stretch(face.stretch)
+            .weight(face.weight);
+        if db.query(&fontdb::Query {
+            families: &[attrs.family],
+            style: attrs.style,
+            stretch: attrs.stretch,
+            weight: attrs.weight,
+        }) != Some(*id)
+        {
+            return Err(error());
+        }
+        let attrs = AttrsOwned::new(&attrs);
         let mut font = FontSystem::new_with_locale_and_db(locale, db);
         font.get_font(*id).ok_or_else(error)?;
         let sizes = [(14., 19.), (19., 24.), (32., 40.)]
             .map(|(size, height)| Buffer::new(&mut font, Metrics::new(size, height)));
         Ok(Self {
             font,
+            attrs,
             sizes,
             swash: SwashCache::new(),
         })
@@ -68,7 +83,7 @@ impl TextFont {
             .nth(180)
             .map_or(line.len(), |(at, _)| at);
         let line = &line[..end];
-        let attrs = Attrs::new().family(Family::SansSerif);
+        let attrs = self.attrs.as_attrs();
         let font = &mut self.font;
         for (index, buffer) in self.sizes.iter_mut().enumerate().rev() {
             let height = buffer.metrics().line_height as u32;
@@ -199,6 +214,47 @@ mod tests {
         assert_eq!(renderer.render(&cfg, &reading, root, 0), original);
         cfg.cards[0].text_template = "Safe 0".into();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn public_light_face_is_used_for_both_text_and_elision() {
+        let mut font =
+            TextFont::from_bytes(epaint_default_fonts::UBUNTU_LIGHT.to_vec(), "en".into()).unwrap();
+        let face = font.font.db().faces().next().unwrap();
+        let id = face.id;
+        let attrs = font.attrs.as_attrs();
+        assert_eq!(attrs.family, Family::Name(&face.families[0].0));
+        assert_eq!(
+            (attrs.style, attrs.stretch, attrs.weight),
+            (face.style, face.stretch, face.weight)
+        );
+        assert_eq!(attrs.weight, cosmic_text::Weight::LIGHT);
+        let mut frame = Pixmap::new(WIDTH as u32, crate::HEIGHT as u32).unwrap();
+        let tile = Tile {
+            x: 5,
+            y: 8,
+            w: 76,
+            h: 60,
+        };
+        assert!(font.draw(
+            &mut frame,
+            tile,
+            "Normal text in a narrow card, 123",
+            [255; 4]
+        ));
+        assert!(
+            frame.data().iter().any(|&b| b != 0),
+            "no visible text pixels"
+        );
+        let run = font.sizes[0].layout_runs().next().unwrap();
+        assert!(run.text.ends_with('…'));
+        assert!(run.line_w <= (tile.w - 20) as f32);
+        assert!(!run.glyphs.is_empty());
+        assert!(
+            run.glyphs
+                .iter()
+                .all(|glyph| glyph.font_id == id && glyph.glyph_id != 0)
+        );
     }
 
     #[cfg(windows)]
