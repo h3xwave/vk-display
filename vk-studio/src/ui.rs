@@ -476,6 +476,7 @@ impl App {
                 Output::Bad(e) => self.error = Some(e),
                 Output::Offline => {
                     self.online = false;
+                    self.touch_preview.observe_source(None);
                     self.frame_timing = None;
                     self.alerts.reset();
                     self.sensor_page = None;
@@ -555,6 +556,8 @@ impl App {
         self.apply_status_at(s, None);
     }
     fn apply_status_at(&mut self, s: State, poll: Option<(Instant, Instant)>) {
+        self.touch_preview
+            .observe_source((!s.sample_stale).then_some(s.instance.as_str()));
         if self
             .state
             .as_ref()
@@ -2115,11 +2118,7 @@ impl App {
                                     View::Device => {
                                         self.device_overview(ui, paint);
                                         self.safe_canvas.entry(ui, paint);
-                                        self.touch_preview.entry(
-                                            ui,
-                                            paint,
-                                            self.draft.display.flip,
-                                        );
+                                        self.touch_preview.entry(ui, paint, &self.draft);
                                         self.alert_controls(ui, paint);
                                         // Do not issue live sensor-page requests behind this local preview.
                                         if self.online
@@ -2172,8 +2171,13 @@ impl App {
         self.restart_dialog(ctx);
         self.show_diagnostic_preview(ctx, paint);
         self.safe_canvas.show(ctx, paint, self.view == View::Device);
+        let touch_reading = self
+            .state
+            .as_ref()
+            .filter(|s| self.online && !s.sample_stale)
+            .map(|s| (s.instance.as_str(), &s.reading));
         self.touch_preview
-            .show(ctx, paint, self.view == View::Device);
+            .show(ctx, paint, self.view == View::Device, touch_reading);
         if self.view != View::Canvas {
             self.reset_placement_gesture(ctx);
         }
