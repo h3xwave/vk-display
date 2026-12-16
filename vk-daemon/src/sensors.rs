@@ -387,35 +387,177 @@ impl Basic {
 fn clean_column(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
-/// Refresh only the leading normalized counterparts, not the separately appended raw rows.
-pub(crate) fn apply_display_calibration(r: &mut Reading, sensor: &Sensors) {
-    use vk_core::calibration::{self, Channel, Linear};
-    if sensor.calibration.is_empty() && r.calibration_input.is_none() {
-        return;
+const CALIBRATED_LABEL: &str = " · 校准";
+const SMOOTHED_LABEL: &str = " · 平滑";
+
+fn unmarked_source(source: &str) -> &str {
+    let source = source.strip_suffix(SMOOTHED_LABEL).unwrap_or(source);
+    source.strip_suffix(CALIBRATED_LABEL).unwrap_or(source)
+}
+
+#[derive(Debug, Default)]
+struct SmoothingPair {
+    history: crate::thermal_history::ThermalHistory,
+    temperature: Option<f64>,
+    power: Option<f64>,
+}
+
+impl SmoothingPair {
+    fn step(history: &mut Option<f64>, value: Option<f64>, new_sample: bool) -> Option<f64> {
+        *history = value.map(|value| match *history {
+            Some(previous) if new_sample => previous + (value - previous) / 3.,
+            Some(previous) => previous,
+            None => value,
+        });
+        *history
     }
-    calibration::apply(&sensor.calibration, r);
-    for (channel, group, name, value) in [
-        (Channel::CpuTemp, "CPU", "温度", r.cpu_temp.map(i32::from)),
-        (Channel::CpuWatts, "CPU", "功耗", r.cpu_watts.map(i32::from)),
-        (Channel::GpuTemp, "GPU", "温度", r.gpu_temp.map(i32::from)),
-        (Channel::GpuWatts, "GPU", "功耗", r.gpu_watts.map(i32::from)),
-    ] {
-        if let Some(row) = r
-            .sensor_rows
-            .iter_mut()
-            .find(|row| row.group == group && row.name == name)
-        {
-            const MARK: &str = " · 校准";
-            let changed = sensor
-                .calibration
-                .get(&channel)
-                .is_some_and(|&value| value != Linear::default());
-            if changed && !row.source.ends_with(MARK) {
-                row.source.push_str(MARK);
-            } else if !changed && row.source.ends_with(MARK) {
-                row.source.truncate(row.source.len() - MARK.len());
+
+    fn apply(
+        &mut self,
+        origin: Option<&ThermalOrigin>,
+        temperature: Option<i16>,
+        power: Option<u16>,
+        new_sample: bool,
+    ) -> (Option<i16>, Option<u16>) {
+        let Some(origin) = origin else {
+            *self = Self::default();
+            return (temperature, power);
+        };
+        let [temperature_changed, power_changed] = self.history.update(origin);
+        if temperature_changed || origin.temperature.is_none() {
+            self.temperature = None;
+        }
+        if power_changed || origin.power.is_none() {
+            self.power = None;
+        }
+        let temperature = if origin.temperature.is_some() {
+            Self::step(
+                &mut self.temperature,
+                temperature.map(f64::from),
+                new_sample,
+            )
+            .map(|n| n.round() as i16)
+        } else {
+            temperature
+        };
+        let power = if origin.power.is_some() {
+            Self::step(&mut self.power, power.map(f64::from), new_sample).map(|n| n.round() as u16)
+        } else {
+            power
+        };
+        (temperature, power)
+    }
+}
+
+/// Four independent EMAs, keyed by the same selected hardware channels as the extrema.
+#[derive(Debug, Default)]
+pub(crate) struct DisplaySmoothing {
+    cpu: SmoothingPair,
+    gpu: SmoothingPair,
+}
+
+impl DisplaySmoothing {
+    pub(crate) fn apply(&mut self, r: &mut Reading, sensor: &Sensors) {
+        self.transform(r, sensor, true);
+    }
+
+    pub(crate) fn refresh(&mut self, r: &mut Reading, previous: &Sensors, next: &Sensors) {
+        use vk_core::calibration::Channel;
+        if previous.smooth_display != next.smooth_display {
+            *self = Self::default();
+        } else if next.smooth_display {
+            let coefficient =
+                |s: &Sensors, channel| s.calibration.get(&channel).copied().unwrap_or_default();
+            for (channel, history) in [
+                (Channel::CpuTemp, &mut self.cpu.temperature),
+                (Channel::CpuWatts, &mut self.cpu.power),
+                (Channel::GpuTemp, &mut self.gpu.temperature),
+                (Channel::GpuWatts, &mut self.gpu.power),
+            ] {
+                if coefficient(previous, channel) != coefficient(next, channel) {
+                    *history = None;
+                }
             }
-            row.value = value.map_or_else(|| "--".into(), |n| n.to_string());
+        }
+        // Editing a setting redraws the current valid value; it is not another hardware sample.
+        self.transform(r, next, false);
+    }
+
+    /// Calibrate before smoothing, then update only the leading normalized rows.
+    fn transform(&mut self, r: &mut Reading, sensor: &Sensors, new_sample: bool) {
+        use vk_core::calibration::{self, Channel, Linear};
+        if !sensor.smooth_display && sensor.calibration.is_empty() && r.calibration_input.is_none()
+        {
+            return;
+        }
+        calibration::apply(&sensor.calibration, r);
+        if sensor.smooth_display {
+            calibration::preserve_source(r);
+            (r.cpu_temp, r.cpu_watts) =
+                self.cpu
+                    .apply(r.cpu_origin.as_ref(), r.cpu_temp, r.cpu_watts, new_sample);
+            (r.gpu_temp, r.gpu_watts) =
+                self.gpu
+                    .apply(r.gpu_origin.as_ref(), r.gpu_temp, r.gpu_watts, new_sample);
+        }
+        let identified = |origin: Option<&ThermalOrigin>, temperature| {
+            sensor.smooth_display
+                && origin.is_some_and(|o| {
+                    if temperature {
+                        o.temperature.is_some()
+                    } else {
+                        o.power.is_some()
+                    }
+                })
+        };
+        for (channel, group, name, value, smoothed) in [
+            (
+                Channel::CpuTemp,
+                "CPU",
+                "温度",
+                r.cpu_temp.map(i32::from),
+                identified(r.cpu_origin.as_ref(), true),
+            ),
+            (
+                Channel::CpuWatts,
+                "CPU",
+                "功耗",
+                r.cpu_watts.map(i32::from),
+                identified(r.cpu_origin.as_ref(), false),
+            ),
+            (
+                Channel::GpuTemp,
+                "GPU",
+                "温度",
+                r.gpu_temp.map(i32::from),
+                identified(r.gpu_origin.as_ref(), true),
+            ),
+            (
+                Channel::GpuWatts,
+                "GPU",
+                "功耗",
+                r.gpu_watts.map(i32::from),
+                identified(r.gpu_origin.as_ref(), false),
+            ),
+        ] {
+            if let Some(row) = r
+                .sensor_rows
+                .iter_mut()
+                .find(|row| row.group == group && row.name == name)
+            {
+                row.source.truncate(unmarked_source(&row.source).len());
+                if sensor
+                    .calibration
+                    .get(&channel)
+                    .is_some_and(|&value| value != Linear::default())
+                {
+                    row.source.push_str(CALIBRATED_LABEL);
+                }
+                if smoothed {
+                    row.source.push_str(SMOOTHED_LABEL);
+                }
+                row.value = value.map_or_else(|| "--".into(), |n| n.to_string());
+            }
         }
     }
 }
@@ -504,7 +646,7 @@ fn calibrated_demo_sample_and_normalized_rows_share_the_same_values() {
         ..Sensors::default()
     };
     let mut reading = Basic::new(true).sample_for(&sensor, false, Instant::now());
-    apply_display_calibration(&mut reading, &sensor);
+    DisplaySmoothing::default().apply(&mut reading, &sensor);
     assert_eq!(reading.for_status().cpu_temp, Some(25));
     assert_eq!(reading.for_status().gpu_watts, Some(0));
     let cpu = reading
@@ -520,6 +662,218 @@ fn calibrated_demo_sample_and_normalized_rows_share_the_same_values() {
         .find(|row| row.group == "GPU" && row.name == "功耗")
         .unwrap();
     assert_eq!(gpu.value, "0");
+}
+
+#[cfg(test)]
+#[test]
+fn display_smoothing_tracks_each_channel_and_keeps_raw_rows() {
+    use vk_core::{
+        calibration::{Channel, Linear},
+        monitor::{AlertTemperatures, HwinfoAlertSample, SensorRow},
+    };
+    let mut sensor = Sensors {
+        smooth_display: true,
+        ..Sensors::default()
+    };
+    sensor.calibration.insert(
+        Channel::CpuTemp,
+        Linear::from_coefficients(1., -3.).unwrap(),
+    );
+    let reading = |cpu_temp, cpu_watts, gpu_temp, gpu_watts| {
+        let mut sample = Reading {
+            cpu_temp,
+            cpu_watts: Some(cpu_watts),
+            gpu_temp: Some(gpu_temp),
+            gpu_watts: Some(gpu_watts),
+            cpu_origin: Some(
+                ThermalOrigin::new(ThermalProvider::Hwinfo, "cpu")
+                    .with_channels(Some(ThermalChannel::Fixed), Some(ThermalChannel::Fixed)),
+            ),
+            gpu_origin: Some(
+                ThermalOrigin::new(ThermalProvider::Hwinfo, "gpu")
+                    .with_channels(Some(ThermalChannel::Fixed), Some(ThermalChannel::Fixed)),
+            ),
+            hwinfo_alert: Some(HwinfoAlertSample {
+                epoch_secs: 10,
+                age_secs: 0,
+                cpu_temp_id: Some((1, 2)),
+                gpu_temp_id: Some((3, 4)),
+            }),
+            ..Reading::default()
+        };
+        sample.sensor_rows.push(SensorRow {
+            source: "原始读数".into(),
+            group: "CPU".into(),
+            name: "温度".into(),
+            value: sample
+                .cpu_temp
+                .map_or_else(|| "--".into(), |v| v.to_string()),
+            unit: "°C".into(),
+        });
+        finish_rows(&mut sample, "测试", "HWiNFO", "HWiNFO");
+        sample
+    };
+    let mut smoother = DisplaySmoothing::default();
+    let mut first = reading(Some(45), 60, 60, 90);
+    smoother.apply(&mut first, &sensor);
+    assert_eq!(first.cpu_temp, Some(42));
+    let mut jump = reading(Some(75), 120, 90, 150);
+    smoother.apply(&mut jump, &sensor);
+    assert_eq!(
+        (jump.cpu_temp, jump.cpu_watts, jump.gpu_temp, jump.gpu_watts),
+        (Some(52), Some(80), Some(70), Some(110))
+    );
+    let displayed = jump.for_status();
+    assert_eq!(displayed.cpu_temp, Some(52));
+    assert_eq!(
+        displayed.alert_raw_temperatures,
+        Some(AlertTemperatures {
+            cpu: Some(75),
+            gpu: Some(90)
+        })
+    );
+    let normalized = jump
+        .sensor_rows
+        .iter()
+        .find(|r| r.group == "CPU" && r.name == "温度")
+        .unwrap();
+    assert_eq!(
+        (normalized.value.as_str(), normalized.source.as_str()),
+        ("52", "HWiNFO · 校准 · 平滑")
+    );
+    let original = jump.sensor_rows.last().unwrap();
+    assert_eq!(
+        (original.value.as_str(), original.source.as_str()),
+        ("75", "原始读数")
+    );
+    let mut missing = reading(None, 150, 90, 0);
+    smoother.apply(&mut missing, &sensor);
+    assert_eq!(missing.cpu_temp, None);
+    assert_eq!(missing.cpu_watts, Some(103));
+    assert_eq!(missing.alert_raw_temperatures.unwrap().cpu, None);
+    let mut restored = reading(Some(105), 150, 90, 0);
+    smoother.apply(&mut restored, &sensor);
+    assert_eq!(restored.cpu_temp, Some(102));
+    assert_eq!(restored.cpu_watts, Some(119));
+    assert!(restored.gpu_watts.unwrap() > 0);
+
+    let mut fallback = reading(Some(75), 30, 30, 0);
+    for row in &mut fallback.sensor_rows {
+        if row.group == "CPU" && row.source == "HWiNFO" {
+            row.source = "LibreHardwareMonitor".into();
+        }
+    }
+    fallback.hwinfo_alert.as_mut().unwrap().cpu_temp_id = None;
+    fallback.cpu_origin = Some(
+        ThermalOrigin::new(ThermalProvider::Lhm, "cpu")
+            .with_channels(Some(ThermalChannel::Fixed), Some(ThermalChannel::Fixed)),
+    );
+    smoother.apply(&mut fallback, &sensor);
+    assert_eq!(
+        (fallback.cpu_temp, fallback.cpu_watts),
+        (Some(72), Some(30))
+    );
+    assert_eq!(
+        fallback.gpu_temp,
+        Some(64),
+        "the other provider did not change"
+    );
+
+    let mut changed_sensor = reading(Some(75), 30, 90, 0);
+    changed_sensor.hwinfo_alert.as_mut().unwrap().gpu_temp_id = Some((7, 8));
+    changed_sensor.gpu_origin.as_mut().unwrap().temperature = Some(ThermalChannel::Hwinfo {
+        sensor: 7,
+        reading: 8,
+        kind: "gpu-temperature",
+    });
+    smoother.apply(&mut changed_sensor, &sensor);
+    assert_eq!(changed_sensor.gpu_temp, Some(90));
+}
+
+#[cfg(test)]
+#[test]
+fn display_smoothing_does_not_blend_hardware_or_sensor_variants() {
+    use vk_core::calibration::{Channel, Linear};
+    let mut sensor = Sensors {
+        smooth_display: true,
+        ..Sensors::default()
+    };
+    let mut smoother = DisplaySmoothing::default();
+    let sample = |provider, uuid: &str, temperature, power, t, w| Reading {
+        gpu_name: "same GPU model".into(),
+        gpu_origin: Some(
+            ThermalOrigin::new(provider, uuid).with_channels(Some(temperature), Some(power)),
+        ),
+        gpu_temp: Some(t),
+        gpu_watts: Some(w),
+        ..Reading::default()
+    };
+    let lhm = |id: &str, kind| ThermalChannel::Lhm {
+        sensor_id: id.into(),
+        kind,
+    };
+    let t = lhm("/temperature/0", "core");
+    let board = lhm("/power/0", "board");
+    let package = lhm("/power/0", "package");
+    let lhm_sample = |temperature, power, measured_t, measured_w| {
+        sample(
+            ThermalProvider::Lhm,
+            "lhm-gpu",
+            temperature,
+            power,
+            measured_t,
+            measured_w,
+        )
+    };
+    let mut a = lhm_sample(t.clone(), board.clone(), 40, 150);
+    smoother.apply(&mut a, &sensor);
+    let mut b = lhm_sample(t.clone(), board, 70, 180);
+    smoother.apply(&mut b, &sensor);
+    assert_eq!((b.gpu_temp, b.gpu_watts), (Some(50), Some(160)));
+    let mut c = lhm_sample(t, package.clone(), 80, 60);
+    smoother.apply(&mut c, &sensor);
+    assert_eq!((c.gpu_temp, c.gpu_watts), (Some(60), Some(60)));
+
+    let mut d = lhm_sample(lhm("/temperature/1", "core-hotspot"), package, 77, 90);
+    smoother.apply(&mut d, &sensor);
+    assert_eq!((d.gpu_temp, d.gpu_watts), (Some(77), Some(70)));
+
+    let old = sensor.clone();
+    sensor
+        .calibration
+        .insert(Channel::GpuTemp, Linear::from_coefficients(1., 5.).unwrap());
+    smoother.refresh(&mut d, &old, &sensor);
+    assert_eq!(
+        (d.gpu_temp, d.gpu_watts),
+        (Some(82), Some(70)),
+        "recalibration is not another power sample"
+    );
+
+    let nvml = |uuid, t, w| {
+        sample(
+            ThermalProvider::Nvml,
+            uuid,
+            ThermalChannel::Fixed,
+            ThermalChannel::Fixed,
+            t,
+            w,
+        )
+    };
+    let mut previous = nvml("UUID-A", 60, 110);
+    smoother.apply(&mut previous, &sensor);
+    let mut continued = nvml("UUID-A", 90, 170);
+    smoother.apply(&mut continued, &sensor);
+    assert_eq!(
+        (continued.gpu_temp, continued.gpu_watts),
+        (Some(75), Some(130))
+    );
+    let mut switched = nvml("UUID-B", 90, 190);
+    assert_eq!(switched.gpu_name, previous.gpu_name);
+    smoother.apply(&mut switched, &sensor);
+    assert_eq!(
+        (switched.gpu_temp, switched.gpu_watts),
+        (Some(95), Some(190))
+    );
 }
 
 #[cfg(test)]

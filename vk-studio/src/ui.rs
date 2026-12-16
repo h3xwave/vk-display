@@ -1470,7 +1470,7 @@ impl App {
             }
         });
         ui.add_space(12.);
-        calibration::settings(ui, &mut self.draft.sensor.calibration);
+        calibration::settings(ui, &mut self.draft.sensor);
         ui.add_space(8.);
         ui.label(RichText::new("实时传感器读数").strong());
         ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");

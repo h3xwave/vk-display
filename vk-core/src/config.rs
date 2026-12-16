@@ -386,6 +386,8 @@ pub struct Sensors {
     pub nvml_gpu_uuid: String,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub calibration: crate::calibration::Calibrations,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smooth_display: bool,
 }
 impl Sensors {
     /// Provider and device settings, independent of polling and display transforms.
@@ -422,6 +424,7 @@ impl Default for Sensors {
             adlx_gpu_id: None,
             nvml_gpu_uuid: String::new(),
             calibration: Default::default(),
+            smooth_display: false,
         }
     }
 }

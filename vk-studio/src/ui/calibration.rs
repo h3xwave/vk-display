@@ -1,8 +1,17 @@
 use eframe::egui;
-use vk_core::calibration::{Calibrations, Channel, Linear};
+use vk_core::{
+    calibration::{Calibrations, Channel, Linear},
+    config::Sensors,
+};
 
-pub(super) fn settings(ui: &mut egui::Ui, values: &mut Calibrations) {
-    egui::CollapsingHeader::new("传感器校准").show(ui, |ui| controls(ui, values));
+const SMOOTH_LABEL: &str = "平滑显示 CPU/GPU 温度与功耗";
+
+pub(super) fn settings(ui: &mut egui::Ui, sensors: &mut Sensors) {
+    ui.checkbox(&mut sensors.smooth_display, SMOOTH_LABEL);
+    ui.small(
+        "先校准再平滑，每个新读数取三分之一、上次平滑值取三分之二。缺测显示 --，原始温度告警不变。",
+    );
+    egui::CollapsingHeader::new("传感器校准").show(ui, |ui| controls(ui, &mut sensors.calibration));
 }
 
 fn controls(ui: &mut egui::Ui, values: &mut Calibrations) {
@@ -51,6 +60,63 @@ fn control(value: &mut f64) -> egui::DragValue<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoothing_control_toggles_only_the_display_option() {
+        let ctx = egui::Context::default();
+        let mut sensors = Sensors::default();
+        let original = sensors.clone();
+        let frame = |sensors: &mut Sensors, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600., 340.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| settings(ui, sensors));
+                },
+            )
+        };
+        frame(&mut sensors, vec![]);
+        let pos = frame(&mut sensors, vec![])
+            .shapes
+            .into_iter()
+            .find_map(|shape| match shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == SMOOTH_LABEL => {
+                    Some(text.pos + text.galley.size() / 2.)
+                }
+                _ => None,
+            })
+            .expect("smoothing option is visible");
+        for expected in [true, false] {
+            for pressed in [true, false] {
+                frame(
+                    &mut sensors,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(
+                sensors,
+                Sensors {
+                    smooth_display: expected,
+                    ..original.clone()
+                }
+            );
+            assert!(sensors.same_acquisition(&original));
+        }
+    }
 
     #[test]
     fn widget_edits_and_resets_only_the_selected_channel() {

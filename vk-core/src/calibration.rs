@@ -128,6 +128,18 @@ pub fn calibrated_values(settings: &Calibrations, reading: &Reading) -> Input {
         .corrected(settings)
 }
 
+/// Keep raw sensor values for the same sample and the safety alert behind a later display transform.
+pub fn preserve_source(reading: &mut Reading) {
+    let raw = reading
+        .calibration_input
+        .unwrap_or_else(|| Input::capture(reading));
+    reading.calibration_input = Some(raw);
+    reading.alert_raw_temperatures = reading.hwinfo_alert.is_some().then_some(AlertTemperatures {
+        cpu: raw.cpu_temp,
+        gpu: raw.gpu_temp,
+    });
+}
+
 /// Recompute from the original reading even after coefficients change mid-sample.
 pub fn apply(settings: &Calibrations, reading: &mut Reading) {
     let calibrated = settings
@@ -168,6 +180,11 @@ mod tests {
         let mut config = Config::default();
         let old = config.to_toml().unwrap();
         assert!(!old.contains("calibration"));
+        assert!(!old.contains("smooth_display"));
+        let legacy: Config = toml::from_str(&old).unwrap();
+        assert!(!legacy.sensor.smooth_display);
+        config.sensor.smooth_display = true;
+        assert!(config.sensor.same_acquisition(&legacy.sensor));
         assert!(
             toml::from_str::<Config>(&old)
                 .unwrap()

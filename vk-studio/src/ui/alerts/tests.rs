@@ -40,7 +40,7 @@ fn rules(seconds: u16) -> AlertSettings {
 }
 
 #[test]
-fn active_temperature_alert_survives_power_and_temperature_calibration_edits() {
+fn active_temperature_alert_survives_calibration_edits_and_smoothing() {
     use vk_core::{
         calibration::{self, Channel as CalibrationChannel, Linear},
         config::SensorSource,
@@ -84,9 +84,18 @@ fn active_temperature_alert_survives_power_and_temperature_calibration_edits() {
     assert!(alerts.active(Cpu, &cfg));
     assert!(alerts.active(Gpu, &cfg));
 
-    let mut source = temp.clone();
+    let mut smoothed = temp.clone();
+    smoothed.config.sensor.smooth_display = true;
+    smoothed.reading.cpu_temp = Some(51);
+    smoothed.reading.gpu_temp = Some(55);
+    alerts.observe(Some(&temp), &smoothed, &cfg, None);
+    assert_eq!(alerts.elapsed(Cpu), elapsed);
+    assert!(alerts.active(Cpu, &cfg));
+    assert!(alerts.active(Gpu, &cfg));
+
+    let mut source = smoothed.clone();
     source.config.sensor.source = SensorSource::Basic;
-    alerts.observe(Some(&temp), &source, &cfg, None);
+    alerts.observe(Some(&smoothed), &source, &cfg, None);
     assert!(!alerts.active(Cpu, &cfg));
     assert_eq!(alerts.elapsed(Cpu), None);
 }

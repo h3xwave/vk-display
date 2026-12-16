@@ -2,7 +2,7 @@
 use crate::desktop::is_fullscreen;
 use crate::{
     sensor_extrema::RunExtrema,
-    sensors::{Basic, HealthSampler},
+    sensors::{Basic, DisplaySmoothing, HealthSampler},
     sink::Sink,
 };
 use interprocess::local_socket::prelude::*;
@@ -71,6 +71,7 @@ struct SamplingPlan {
     last_sample: Option<Instant>,
     stale: bool,
     run_extrema: RunExtrema,
+    display_smoothing: DisplaySmoothing,
 }
 impl SamplingPlan {
     fn new(cfg: &Config) -> Self {
@@ -82,6 +83,7 @@ impl SamplingPlan {
             last_sample: None,
             stale: false,
             run_extrema: RunExtrema::default(),
+            display_smoothing: DisplaySmoothing::default(),
         }
     }
     fn music_card(cfg: &Config) -> bool {
@@ -93,12 +95,14 @@ impl SamplingPlan {
         let music = Self::music_card(cfg);
         let acquisition_changed = !self.sensors.same_acquisition(&cfg.sensor);
         let schedule_changed = acquisition_changed || self.music != music;
-        if self.sensors.calibration != cfg.sensor.calibration
-            && !acquisition_changed
-            && self.last_sample.is_some()
-            && !self.stale
-        {
-            crate::sensors::apply_display_calibration(current, &cfg.sensor);
+        let display_changed = self.sensors.calibration != cfg.sensor.calibration
+            || self.sensors.smooth_display != cfg.sensor.smooth_display;
+        if acquisition_changed {
+            self.display_smoothing = DisplaySmoothing::default();
+        }
+        if display_changed && !acquisition_changed && self.last_sample.is_some() && !self.stale {
+            self.display_smoothing
+                .refresh(current, &self.sensors, &cfg.sensor);
         }
         if self.sensors != cfg.sensor {
             self.run_extrema.config_changed(&self.sensors, &cfg.sensor);
@@ -166,6 +170,7 @@ impl SamplingPlan {
             return false;
         }
         self.stale = true;
+        self.display_smoothing = DisplaySmoothing::default();
         self.epoch = self.epoch.wrapping_add(1);
         // Keep the independent media and clock sources alive. Raw pages and
         // trend histories belong to the expired sample and must disappear.
@@ -196,7 +201,7 @@ impl SamplingPlan {
         self.last_sample = Some(started);
         self.stale = false;
         self.run_extrema.observe(&next, &cfg.sensor);
-        crate::sensors::apply_display_calibration(&mut next, &cfg.sensor);
+        self.display_smoothing.apply(&mut next, &cfg.sensor);
         next.clock = current.clock;
         next.clock_date = current.clock_date;
         // Instrument shapes can change without changing the underlying network stream.
@@ -1449,6 +1454,126 @@ mod tests {
         assert_eq!(
             new.status_reading(&unknown).run_sensor_extrema,
             Some(Default::default())
+        );
+    }
+
+    #[test]
+    fn smoothing_uses_the_visible_pipeline_and_resets_without_rescheduling() {
+        use std::path::Path;
+        use vk_core::{
+            calibration::{Channel, Linear},
+            config::{Card, SensorSource},
+            monitor::{
+                HwinfoAlertSample, SensorBound, ThermalChannel, ThermalOrigin, ThermalProvider,
+            },
+        };
+        let mut cfg = Config {
+            cards: vec![Card::metric(Metric::Cpu)],
+            ..Config::default()
+        };
+        let now = Instant::now();
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut live = Reading::default();
+        let sample = |cpu, gpu| Reading {
+            cpu_temp: Some(cpu),
+            gpu_temp: Some(gpu),
+            cpu_origin: Some(
+                ThermalOrigin::new(ThermalProvider::Hwinfo, "cpu-sample")
+                    .with_channels(Some(ThermalChannel::Fixed), None),
+            ),
+            gpu_origin: Some(
+                ThermalOrigin::new(ThermalProvider::Hwinfo, "gpu-sample")
+                    .with_channels(Some(ThermalChannel::Fixed), None),
+            ),
+            disk_read_bps: Some(8192.),
+            hwinfo_alert: Some(HwinfoAlertSample {
+                epoch_secs: 12,
+                age_secs: 0,
+                cpu_temp_id: Some((1, 2)),
+                gpu_temp_id: Some((1, 3)),
+            }),
+            ..Reading::default()
+        };
+        let epoch = plan.epoch;
+        plan.apply(epoch, sample(42, 60), &mut live, &cfg, now, now);
+        let expected_due = now + Duration::from_secs(1);
+        let mut due = expected_due;
+        cfg.sensor.smooth_display = true;
+        assert!(!plan.sync_and_reschedule(&cfg, &mut live, &mut due, now));
+        assert_eq!(plan.last_sample, Some(now));
+
+        let next = now + Duration::from_secs(1);
+        plan.apply(epoch, sample(90, 75), &mut live, &cfg, next, next);
+        assert_eq!(live.for_status().cpu_temp, Some(58));
+        assert_eq!(live.for_status().gpu_temp, Some(65));
+        assert_eq!(
+            plan.status_reading(&live)
+                .run_sensor_extrema
+                .unwrap()
+                .cpu_temp,
+            Some(SensorBound { min: 42, max: 90 }),
+            "extrema observe the calibrated values before smoothing"
+        );
+        assert_eq!(
+            live.for_status().alert_raw_temperatures.unwrap().cpu,
+            Some(90)
+        );
+        let mut renderer = Renderer::new();
+        let smoothed = renderer.render(&cfg, &live, Path::new("."), 0).to_vec();
+        assert_eq!(
+            smoothed,
+            renderer.render(&cfg, &sample(58, 65), Path::new("."), 0)
+        );
+        assert_ne!(
+            smoothed,
+            renderer.render(&cfg, &sample(90, 75), Path::new("."), 0)
+        );
+
+        cfg.sensor
+            .calibration
+            .insert(Channel::CpuTemp, Linear::from_coefficients(2., 0.).unwrap());
+        assert!(!plan.sync_and_reschedule(&cfg, &mut live, &mut due, next));
+        assert_eq!(
+            live.cpu_temp,
+            Some(180),
+            "recalibration reads the last raw sample"
+        );
+        assert_eq!(live.alert_raw_temperatures.unwrap().cpu, Some(90));
+        cfg.sensor.calibration.clear();
+        cfg.sensor.smooth_display = false;
+        assert!(!plan.sync_and_reschedule(&cfg, &mut live, &mut due, next));
+        assert_eq!(live.cpu_temp, Some(90));
+        assert_eq!(live.gpu_temp, Some(75));
+        assert_eq!(live.alert_raw_temperatures, None);
+        assert_eq!(live.disk_read_bps, Some(8192.));
+        assert_eq!(plan.epoch, epoch);
+        assert_eq!(due, expected_due);
+
+        cfg.sensor.smooth_display = true;
+        assert!(!plan.sync_and_reschedule(&cfg, &mut live, &mut due, next));
+        cfg.sensor.source = SensorSource::Basic;
+        let switched = next + Duration::from_millis(150);
+        assert!(plan.sync_and_reschedule(&cfg, &mut live, &mut due, switched));
+        assert_eq!(live.cpu_temp, None);
+        assert_eq!(due, switched);
+        assert!(!plan.apply(epoch, sample(99, 99), &mut live, &cfg, next, switched));
+        plan.apply(
+            plan.epoch,
+            sample(20, 40),
+            &mut live,
+            &cfg,
+            switched,
+            switched,
+        );
+        assert_eq!(live.cpu_temp, Some(20), "source changes clear history");
+        let stale = switched + plan.timeout();
+        assert!(plan.expire(stale, &mut live));
+        assert_eq!(live.cpu_temp, None);
+        plan.apply(plan.epoch, sample(35, 50), &mut live, &cfg, stale, stale);
+        assert_eq!(
+            live.cpu_temp,
+            Some(35),
+            "expired data must not affect restart"
         );
     }
 

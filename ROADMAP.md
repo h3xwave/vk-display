@@ -1,8 +1,8 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 09:43 UTC。当前主线：[`master` 的 `6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 09:50 UTC。当前主线：[`master` 的 `6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
 
-下一项：传感器校准 [集成候选 `19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 尚未合入。VK03M 只读取证在它之后独立复验，不能替代手工真机验收。
+下一项：传感器校准 [集成候选 `19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 尚未合入。之后是 [VK03M 只读取证候选 `ba3b008`](https://github.com/h3xwave/vk-display/commit/ba3b008920b21cdf420222d75ee2537ff123c9df81fecc8c0303836bbf8f4679)：功能与代码双审通过，[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49767302129) 尚在运行；传感器历史在这两个候选之后，不代替手工真机验收。
 
 ## 当前任务
 
@@ -21,7 +21,9 @@
 | P1：本地静态 PNG 图片组件（本地样例已回归，待按最新主线重放及验证；尚未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：其余图层操作、SVG/GIF/MP4 素材组件、字体/图标、模板与状态切图 | — | — | 未开始 |
 | P1：传感器校准（[集成候选 `19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6)；CPU/GPU 温度与功耗仅校准显示值，[该版本 CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 待完成，尚未合入） | GPT‑6.3 Astra | persistent | 进行中 |
-| P1：外部数据入口、组合指标/峰值、采样平滑和副屏阈值告警 | — | — | 未开始 |
+| P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启，候选待组合双审和 CI） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警；候选待组合双审和 CI） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：外部数据入口、组合指标和副屏阈值告警 | — | — | 未开始 |
 | P2：原生 HID 触控、校准、全局手势、擦屏锁与组件详情 | — | — | 未开始 |
 | P2：多页画布、按应用切页、轮播、锁屏/睡眠与夜间显示 | — | — | 未开始 |
 | P3：系统事件横幅、受控快捷动作、分应用混音和 WASAPI 频谱 | — | — | 未开始 |

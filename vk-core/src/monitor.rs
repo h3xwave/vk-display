@@ -193,7 +193,7 @@ pub struct Reading {
     pub fans: Vec<FanReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwinfo_alert: Option<HwinfoAlertSample>,
-    /// When displayed temperatures were corrected, the safety alerts still use these raw readings.
+    /// Display calibration or smoothing must not change the basis of safety alerts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert_raw_temperatures: Option<AlertTemperatures>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,7 +202,7 @@ pub struct Reading {
     pub cpu_origin: Option<ThermalOrigin>,
     #[serde(skip)]
     pub gpu_origin: Option<ThermalOrigin>,
-    /// Private baseline for reapplying new display coefficients to the current sample.
+    /// Private baseline for reapplying display-only transforms to the current sample.
     #[serde(skip)]
     pub calibration_input: Option<crate::calibration::Input>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
