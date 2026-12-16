@@ -1,6 +1,7 @@
 mod alerts;
 mod background;
 mod calibration;
+mod canvas_pages;
 mod canvas_stage;
 mod diagnostic_export;
 mod dual_fan;

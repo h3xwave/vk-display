@@ -1,8 +1,8 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 10:05 UTC。当前主线：[`master` 的 `73d3220`](https://github.com/h3xwave/vk-display/commit/73d3220f9eb123bac364a0b2439a04bade672586f134661280b7c8d9fffc2423)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 10:08 UTC。当前主线：[`master` 的 `b224e0a`](https://github.com/h3xwave/vk-display/commit/b224e0ae3b66a90e2698c7f0f1caa69fdd86ab6858e762d169d1a4d38e83ea6e)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
 
-合入顺序：传感器校准、VK03M 只读取证及传感器显示历史已合入。极值与平滑的精确 [组合 CI](https://github.com/h3xwave/vk-display/actions/runs/49768678212) 已通过。[PNG 候选 `b224e0a`](https://github.com/h3xwave/vk-display/commit/b224e0ae3b66a90e2698c7f0f1caa69fdd86ab6858e762d169d1a4d38e83ea6e) 已通过独立双审，等待[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052)，未合入。文本卡组合以该 PNG 提交为前置；即使提前运行 CI，也须等 PNG 合入，并对精确文本组合通过双审与原生 CI，才能合入。
+合入顺序：传感器校准、VK03M 只读取证、传感器显示历史及本地静态 PNG 已合入。PNG 的独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052) 已通过。[文本卡组合 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5) 已通过双审，等待[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755)。手动画布页组合以该精确文本提交为前置；即使提前启动 CI，仍须等文本合入、并对精确画布页组合通过双审与原生 CI，才能合入。
 
 ## 当前任务
 
@@ -18,8 +18,8 @@
 | P0：VK03M 点亮、方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | 未确认 | 未确认 | 已完成 |
 | P1：[单文件主题包](evidence/VK_THEME_PACKAGE.md)（[修订 `4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49763799495) 已通过，已合入 `master`；保留壁纸通道和位深） | GPT‑6.3 Astra | persistent | 已完成 |
-| P1：[本地静态 PNG 图片组件](evidence/PNG_COMPONENT.md)（缩放、不透明度、核对实例与配置版本后同路径重导；主题不附带组件原图或路径。精确候选已双审，原生 CI 进行中，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
-| P1：自定义文本卡（绑定现有实时指标，未知和缺测显示 --，不执行公式；独立实现已双审，组合待审和原生 CI，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：[本地静态 PNG 图片组件](evidence/PNG_COMPONENT.md)（缩放、不透明度、核对实例与配置版本后同路径重导；主题不附带组件原图或路径。精确版本已双审及原生 CI，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
+| P1：自定义文本卡（绑定现有实时指标，未知和缺测显示 --，不执行公式；精确组合已双审、[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755) 进行中，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：数值阈值驱动切图和动画倍速 | — | — | 未开始 |
 | P1：其余图层操作、SVG/GIF/MP4 素材组件、字体/图标 | — | — | 未开始 |
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
@@ -27,7 +27,8 @@
 | P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：外部数据入口、组合指标和副屏阈值告警 | — | — | 未开始 |
 | P2：原生 HID 触控、校准、全局手势、擦屏锁与组件详情 | — | — | 未开始 |
-| P2：多页画布、按应用切页、轮播、锁屏/睡眠与夜间显示 | — | — | 未开始 |
+| P2：手动画布页（用已有预设命名另存及切换；不改采样、画面方向和设备设置；重启恢复已保存画面，不持久化同画面的页名；组合待审和原生 CI，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P2：按应用切页、自动轮播、锁屏/睡眠与夜间显示 | — | — | 未开始 |
 | P3：系统事件横幅、受控快捷动作、分应用混音和 WASAPI 频谱 | — | — | 未开始 |
 | P3：高速动态推流、色彩/Gamma 校准与像素偏移 | — | — | 未开始 |
 
@@ -38,7 +39,7 @@
 | 优先级 | 依赖和验收 |
 |---|---|
 | P0 · 稳定基础 | 先保证现有模拟链路可复验；帧耗时区分实际渲染、实际编码、无样本和黑帧，不能把不同帧相加。布局和离线手势以回归测试验收。硬件验收单独固定构建、机型和驱动，记录点亮、方向、恢复及数据准确性。 |
-| P1 · 监控与素材 | 在现有稳定的数据和配置接口上添加。覆盖缺值、真实零值、旧配置、重复名称、导入导出和回退；素材缺失不能损坏配置，保存不能阻塞界面。PNG 组件未合入，不列为支持格式。 |
+| P1 · 监控与素材 | 在现有稳定的数据和配置接口上添加。覆盖缺值、真实零值、旧配置、重复名称、导入导出和回退；素材缺失不能损坏配置，保存不能阻塞界面。当前素材仅支持本地静态 PNG，不含 SVG/GIF/MP4 或状态驱动切图。 |
 | P2 · 真机交互与场景 | 先确认实体触控报告和坐标边界，再启用真实输入、手势或场景替换。验收包括不抢主屏焦点、合法操作只发生一次，以及断线、误触与锁定时都能安全退出。 |
 | P3 · 自动化与性能增强 | 等可控的输入和推流可观测后，再做系统事件、混音/频谱与突发帧率。用同一台架比较延迟、带宽和资源，再决定是否默认打开。 |
 

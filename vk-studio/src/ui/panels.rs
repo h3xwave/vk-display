@@ -393,20 +393,13 @@ impl App {
                             u.selectable_value(&mut self.zoom, zoom, zoom.label());
                         }
                     });
+                if !self.clean {
+                    self.canvas_pages(u, &reference);
+                }
                 self.local_banner_button(u, paint);
-                let name = self
-                    .draft
-                    .presets
-                    .iter()
-                    .chain(reference.iter())
-                    .find(|p| {
-                        p.cards == self.draft.cards
-                            && p.visual.as_ref().is_none_or(|v| {
-                                v.background == self.draft.background
-                                    && v.flip == self.draft.display.flip
-                            })
-                    })
-                    .map_or("当前工作布局", |p| p.name.as_str());
+                let name =
+                    canvas_pages::current(&self.draft, &reference, self.selected_theme.as_deref())
+                        .map_or("当前工作布局", |p| p.name.as_str());
                 let width = u.available_width();
                 u.allocate_ui_with_layout(
                     egui::vec2(width, 28.),
@@ -491,32 +484,18 @@ impl App {
         ui.horizontal_wrapped(|u| {
             u.label(eyebrow("点击缩略图预览示例画面，确认后再应用。", paint));
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                u.menu_button("将当前画布存为新预设", |u| {
-                    u.add(
-                        egui::TextEdit::singleline(&mut self.name)
-                            .hint_text("输入主题名称")
-                            .desired_width(168.),
-                    );
-                    let name = self.name.trim();
-                    let valid = !name.is_empty()
-                        && name.len() <= 80
-                        && !name.chars().any(char::is_control)
-                        && !Preset::reference_themes().iter().any(|p| p.name == name)
-                        && !self.draft.presets.iter().any(|p| p.name == name)
-                        && self.draft.presets.len() < 12;
-                    if u.add_enabled(valid, egui::Button::new("保存主题"))
-                        .clicked()
-                    {
-                        self.draft
-                            .presets
-                            .push(Preset::capture(name.to_owned(), &self.draft));
-                        self.selected_theme = Some(name.to_owned());
-                        self.name.clear();
-                        self.search.clear();
-                        self.theme_filter = 0;
-                        u.close();
-                    }
-                });
+                egui::Popup::menu(&u.button("将当前画布存为新预设"))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|u| {
+                        if self.save_canvas_snapshot(
+                            u,
+                            &Preset::reference_themes(),
+                            "输入主题名称",
+                            "保存主题",
+                        ) {
+                            u.close();
+                        }
+                    });
             });
         });
         ui.menu_button("主题文件…", |u| {
