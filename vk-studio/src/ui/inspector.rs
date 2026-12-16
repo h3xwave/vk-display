@@ -105,7 +105,12 @@ impl App {
             ui.label(eyebrow("图层已锁定；在图层选项中解锁后可编辑。", paint));
             return;
         }
-        self.instrument_panel(ui, paint);
+        let picture = self.draft.cards[self.active].metric == Metric::Image;
+        if picture {
+            self.image_card_controls(ui, paint);
+        } else {
+            self.instrument_panel(ui, paint);
+        }
         if self.draft.cards[self.active].metric == Metric::Music {
             self.music_transport(ui, paint);
         }
@@ -149,54 +154,56 @@ impl App {
                 });
         });
         ui.add_space(2.);
-        ui.horizontal(|u| {
-            title(u, "配色与视觉", paint);
-            u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                let c = &mut self.draft.cards[self.active];
-                let custom = c.border.is_some()
-                    || c.progress.is_some()
-                    || c.highlight.is_some()
-                    || c.instrument
-                        .as_ref()
-                        .is_some_and(|i| i.tick_color.is_some());
-                if u.add_enabled(custom, egui::Button::new("恢复默认"))
-                    .clicked()
-                {
-                    c.border = None;
-                    c.progress = None;
-                    c.highlight = None;
-                    if let Some(instrument) = &mut c.instrument {
-                        instrument.tick_color = None;
+        if !picture {
+            ui.horizontal(|u| {
+                title(u, "配色与视觉", paint);
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    let c = &mut self.draft.cards[self.active];
+                    let custom = c.border.is_some()
+                        || c.progress.is_some()
+                        || c.highlight.is_some()
+                        || c.instrument
+                            .as_ref()
+                            .is_some_and(|i| i.tick_color.is_some());
+                    if u.add_enabled(custom, egui::Button::new("恢复默认"))
+                        .clicked()
+                    {
+                        c.border = None;
+                        c.progress = None;
+                        c.highlight = None;
+                        if let Some(instrument) = &mut c.instrument {
+                            instrument.tick_color = None;
+                        }
                     }
-                }
+                });
             });
-        });
-        section(ui, paint, |u| {
-            let c = &mut self.draft.cards[self.active];
-            if let Some(i) = &mut c.instrument {
-                if radial(i.shape) {
-                    color_row(u, paint, "表盘刻度", &mut i.tick_color, c.accent);
+            section(ui, paint, |u| {
+                let c = &mut self.draft.cards[self.active];
+                if let Some(i) = &mut c.instrument {
+                    if radial(i.shape) {
+                        color_row(u, paint, "表盘刻度", &mut i.tick_color, c.accent);
+                        settings_rule(u, paint);
+                    }
+                    let progress_label = if radial(i.shape) {
+                        "进度弧线"
+                    } else {
+                        "进度颜色"
+                    };
+                    color_row(u, paint, progress_label, &mut c.progress, c.accent);
+                    settings_rule(u, paint);
+                    color_row(u, paint, "中心数值", &mut c.highlight, [242, 246, 253, 255]);
                     settings_rule(u, paint);
                 }
-                let progress_label = if radial(i.shape) {
-                    "进度弧线"
-                } else {
-                    "进度颜色"
-                };
-                color_row(u, paint, progress_label, &mut c.progress, c.accent);
-                settings_rule(u, paint);
-                color_row(u, paint, "中心数值", &mut c.highlight, [242, 246, 253, 255]);
-                settings_rule(u, paint);
-            }
-            color_row(u, paint, "边框", &mut c.border, c.accent);
-            if c.instrument.is_none() {
-                settings_rule(u, paint);
-                color_row(u, paint, "进度条", &mut c.progress, c.accent);
-                settings_rule(u, paint);
-                color_row(u, paint, "数值高亮", &mut c.highlight, [242, 246, 253, 255]);
-            }
-        });
-        ui.add_space(2.);
+                color_row(u, paint, "边框", &mut c.border, c.accent);
+                if c.instrument.is_none() {
+                    settings_rule(u, paint);
+                    color_row(u, paint, "进度条", &mut c.progress, c.accent);
+                    settings_rule(u, paint);
+                    color_row(u, paint, "数值高亮", &mut c.highlight, [242, 246, 253, 255]);
+                }
+            });
+            ui.add_space(2.);
+        }
         title(ui, "组件操作", paint);
         section(ui, paint, |u| {
             let n = self.draft.cards.len();
@@ -245,7 +252,7 @@ impl App {
             });
         });
         let legacy = self.draft.cards[self.active].instrument.is_none();
-        if legacy {
+        if legacy && !picture {
             egui::CollapsingHeader::new("更多样式与显示选项").show(ui, |ui| {
                 section(ui, paint, |u| {
                     use vk_core::config::CardStyle;
@@ -415,7 +422,7 @@ impl App {
                     .width(112.)
                     .selected_text(card.metric.label())
                     .show_ui(u, |u| {
-                        for m in Metric::ALL {
+                        for m in Metric::ALL.into_iter().filter(|m| *m != Metric::Image) {
                             u.selectable_value(&mut card.metric, m, m.label());
                         }
                     });
@@ -914,6 +921,7 @@ fn metric_info(metric: Metric) -> (&'static str, &'static str) {
         Metric::Clock => ("时间", "显示本机时间，可在显示选项里隐藏日期和星期。"),
         Metric::Fan => ("硬件监控", "读取当前可用风扇遥测，不控制硬件。"),
         Metric::SystemPower => ("硬件监控", "显示可用的系统功耗读数。"),
+        Metric::Image => ("自定义素材", "显示本地 PNG，可调缩放与不透明度。"),
     }
 }
 fn rgba_hex(rgba: [u8; 4]) -> String {
@@ -1000,7 +1008,7 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
                 line(x, 2., x, 6.);
             }
         }
-        Metric::Disk => super::canvas_stage::component_icon(p, c, m, color),
+        Metric::Disk | Metric::Image => super::canvas_stage::component_icon(p, c, m, color),
         Metric::Network => {
             line(-5., 7., -5., -6.);
             line(-5., -6., -8., -3.);

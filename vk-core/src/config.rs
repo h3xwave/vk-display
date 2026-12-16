@@ -21,9 +21,10 @@ pub enum Metric {
     Disk,
     Music,
     Clock,
+    Image,
 }
 impl Metric {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Fan,
         Self::Cpu,
         Self::Gpu,
@@ -33,6 +34,7 @@ impl Metric {
         Self::SystemPower,
         Self::Clock,
         Self::Music,
+        Self::Image,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -45,6 +47,7 @@ impl Metric {
             Self::Disk => "磁盘容量",
             Self::Music => "正在播放",
             Self::Clock => "数字时钟",
+            Self::Image => "PNG 图片",
         }
     }
 }
@@ -274,6 +277,8 @@ pub struct Card {
     pub placement: Option<CardPlacement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_letter: Option<char>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::image_card::ImageCard>,
 }
 fn classic_style(s: &CardStyle) -> bool {
     *s == CardStyle::Classic
@@ -302,6 +307,7 @@ impl Default for Card {
             instrument: None,
             placement: None,
             disk_letter: None,
+            image: None,
         }
     }
 }
@@ -324,9 +330,11 @@ impl Card {
             Metric::Disk => [135, 215, 190, 255],
             Metric::Music => [246, 153, 204, 255],
             Metric::Clock => [123, 186, 250, 255],
+            Metric::Image => [105, 188, 193, 255],
         };
         Self {
             metric,
+            image: (metric == Metric::Image).then(crate::image_card::ImageCard::default),
             span: 1,
             accent,
             instrument: match metric {
@@ -825,6 +833,9 @@ impl Config {
                         && x.placement.is_none_or(CardPlacement::valid)
                         && x.disk_letter
                             .is_none_or(|d| x.metric == Metric::Disk && d.is_ascii_uppercase())
+                        && x.image
+                            .as_ref()
+                            .is_none_or(|image| x.metric == Metric::Image && image.valid())
                         && x.instrument.as_ref().is_none_or(|item| {
                             (item.fan_role.is_none()
                                 || (x.metric == Metric::Fan && item.fan_id.is_some()))

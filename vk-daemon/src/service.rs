@@ -730,6 +730,20 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         *h = next;
                     }
                 }
+                Request::ReloadImage {
+                    instance: req,
+                    base,
+                    card,
+                } => {
+                    // A tray preset switch may have reused this slot while Studio decoded.
+                    if req != instance || base != version.number {
+                        response = Response::err("后台或配置已变更，请重新导入图片");
+                    } else if let Some(image) = cfg.cards.get(card).and_then(|c| c.image.as_ref()) {
+                        controls_changed |= renderer.reload_image(profile_root, image);
+                    } else {
+                        response = Response::err("图片组件已变更，请重新选择");
+                    }
+                }
                 Request::Probe => {
                     // Explicit retry only; a static display may otherwise skip the next draw.
                     controls_changed |= refresh_wallpaper(&cfg, &mut renderer);

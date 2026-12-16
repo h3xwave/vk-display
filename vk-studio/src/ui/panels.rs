@@ -526,7 +526,15 @@ impl App {
                     .hint_text("本地 .vktheme 或 .json 路径")
                     .desired_width(282.),
             );
-            u.small(".vktheme 包含壁纸像素；.json 只分享布局与视觉设置。都不会覆盖已有文件。");
+            u.small(".vktheme 包含壁纸；.json 只分享布局与视觉设置。都不覆盖已有文件。");
+            if self
+                .draft
+                .cards
+                .iter()
+                .any(|card| card.metric == Metric::Image)
+            {
+                u.small("图片组件仅分享布局和参数，不包含 PNG 文件或本地路径。");
+            }
             let ready = !self.theme_io.busy() && !self.theme_path.trim().is_empty();
             u.horizontal(|u| {
                 if u.add_enabled(ready, egui::Button::new("导入")).clicked() {
@@ -936,7 +944,7 @@ enum DockChoice {
     Add(Card),
 }
 
-const DOCK_ENTRIES: [DockEntry; 13] = [
+const DOCK_ENTRIES: [DockEntry; 14] = [
     DockEntry::metric(Metric::Fan, "风扇转速"),
     DockEntry::metric(Metric::Cpu, "CPU 处理器"),
     DockEntry::metric(Metric::Gpu, "GPU 显卡"),
@@ -950,6 +958,7 @@ const DOCK_ENTRIES: [DockEntry; 13] = [
     DockEntry::instrument(Metric::Memory, InstrumentShape::Ring, "环形进度"),
     DockEntry::instrument(Metric::Network, InstrumentShape::Asymmetric, "自定义异形"),
     DockEntry::metric(Metric::Disk, "磁盘容量"),
+    DockEntry::metric(Metric::Image, "PNG 图片"),
 ];
 
 impl DockEntry {

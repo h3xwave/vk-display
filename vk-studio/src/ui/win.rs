@@ -55,8 +55,16 @@ pub fn single(monitor: bool) -> Option<Instance> {
     Some(i)
 }
 pub fn choose_image() -> Option<String> {
+    choose_with_filter("图像\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0\0")
+}
+
+pub fn choose_png() -> Option<String> {
+    choose_with_filter("PNG 图片\0*.png\0\0")
+}
+
+fn choose_with_filter(filter: &str) -> Option<String> {
     let mut name = [0u16; 2048];
-    let filters = wide("图像\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0\0");
+    let filters = wide(filter);
     let mut dlg: OPENFILENAMEW = unsafe { zeroed() };
     dlg.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     dlg.lpstrFilter = filters.as_ptr();

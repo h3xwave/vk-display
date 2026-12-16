@@ -31,6 +31,12 @@ pub struct Envelope {
 pub enum Request {
     State,
     Probe,
+    /// Re-read just the already configured image after a same-path import.
+    ReloadImage {
+        instance: String,
+        base: u64,
+        card: usize,
+    },
     SensorPage {
         offset: usize,
     },

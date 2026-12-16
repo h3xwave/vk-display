@@ -4,6 +4,7 @@ mod calibration;
 mod canvas_stage;
 mod diagnostic_export;
 mod dual_fan;
+mod image_card;
 mod inspector;
 mod panels;
 #[cfg(test)]
@@ -268,6 +269,7 @@ struct App {
     theme_io: theme_io::ThemeIo,
     diagnostic_preview: Option<diagnostic_export::Preview>,
     safe_canvas: safe_canvas::Preview,
+    image_import: image_card::Import,
     history: History,
     history_step: bool,
     active: usize,
@@ -351,6 +353,7 @@ impl App {
             theme_io: theme_io::ThemeIo::default(),
             diagnostic_preview: None,
             safe_canvas: safe_canvas::Preview::default(),
+            image_import: image_card::Import::default(),
             history: History::default(),
             history_step: false,
             active: 0,
@@ -1567,6 +1570,7 @@ impl App {
         }
         let mut before = self.draft.clone();
         self.poll_theme_file(ctx);
+        self.poll_image_import(ctx);
         let dark = match self.appearance {
             Appearance::Dark => true,
             Appearance::Light => false,
@@ -2322,7 +2326,11 @@ fn worker(
                 let save = matches!(r, Request::Save);
                 if matches!(
                     r,
-                    Request::Update { .. } | Request::Pause | Request::Resume | Request::Black
+                    Request::Update { .. }
+                        | Request::ReloadImage { .. }
+                        | Request::Pause
+                        | Request::Resume
+                        | Request::Black
                 ) {
                     frame_at = Instant::now();
                     fast_until = frame_at + Duration::from_millis(300);

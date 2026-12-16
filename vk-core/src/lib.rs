@@ -4,6 +4,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod disk_capacity;
 pub mod icons;
+pub mod image_card;
 pub mod ipc;
 pub mod monitor;
 pub mod panel;

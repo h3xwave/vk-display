@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
+import zlib
 
 p = argparse.ArgumentParser()
 p.add_argument("--bin", required=True, type=Path)
@@ -238,6 +239,45 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert not request("update", instance=original["instance"], base=original["revision"],
                            config=invalid_gradient)["ok"]
         print("live linear/radial gradient and invalid geometry rejection: PASS")
+
+        # Refresh a replaced image through the real IPC and shared framebuffer.
+        # No external image tools, file watcher, or simulated device probe.
+        def write_picture(rgb):
+            def chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+            header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+            (d / "picture.png").write_bytes(
+                b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                + chunk(b"IDAT", zlib.compress(b"\0" + bytes(rgb))) + chunk(b"IEND", b"")
+            )
+
+        red, blue = [245, 20, 7], [4, 58, 239]
+        write_picture(red)
+        image_config = json.loads(json.dumps(config))
+        image_config["display"]["flip"] = False
+        image_config["cards"] = [{"metric": "image", "image": {"path": "picture.png"},
+                                  "placement": {"x": 50, "y": 60, "width": 160, "height": 100}}]
+        original = state()
+        applied = request("update", instance=original["instance"], base=original["revision"], config=image_config)
+        assert applied["ok"]
+        wait_until(lambda: state()["frame_no"] > applied["state"]["frame_no"])
+        assert rgb(snap("png-first.bmp"), 130, 110) == red
+        # A theme change can reuse the same slot before an earlier reload arrives.
+        previous = applied["state"]
+        image_config["background"]["dim"] = 7
+        changed = request("update", instance=previous["instance"], base=previous["revision"], config=image_config)
+        assert changed["ok"]
+        current = changed["state"]
+        wait_until(lambda: state()["frame_no"] > current["frame_no"])
+        write_picture(blue)
+        stale = request("reload_image", instance=previous["instance"], base=previous["revision"], card=0)
+        assert not stale["ok"] and state()["config"]["background"]["dim"] == 7
+        assert rgb(snap("png-unchanged.bmp"), 130, 110) == red
+        refresh = request("reload_image", instance=current["instance"], base=current["revision"], card=0)
+        assert refresh["ok"] and refresh["state"]["revision"] == current["revision"]
+        wait_until(lambda: state()["frame_no"] > refresh["state"]["frame_no"])
+        assert rgb(snap("png-replaced.bmp"), 130, 110) == blue
+        print("picture card reload updates actual pixels without a config revision: PASS")
 
         # A provider change invalidates previously published GPU data before
         # the new sampling cycle starts, even if that provider is simulated.

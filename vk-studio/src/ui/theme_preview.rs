@@ -9,6 +9,9 @@ pub(super) fn prepare_sample(config: &mut Config) {
     config.presets.clear();
     config.sensor = Default::default();
     for card in &mut config.cards {
+        if let Some(image) = &mut card.image {
+            image.path.clear();
+        }
         if let Some(instrument) = &mut card.instrument
             && instrument.fan_role.is_none()
         {

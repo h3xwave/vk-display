@@ -43,6 +43,13 @@ pub(crate) fn verify_portable(p: &Preset) -> io::Result<()> {
     {
         return Err(invalid("共享主题不可引用文件路径"));
     }
+    if p.cards.iter().any(|card| {
+        card.image
+            .as_ref()
+            .is_some_and(|image| !image.path.is_empty())
+    }) {
+        return Err(invalid("共享主题不可引用组件图片路径"));
+    }
     Config {
         presets: vec![p.clone()],
         ..Config::default()
@@ -68,11 +75,24 @@ pub fn import(path: &Path) -> io::Result<Preset> {
     verify_portable(&doc.theme)?;
     Ok(doc.theme)
 }
+/// Remove local paths from either portable format. Only a package can
+/// use the returned wallpaper path to re-encode background pixels.
+pub(crate) fn strip_local_paths(theme: &mut Preset) -> String {
+    for image in theme
+        .cards
+        .iter_mut()
+        .filter_map(|card| card.image.as_mut())
+    {
+        image.path.clear();
+    }
+    theme.visual.as_mut().map_or_else(String::new, |visual| {
+        std::mem::take(&mut visual.background.path)
+    })
+}
+
 pub fn export(path: &Path, mut theme: Preset) -> io::Result<()> {
     local_theme_path(path, "json")?;
-    if let Some(v) = &mut theme.visual {
-        v.background.path.clear();
-    }
+    strip_local_paths(&mut theme);
     verify_portable(&theme)?;
     let raw =
         serde_json::to_vec_pretty(&ThemeFile { version: 1, theme }).map_err(io::Error::other)?;

@@ -37,11 +37,12 @@ pub enum Icon {
     Power,
     Clock,
     Music,
+    Image,
 }
 
 impl Icon {
     /// Display order: hardware and data, then playback commands.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Fan,
         Self::Pump,
         Self::Chip,
@@ -51,6 +52,7 @@ impl Icon {
         Self::Power,
         Self::Clock,
         Self::Music,
+        Self::Image,
         Self::Play,
         Self::Pause,
         Self::Previous,
@@ -73,6 +75,7 @@ impl Icon {
             Self::Power => "power",
             Self::Clock => "clock",
             Self::Music => "music",
+            Self::Image => "image",
         }
     }
 
@@ -93,6 +96,7 @@ impl Icon {
             Self::Power => "电源",
             Self::Clock => "时钟",
             Self::Music => "音乐",
+            Self::Image => "图片",
         }
     }
 
@@ -110,6 +114,7 @@ impl Icon {
             Metric::Disk => Self::Disk,
             Metric::Music => Self::Music,
             Metric::Clock => Self::Clock,
+            Metric::Image => Self::Image,
         }
     }
 

@@ -134,6 +134,11 @@ pub(super) fn build(icon: Icon) -> Path {
                 ],
             );
         }
+        Icon::Image => {
+            rounded_rect(p, [3.6, 5.1, 20.4, 18.9], 1.8);
+            solid.push_circle(8.7, 9.4, 1.45);
+            line(p, &[(6.3, 15.4), (12.6, 11.7), (17.6, 15.2)]);
+        }
         Icon::Clock => {
             p.push_circle(12., 12., 8.5);
             line(p, &[(12., 6.85), (12., 12.), (15.7, 13.95)]);

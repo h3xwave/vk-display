@@ -3,7 +3,7 @@
 use crate::{
     config::Preset,
     monitor::{load_wallpaper, wallpaper_limits},
-    theme_file::{local_theme_path, verify_portable},
+    theme_file::{local_theme_path, strip_local_paths, verify_portable},
 };
 use image::{ImageEncoder, ImageFormat, ImageReader, codecs::png::PngEncoder};
 use std::{
@@ -28,9 +28,7 @@ pub fn is_package(path: &Path) -> bool {
 
 pub fn export(path: &Path, root: &Path, mut theme: Preset) -> io::Result<()> {
     local_theme_path(path, "vktheme")?;
-    let wallpaper = theme.visual.as_mut().map_or_else(String::new, |visual| {
-        std::mem::take(&mut visual.background.path)
-    });
+    let wallpaper = strip_local_paths(&mut theme);
     verify_portable(&theme)?;
     let json = serde_json::to_vec(&theme).map_err(io::Error::other)?;
     if json.len() > MAX_LAYOUT {

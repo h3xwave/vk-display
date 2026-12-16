@@ -182,6 +182,12 @@ pub(super) fn component_icon(painter: &Painter, c: egui::Pos2, metric: Metric, i
         )
     };
     match metric {
+        Metric::Image => {
+            box_at(-7., -5., 7., 5., 1.);
+            painter.circle_filled(point(-3., -2.), 1.25, ink);
+            line(-5., 3., 0., -1.);
+            line(0., -1., 5., 3.);
+        }
         Metric::Fan => {
             painter.circle_stroke(c, 6.3, s);
             for i in 0..4 {

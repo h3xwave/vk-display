@@ -395,6 +395,7 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
             )
         }
         Metric::SystemPower => (optional(r.system_watts, " W"), "整机功耗".into(), None),
+        Metric::Image => (String::new(), String::new(), None),
         Metric::Cpu => (
             optional(r.cpu_pct, "%"),
             format!("{}  |  {}", r.cpu_name, stats(r.cpu_temp, r.cpu_watts)),
@@ -525,7 +526,7 @@ fn chart_history(card: &crate::config::Card, tile: Tile) -> Option<ChartHistory>
 /// Compare formatted card data instead of provider diagnostics and hidden metrics.
 pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
     c.cards.iter().zip(tiles(c)).any(|(card, tile)| {
-        if !card.visible {
+        if !card.visible || card.metric == Metric::Image {
             return false;
         }
         let new_history = match chart_history(card, tile) {
@@ -637,6 +638,7 @@ fn dim_channel(value: u8, dim: u8) -> u8 {
 
 pub struct Renderer {
     frame: Pixmap,
+    image_cards: crate::image_card::Cache,
     wallpaper: Option<Pixmap>,
     wallpaper_source: Option<Vec<u8>>,
     cached: Option<(PathBuf, Background)>,
@@ -655,6 +657,7 @@ impl Renderer {
         let mut font = FontSystem::new();
         Self {
             frame: Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap(),
+            image_cards: Default::default(),
             wallpaper: None,
             wallpaper_source: None,
             cached: None,
@@ -672,6 +675,11 @@ impl Renderer {
     /// Refresh the current wallpaper on the next render, even when its path is unchanged.
     pub fn reload_wallpaper(&mut self) {
         self.cached = None;
+    }
+
+    /// Discard only the cached pixels for the selected file, including failed loads.
+    pub fn reload_image(&mut self, root: &Path, image: &crate::image_card::ImageCard) -> bool {
+        self.image_cards.invalidate(root, &image.path)
     }
 
     fn update_wallpaper(&mut self, background: &Background, root: &Path) {
@@ -819,8 +827,32 @@ impl Renderer {
         };
         self.txt(15, 9, 0, "VK / DISPLAY", 500, main_ink);
         self.txt(790, 9, 0, "SYSTEM MONITOR", 155, sub_ink);
+        self.image_cards.retain(
+            root,
+            c.cards
+                .iter()
+                .filter(|card| card.visible)
+                .filter_map(|card| card.image.as_ref().map(|image| image.path.as_str())),
+        );
         for (card, b) in c.cards.iter().zip(tiles(c)) {
             if !card.visible {
+                continue;
+            }
+            if card.metric == Metric::Image {
+                if !card
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| self.image_cards.paint(&mut self.frame, b, image, root))
+                {
+                    self.txt(
+                        b.x + 8,
+                        b.y + 8,
+                        0,
+                        "PNG 图片",
+                        b.w.saturating_sub(12),
+                        sub_ink,
+                    );
+                }
                 continue;
             }
             if let Some(instrument) = &card.instrument
