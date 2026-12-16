@@ -64,7 +64,10 @@ impl PlacementDrag {
         };
         // Four UI points, capped at one grid cell on a very small preview.
         let snap = self.snapped.then_some((4. / scale).min(8.).round() as u16);
-        let others = tiles.iter().enumerate().filter(|(i, _)| *i != self.index);
+        let others = tiles
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.index && self.cards[*i].visible);
         let (x, width, vertical) = axis(
             (self.initial.x, self.initial.width),
             (

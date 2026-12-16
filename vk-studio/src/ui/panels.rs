@@ -96,16 +96,33 @@ impl App {
                 None
             };
             let mut moved = None;
+            let mut layer_action = None;
             for (i, card) in self.draft.cards.iter().enumerate() {
                 let title = layer_title(card);
                 let measure = card
                     .placement
                     .as_ref()
                     .map_or_else(|| format!("{} 栏", card.span), |_| "自由".to_owned());
-                let label = format!("{title} · {measure}");
+                let status = match (card.visible, card.locked) {
+                    (true, false) => "",
+                    (false, false) => " · 隐藏",
+                    (true, true) => " · 锁定",
+                    (false, true) => " · 隐藏 · 锁定",
+                };
+                let label = format!("{title} · {measure}{status}");
+                let indicator = match (card.visible, card.locked) {
+                    (true, false) => measure.as_str(),
+                    (false, false) => "隐",
+                    (true, true) => "锁",
+                    (false, true) => "隐/锁",
+                };
                 let (area, row) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 36.),
-                    egui::Sense::click_and_drag(),
+                    if card.locked {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::click_and_drag()
+                    },
                 );
                 row.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -134,7 +151,10 @@ impl App {
                     painter.hline(
                         (area.left() + 12.)..=(area.left() + 20.),
                         area.center().y + y,
-                        egui::Stroke::new(1.0_f32, paint.muted),
+                        egui::Stroke::new(
+                            1.0_f32,
+                            if card.locked { paint.line } else { paint.muted },
+                        ),
                     );
                 }
                 let [r, g, b, _] = card.border.unwrap_or(card.accent);
@@ -161,18 +181,22 @@ impl App {
                     painter.galley(
                         egui::pos2(left, area.center().y - title.size().y / 2.),
                         title,
-                        paint.ink,
+                        if card.visible { paint.ink } else { paint.muted },
                     );
                 }
                 painter.text(
                     egui::pos2(area.right() - 8., area.center().y),
                     egui::Align2::RIGHT_CENTER,
-                    measure,
+                    indicator,
                     egui::FontId::proportional(12.),
                     paint.muted,
                 );
                 let row = row.on_hover_text(label);
-                if !block_drag && row.drag_started_by(egui::PointerButton::Primary) {
+                row.context_menu(|u| {
+                    layer_action = layer_menu(u, &self.draft.cards, i).map(|action| (i, action));
+                });
+                if !card.locked && !block_drag && row.drag_started_by(egui::PointerButton::Primary)
+                {
                     egui::DragAndDrop::set_payload(
                         ui.ctx(),
                         CardDrag {
@@ -228,6 +252,30 @@ impl App {
             {
                 self.active = to;
                 self.inspector = Inspector::Card;
+            }
+            if !self.draft.cards.is_empty() {
+                let selected = self.active.min(self.draft.cards.len() - 1);
+                if let Some(action) = ui
+                    .menu_button("图层选项", |u| {
+                        layer_menu(u, &self.draft.cards, selected)
+                    })
+                    .inner
+                    .flatten()
+                {
+                    layer_action = Some((selected, action));
+                }
+            }
+            if let Some((index, action)) = layer_action {
+                self.active = index;
+                self.inspector = Inspector::Card;
+                match action {
+                    LayerAction::Visibility => self.draft.cards[index].visible ^= true,
+                    LayerAction::Lock => self.draft.cards[index].locked ^= true,
+                    LayerAction::Front(cards) => {
+                        self.active = cards.len() - 1;
+                        self.draft.cards = cards;
+                    }
+                }
             }
             ui.label(eyebrow("点选图层 · 拖动调整顺序", paint));
         }
@@ -972,6 +1020,44 @@ pub(super) fn canvas_dock_columns(available: f32) -> usize {
     } else {
         2
     }
+}
+
+enum LayerAction {
+    Visibility,
+    Lock,
+    Front(Vec<Card>),
+}
+
+fn layer_menu(ui: &mut egui::Ui, cards: &[Card], index: usize) -> Option<LayerAction> {
+    let card = &cards[index];
+    let label = if card.visible {
+        "隐藏图层"
+    } else {
+        "显示图层"
+    };
+    let lock_label = if card.locked {
+        "解锁图层"
+    } else {
+        "锁定图层"
+    };
+    let front = reordered(cards, index, cards.len() - 1);
+    let action = if ui.button(label).clicked() {
+        Some(LayerAction::Visibility)
+    } else if ui.button(lock_label).clicked() {
+        Some(LayerAction::Lock)
+    } else if ui
+        .add_enabled(front.is_some(), egui::Button::new("置顶"))
+        .on_disabled_hover_text("图层已锁定、已在最上层，或移动后会超过四行")
+        .clicked()
+    {
+        front.map(LayerAction::Front)
+    } else {
+        None
+    };
+    if action.is_some() {
+        ui.close();
+    }
+    action
 }
 
 fn layer_title(card: &Card) -> String {
