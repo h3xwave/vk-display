@@ -494,6 +494,34 @@ impl Default for Sensors {
         }
     }
 }
+/// Per-display output correction; not part of a portable theme.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DisplayColor {
+    pub contrast_pct: u8,
+    pub gamma_pct: u8,
+}
+impl DisplayColor {
+    pub const CONTRAST: std::ops::RangeInclusive<u8> = 50..=150;
+    pub const GAMMA: std::ops::RangeInclusive<u8> = 50..=200;
+
+    pub const fn is_identity(&self) -> bool {
+        self.contrast_pct == 100 && self.gamma_pct == 100
+    }
+
+    fn valid(&self) -> bool {
+        Self::CONTRAST.contains(&self.contrast_pct) && Self::GAMMA.contains(&self.gamma_pct)
+    }
+}
+impl Default for DisplayColor {
+    fn default() -> Self {
+        Self {
+            contrast_pct: 100,
+            gamma_pct: 100,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Display {
@@ -503,6 +531,8 @@ pub struct Display {
     pub clear_on_exit: bool,
     #[serde(skip_serializing_if = "disabled")]
     pub grid_snap: bool,
+    #[serde(skip_serializing_if = "DisplayColor::is_identity")]
+    pub color: DisplayColor,
 }
 impl Default for Display {
     fn default() -> Self {
@@ -512,6 +542,7 @@ impl Default for Display {
             dirty_check: true,
             clear_on_exit: true,
             grid_snap: false,
+            color: DisplayColor::default(),
         }
     }
 }
@@ -873,6 +904,9 @@ impl Background {
 impl Config {
     pub fn validate(&self) -> io::Result<()> {
         self.background.validate()?;
+        if !self.display.color.valid() {
+            return Err(invalid("输出对比度或 Gamma 超出范围"));
+        }
         if !(1..=5).contains(&self.display.fps) || !(1000..=5000).contains(&self.sensor.interval_ms)
         {
             return Err(invalid("配置数值超出范围"));
@@ -1223,6 +1257,38 @@ mod tests {
         assert!(c.validate().is_ok());
         assert!(c.to_toml().is_err());
     }
+    #[test]
+    fn display_color_is_optional_validated_and_not_inherited_from_themes() {
+        let mut config: Config = toml::from_str("[display]\nfps = 4\nflip = true\n").unwrap();
+        assert!(config.display.color.is_identity());
+        assert!(!config.to_toml().unwrap().contains("[display.color]"));
+        config.display.color = DisplayColor {
+            contrast_pct: 125,
+            gamma_pct: 145,
+        };
+        let saved = config.to_toml().unwrap();
+        assert!(saved.contains("[display.color]"));
+        assert_eq!(toml::from_str::<Config>(&saved).unwrap(), config);
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+        let mut target = Config::default();
+        Preset::capture("Shared".into(), &config).apply(&mut target);
+        assert!(target.display.color.is_identity());
+        assert!(target.display.flip);
+        target.display.color = config.display.color;
+        Preset::capture("Neutral".into(), &Config::default()).apply(&mut target);
+        assert_eq!(target.display.color, config.display.color);
+        assert!(!target.display.flip);
+
+        for (contrast_pct, gamma_pct) in [(49, 100), (151, 100), (100, 49), (100, 201)] {
+            config.display.color = DisplayColor {
+                contrast_pct,
+                gamma_pct,
+            };
+            assert!(config.to_toml().is_err());
+        }
+    }
+
     #[test]
     fn layer_flags_preserve_legacy_defaults_and_preset_roundtrip() {
         let old: Preset = toml::from_str("name = 'old'\n[[cards]]\nmetric = 'gpu'\n").unwrap();

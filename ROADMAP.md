@@ -1,8 +1,8 @@
 # vk-display 路线图与交付状态
 
-状态快照：2026-12-16 10:14 UTC。当前主线：[`master` 的 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
+状态快照：2026-12-16 10:20 UTC。当前主线：[`master` 的 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec)。该快照区分已合入和候选版本；自动检查不代替 Windows 主机与 VK03M 实屏验收。
 
-合入顺序：传感器校准、VK03M 只读取证、传感器显示历史及本地静态 PNG 已合入。PNG 的独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052) 已通过。[文本卡 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5) 双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755) 已通过并合入。[手动画布页候选 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 的功能及代码审查均通过，[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49772069097) 尚在运行，未合入。温度变色和可选慢呼吸仅在该精确页面版本合入后，按各自审查和组合验证门槛合入。
+合入顺序：传感器校准、VK03M 只读取证、传感器显示历史及本地静态 PNG 已合入。PNG 的独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49769694052) 已通过。[文本卡 `ede7cdc`](https://github.com/h3xwave/vk-display/commit/ede7cdc3d805cf1eec9d127b47972190a00ce95d46a884b43e18fe154af6e8d5) 双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755) 已通过并合入。[手动画布页 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 已过双审与[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49772069097)，已合入。温度卡变色与慢呼吸[组合 `2f541b6`](https://github.com/h3xwave/vk-display/commit/2f541b6fe93c426527d551df2cd0b2fe64cebe9b5a14b8ff2fb97b5239e92626) 已过双审，[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49773069163) 待完成，尚未合入；输出校色基于该组合，独立复验后再合。
 
 ## 当前任务
 
@@ -25,14 +25,15 @@
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警） | GPT‑6.3 Astra | persistent | 已完成 |
-| P1：CPU/GPU 温度阈值变色（默认关闭、只读显示温度；缺测或降温恢复原配色，不改系统告警和采样。待整合双审及 CI） | GPT‑6.3 Astra | persistent | 进行中 |
-| P1：温度卡可选慢呼吸（达到阈值才平滑变色，每四秒一周期；缺测、降温、隐藏或关闭时不安排动画帧。独立切片，待整合双审及 CI） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：CPU/GPU 温度阈值变色（默认关闭、只读显示温度；缺测或降温恢复原配色，不改系统告警和采样；组合双审已过，等待 CI 和合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：温度卡可选慢呼吸（达到阈值才平滑变色，每四秒一周期；缺测、降温、隐藏或关闭时不安排动画帧。组合双审已过，等待 CI 和合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：外部数据入口和组合指标 | — | — | 未开始 |
 | P2：原生 HID 触控、校准、全局手势、擦屏锁与组件详情 | — | — | 未开始 |
-| P2：手动画布页（用已有预设命名另存及切换；不改采样、画面方向和设备设置；重启恢复已保存画面，不持久化同画面的页名；[精确候选 `7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 双审通过，等待原生 CI，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P2：手动画布页（用已有预设命名另存及切换；不改采样、画面方向和设备设置；重启恢复已保存画面，不持久化同画面的页名；[`7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) 双审和原生 CI 通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P2：按应用切页、自动轮播、锁屏/睡眠与夜间显示 | — | — | 未开始 |
 | P3：系统事件横幅、受控快捷动作、分应用混音和 WASAPI 频谱 | — | — | 未开始 |
-| P3：高速动态推流、色彩/Gamma 校准与像素偏移 | — | — | 未开始 |
+| P3：推流前对比度／Gamma（默认原色；软件输出和实时／模拟预览同口径。基于温度卡组合，独立复验与 CI 后再合；未合入） | GPT‑6.3 Astra | persistent | 进行中 |
+| P3：高速动态推流与像素偏移 | — | — | 未开始 |
 
 “已完成”用于已落地的流程、已通过准入且合入的功能，或有正式结果的实测。正在复审或等待 CI 的候选仍是“进行中”；被退回的版本不得合入。未派开发时标“—”，没有可确认的模型或 effort 时标“未确认”。 模型与 effort 按当前交付或复审配置记录，不追溯改写未确认的历史执行配置。
 
@@ -63,6 +64,7 @@
 | 2026-12-16 | Studio 图层显隐、锁定和置顶；隐藏图层保留布局位置。 | [`c8f21f3`](https://github.com/h3xwave/vk-display/commit/c8f21f3be7fc9da5b13bcbc0c24536cbe1fdeb6c52986fc0895d142b0ded83e9) | 双审及 [集成 CI](https://github.com/h3xwave/vk-display/actions/runs/49759081242) 已过，包含磁盘卡、渐变和离线触控回归；未验实体屏。 |
 | 2026-12-16 | Studio 单文件主题：画布及静态壁纸可分享，兼容旧 JSON；同名不覆盖，保存壁纸不占界面线程，保留壁纸通道与位深。 | [`4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989) · [PR #2](https://github.com/h3xwave/vk-display/pull/2) | 双审及 [Linux/Windows 独立 CI](https://github.com/h3xwave/vk-display/actions/runs/49763799495) 通过，已合入。未包含 SVG、自定义字体或实体屏验证。 |
 | 2026-12-16 | Studio「设备与自检」保留 FPS，分别显示后台渲染和 USB 编码的帧号与微秒，不额外轮询。 | [`6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c) | 双审、设备页回归及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49764707891) 已过；仅软件与模拟验证，实体 USB 传输及 VK03M 待实测。 |
+| 2026-12-16 | Studio 手动画布页：命名另存和切换布局与背景，不改采样、画面方向和设备设置。 | [`7005197`](https://github.com/h3xwave/vk-display/commit/70051974b0ce63b9bf943403c948a4b86277091db7ae4ba2e80bf465e3b856ec) | 功能、代码双审和 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49772069097) 通过；未验实体 VK03M。 |
 
 ## 可复验范围
 

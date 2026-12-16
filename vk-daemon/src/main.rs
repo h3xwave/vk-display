@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![deny(unsafe_op_in_unsafe_fn)]
+mod output_color;
 #[cfg(any(windows, test))]
 mod preset_menu;
 mod sensor_extrema;

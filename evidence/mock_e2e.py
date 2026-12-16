@@ -224,6 +224,31 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert rgb(line_frame, 959, 0) == gradient_colors[0]
 
         original = state()
+        colored_config = json.loads(json.dumps(config))
+        colored_config["display"]["color"] = {"contrast_pct": 75, "gamma_pct": 150}
+        assert request("update", instance=original["instance"], base=original["revision"],
+                       config=colored_config)["ok"]
+        wait_until(lambda: state()["frame_no"] > original["frame_no"])
+        corrected = snap("output-color.bmp")
+        assert rgb(corrected, 0, 0) == [199, 155, 105]
+        assert rgb(corrected, 959, 0) == [85, 115, 167]
+        assert state()["config"]["display"]["color"] == colored_config["display"]["color"]
+
+        # A 75% contrast curve lifts ordinary source black; explicit blackout must bypass it.
+        black = request("black")["state"]
+        wait_until(lambda: state()["frame_no"] > black["frame_no"])
+        assert not any(snap("output-color-black.bmp"))
+        assert state()["black"]
+        black = state()
+        assert request("update", instance=black["instance"], base=black["revision"], config=config)["ok"]
+        resumed = request("resume")["state"]
+        wait_until(lambda: state()["frame_no"] > resumed["frame_no"])
+        neutral = snap("output-color-reset.bmp")
+        assert rgb(neutral, 0, 0) == gradient_colors[1]
+        assert rgb(neutral, 959, 0) == gradient_colors[0]
+        print("output color adjusts shared mock RGB, preserves orientation and bypasses blackout: PASS")
+
+        original = state()
         round_config = json.loads(json.dumps(config))
         round_config["background"]["gradient"] = radial
         assert request("update", instance=original["instance"], base=original["revision"],

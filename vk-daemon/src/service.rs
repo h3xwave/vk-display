@@ -375,6 +375,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     #[cfg(windows)]
     let mut media_due = Instant::now();
     let mut renderer = Renderer::new();
+    let mut output_color = crate::output_color::OutputColor::default();
     let mut frame = vec![0; RGBA_BYTES];
     let mut previous = vec![0; RGBA_BYTES];
     let mut frame_no = 0;
@@ -613,7 +614,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     motion.temperature.then_some(now),
                 );
                 let elapsed_us = started.elapsed().as_micros() as u64;
-                frame.copy_from_slice(pixels);
+                // One output buffer for the real USB path and shared (including mock) previews.
+                output_color.copy_frame(cfg.display.color, pixels, &mut frame);
                 Some(elapsed_us)
             };
             let changed = frame_no == 0 || frame != previous;

@@ -1295,6 +1295,28 @@ impl App {
         }
         ui.label(RichText::new("推流与传感器配置").strong());
         paint.group(14).corner_radius(9).show(ui, |ui| {
+            ui.collapsing("输出色彩校准", |u| {
+                let color = &mut self.draft.display.color;
+                u.horizontal_wrapped(|u| {
+                    use vk_core::config::DisplayColor;
+                    u.add(
+                        egui::Slider::new(&mut color.contrast_pct, DisplayColor::CONTRAST)
+                            .text("对比度")
+                            .suffix("%"),
+                    );
+                    u.add(
+                        egui::Slider::new(&mut color.gamma_pct, DisplayColor::GAMMA)
+                            .text("Gamma")
+                            .suffix("%"),
+                    );
+                    if u.add_enabled(!color.is_identity(), egui::Button::new("重置色彩"))
+                        .clicked()
+                    {
+                        *color = DisplayColor::default();
+                    }
+                });
+                u.small("100% 为原色；Gamma 高于 100% 提亮暗部。只影响副屏输出和实时／模拟预览，不改主题、清黑或 Windows 色彩。");
+            });
             ui.horizontal_wrapped(|u| {
                 u.add(egui::Slider::new(&mut self.draft.display.fps, 1..=5).text("静态 FPS"));
                 u.checkbox(&mut self.draft.display.dirty_check, "跳过相同帧");

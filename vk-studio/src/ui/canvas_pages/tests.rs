@@ -1,5 +1,8 @@
 use super::*;
-use vk_core::{config::Display, monitor::Renderer};
+use vk_core::{
+    config::{Display, DisplayColor},
+    monitor::Renderer,
+};
 
 struct Editor {
     app: App,
@@ -154,6 +157,10 @@ fn saved_canvas_picker_uses_real_ui_update_render_and_reload_without_touching_ot
             dirty_check: false,
             clear_on_exit: false,
             grid_snap: true,
+            color: DisplayColor {
+                contrast_pct: 82,
+                gamma_pct: 148,
+            },
         },
         ..Default::default()
     };
@@ -165,6 +172,7 @@ fn saved_canvas_picker_uses_real_ui_update_render_and_reload_without_touching_ot
     config.cards = vec![Card::metric(Metric::Memory)];
     config.background.solid = Some([95, 40, 56]);
     config.display.flip = false;
+    config.display.color = DisplayColor::default();
     config
         .presets
         .insert(0, Preset::capture("红色内存".into(), &config));

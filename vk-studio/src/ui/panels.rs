@@ -1401,6 +1401,92 @@ mod status_tests {
     }
 
     #[test]
+    fn device_output_color_controls_reach_the_regular_config_update_and_reset() {
+        use vk_core::config::DisplayColor;
+        let (jobs, requests) = mpsc::sync_channel(8);
+        let (_, replies) = mpsc::sync_channel(4);
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut app = App::new(jobs, replies, Default::default(), PathBuf::new(), None);
+        let mut state = super::super::tests::state("color-fixture", 4);
+        state.mock = true;
+        state.config.display.color = DisplayColor {
+            contrast_pct: 110,
+            gamma_pct: 125,
+        };
+        app.apply_status(state);
+        app.view = View::Device;
+        // Allow the two controls to be edited during an ordinary in-flight draft.
+        app.inflight = true;
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400., 1500.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let view = draw(&mut app, vec![]);
+        draw(
+            &mut app,
+            click(find_painted_label(&view, "输出色彩校准").center()),
+        );
+        let open = draw(&mut app, vec![]);
+        find_painted_label(&open, "对比度");
+        find_painted_label(&open, "Gamma");
+        let type_value = |app: &mut App, old: &str, value: &str| {
+            let view = draw(app, vec![]);
+            draw(app, click(find_painted_label(&view, old).center()));
+            draw(app, vec![egui::Event::Text(value.to_owned())]);
+            draw(
+                app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        };
+        type_value(&mut app, "110%", "120");
+        type_value(&mut app, "125%", "145");
+        let color = DisplayColor {
+            contrast_pct: 120,
+            gamma_pct: 145,
+        };
+        assert_eq!(app.draft.display.color, color);
+        app.inflight = false;
+        app.pending_since = Some(Instant::now() - Duration::from_millis(100));
+        let view = draw(&mut app, vec![]);
+        let (instance, base, config) = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|job| match job {
+                Job::DraftUpdate(Request::Update {
+                    instance,
+                    base,
+                    config,
+                }) => Some((instance, base, config)),
+                _ => None,
+            })
+            .expect("normal config request");
+        assert_eq!((instance.as_str(), base), ("color-fixture", 4));
+        assert_eq!(config.display.color, color);
+        let mut expected = app.state.as_ref().unwrap().config.clone();
+        expected.display.color = color;
+        assert_eq!(*config, expected);
+        draw(
+            &mut app,
+            click(find_painted_label(&view, "重置色彩").center()),
+        );
+        assert!(app.draft.display.color.is_identity());
+    }
+
+    #[test]
     fn component_dock_exposes_all_actions_and_routes_each_click_to_the_draft_only() {
         use vk_core::config::Metric;
         for width in [430., 720.] {
