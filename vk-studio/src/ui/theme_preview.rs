@@ -84,6 +84,7 @@ struct Trial {
     preset: Preset,
     before: Config,
     base: DraftBase,
+    same_as_draft: bool,
     blocked: Option<&'static str>,
     frame: Frame,
 }
@@ -189,9 +190,8 @@ impl App {
     pub(super) fn open_theme_preview(&mut self, preset: &Preset) {
         let mut sample = self.draft.clone();
         preset.apply(&mut sample);
-        let blocked = if sample == self.draft {
-            Some("当前草稿已使用此主题。")
-        } else if sample.to_toml().is_err() {
+        let same_as_draft = sample == self.draft;
+        let blocked = if !same_as_draft && sample.to_toml().is_err() {
             Some("应用后配置无效或过大，请先检查草稿或删减预设。")
         } else {
             None
@@ -203,6 +203,7 @@ impl App {
             preset: preset.clone(),
             before: self.draft.clone(),
             base: DraftBase::from_state(self.state.as_ref()),
+            same_as_draft,
             blocked,
             frame: Frame::Queued(Box::new(sample)),
         });
@@ -222,14 +223,25 @@ impl App {
         let outdated = index.is_none()
             || self.draft != trial.before
             || trial.base != DraftBase::from_state(self.state.as_ref());
+        let foreground_presented = self
+            .state
+            .as_ref()
+            .and_then(|s| s.page_rotation)
+            .is_some_and(|status| status.foreground_presented);
         let blocked = if outdated {
             Some("草稿或后台配置已变化，请关闭后重新预览。")
         } else if !self.online || self.state.is_none() {
             Some("离线预览 · 连接后台后才能应用。")
         } else if self.draft_conflicted() || self.draft_error.is_some() {
             Some("请先关闭预览，处理草稿冲突或应用错误。")
-        } else if self.inflight || self.pending_since.is_some() || self.save_next {
+        } else if self.inflight
+            || self.draft_base.is_some()
+            || self.pending_since.is_some()
+            || self.save_next
+        {
             Some("等待上一笔草稿更新完成。")
+        } else if trial.same_as_draft && !foreground_presented {
+            Some("当前草稿已使用此主题。")
         } else {
             trial.blocked
         };
@@ -290,6 +302,8 @@ impl App {
                 ));
                 if let Some(reason) = blocked {
                     u.colored_label(paint.warning, reason);
+                } else if trial.same_as_draft {
+                    u.label("返回此工作画布并暂缓自动切页，不修改或保存草稿。");
                 } else {
                     let scope = if trial.preset.visual.is_some() {
                         "替换卡片、背景和方向"
@@ -338,9 +352,19 @@ impl App {
             self.open_theme_preview(preset);
             ctx.request_repaint();
         } else if apply {
-            trial.preset.apply(&mut self.draft);
+            let name = trial.preset.name.clone();
+            if trial.same_as_draft {
+                // This is a runtime action on the current version, not a
+                // draft change. It must not leave an intent on the next edit.
+                if !self.set_page_rotation_hold(true) {
+                    return;
+                }
+            } else {
+                trial.preset.apply(&mut self.draft);
+                self.pending_manual_preset = true;
+            }
             self.active = 0;
-            self.selected_theme = Some(trial.preset.name.clone());
+            self.selected_theme = Some(name);
             self.view = View::Canvas;
             self.theme_preview.close();
         }
@@ -356,8 +380,18 @@ mod tests {
     const COMPACT: [f32; 2] = [467., 360.];
 
     fn studio() -> (App, egui::Context, mpsc::Receiver<Job>) {
+        let (app, ctx, jobs, _) = studio_with_mock();
+        (app, ctx, jobs)
+    }
+
+    fn studio_with_mock() -> (
+        App,
+        egui::Context,
+        mpsc::Receiver<Job>,
+        mpsc::SyncSender<Output>,
+    ) {
         let (tx, jobs) = mpsc::sync_channel(3);
-        let (_, read) = mpsc::sync_channel(1);
+        let (reply, read) = mpsc::sync_channel(2);
         let path = std::env::temp_dir()
             .join(vk_core::config::random_id().unwrap())
             .join("studio.toml");
@@ -376,7 +410,7 @@ mod tests {
             ctx.set_fonts(defs);
         }
         Paint::from(true, 0).apply(&ctx, true);
-        (app, ctx, jobs)
+        (app, ctx, jobs, reply)
     }
 
     fn draw(
@@ -677,6 +711,7 @@ mod tests {
             instance,
             base,
             config,
+            manual_preset: false,
         }) = jobs.try_recv().unwrap()
         else {
             panic!("expected a normal revision-checked draft update");
@@ -691,6 +726,161 @@ mod tests {
         app.step_history(false);
         assert_eq!(app.draft, original);
         assert!(!app.history.available(false) && app.history.available(true));
+    }
+
+    #[test]
+    fn same_theme_uses_versioned_runtime_hold_and_never_marks_the_next_edit() {
+        use vk_core::{app_pages::AppPageRule, ipc::PageRotationStatus};
+        for accepted in [true, false] {
+            let (mut app, ctx, jobs, replies) = studio_with_mock();
+            let mut st = state("theme-same", 8);
+            let saved = Preset::capture("Same Workbench".into(), &st.config);
+            let mut matched = st.config.clone();
+            matched.background.solid = Some([17, 31, 48]);
+            st.config.presets = vec![saved.clone(), Preset::capture("App View".into(), &matched)];
+            st.config.app_pages.enabled = true;
+            st.config.app_pages.rules = vec![AppPageRule {
+                executable: "Player.exe".into(),
+                page: "App View".into(),
+            }];
+            st.app_pages_ready = Some(true);
+            st.page_rotation = Some(PageRotationStatus {
+                held: false,
+                ready: false,
+                foreground_presented: false,
+            });
+            app.apply_status(st.clone());
+            app.search = saved.name;
+            click(&mut app, &ctx, DESKTOP, "预览主题");
+            wait_ready(&mut app, &ctx, DESKTOP);
+
+            // A previous Canvas texture/label does not prove current output.
+            app.preview_page = Some("Previous Canvas Frame".into());
+            click(&mut app, &ctx, DESKTOP, "应用到草稿");
+            assert!(app.theme_preview.is_open());
+            assert!(jobs.try_recv().is_err());
+            app.preview_page = None;
+
+            let status = |st| Output::Status {
+                requested: Instant::now(),
+                state: Box::new(st),
+                stream: 0,
+                frame_timing: None,
+            };
+            st.page_rotation.as_mut().unwrap().foreground_presented = true;
+            // An external update invalidates the existing modal even when
+            // its snapshot compares equal to the presently stored config.
+            st.revision += 1;
+            replies.send(status(st.clone())).ok().unwrap();
+            click(&mut app, &ctx, DESKTOP, "应用到草稿");
+            assert!(app.theme_preview.is_open());
+            assert!(jobs.try_recv().is_err());
+            click(&mut app, &ctx, DESKTOP, "关闭预览");
+            click(&mut app, &ctx, DESKTOP, "预览主题");
+            wait_ready(&mut app, &ctx, DESKTOP);
+            click(&mut app, &ctx, DESKTOP, "应用到草稿");
+            assert_eq!(app.view, View::Canvas);
+            let commands: Vec<_> = jobs
+                .try_iter()
+                .filter(|j| !matches!(j, Job::WakePreview))
+                .collect();
+            assert!(
+                matches!(commands.as_slice(), [Job::Request(Request::HoldPageRotation {
+                instance, base: 9, hold: true,
+            })] if instance == "theme-same")
+            );
+            assert!(!app.history.available(false));
+            assert!(!app.history.available(true));
+            assert_eq!(app.draft, st.config);
+            assert!(app.draft_base.is_none() && app.pending_since.is_none());
+            assert!(!app.pending_manual_preset && !app.inflight && !app.save_next);
+            assert!(!app.path.parent().unwrap().exists());
+
+            if accepted {
+                let status = st.page_rotation.as_mut().unwrap();
+                status.held = true;
+                status.foreground_presented = false;
+                replies
+                    .send(Output::Ack(Box::new(st.clone())))
+                    .ok()
+                    .unwrap();
+            } else {
+                st.revision += 1;
+                replies
+                    .send(Output::Bad("后台或配置已变更，请重新确认轮播".into()))
+                    .ok()
+                    .unwrap();
+                replies.send(status(st.clone())).ok().unwrap();
+            }
+            draw(&mut app, &ctx, DESKTOP, vec![]);
+            assert_eq!(app.state.as_ref().unwrap().revision, st.revision);
+            assert_eq!(app.error.is_none(), accepted);
+            assert!(jobs.try_recv().is_err());
+
+            // Click the real ordinary device setting next; Hold is not an
+            // Update and must not leak an intent after either reply.
+            click(&mut app, &ctx, DESKTOP, "网格吸附");
+            app.pending_since = Some(Instant::now() - Duration::from_millis(70));
+            app.poll(&ctx);
+            let Ok(Job::DraftUpdate(Request::Update {
+                base,
+                config,
+                manual_preset: false,
+                ..
+            })) = jobs.try_recv()
+            else {
+                panic!("the subsequent setting must be an ordinary Update");
+            };
+            assert_eq!(base, st.revision);
+            st.config.display.grid_snap = !st.config.display.grid_snap;
+            assert_eq!(*config, st.config);
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn confirm_direction_only_theme_marks_only_its_draft_update_as_manual() {
+        let (mut app, ctx, jobs) = studio();
+        let mut st = state("theme-direction", 8);
+        st.app_pages_ready = Some(true);
+        let mut mirrored = st.config.clone();
+        mirrored.display.flip = !st.config.display.flip;
+        let preset = Preset::capture("Theme Direction Sample".into(), &mirrored);
+        st.config.presets.push(preset.clone());
+        app.apply_status(st.clone());
+        app.open_theme_preview(&preset);
+        wait_ready(&mut app, &ctx, DESKTOP);
+        assert!(jobs.try_recv().is_err());
+        click(&mut app, &ctx, DESKTOP, "应用到草稿");
+        app.pending_since = Some(Instant::now() - Duration::from_millis(70));
+        app.poll(&ctx);
+        let first = jobs.try_iter().find(|job| !matches!(job, Job::WakePreview));
+        let Some(Job::DraftUpdate(Request::Update {
+            base: 8,
+            config,
+            manual_preset: true,
+            ..
+        })) = first
+        else {
+            panic!("explicit direction-only application must override the app page");
+        };
+        assert_eq!(config.cards, st.config.cards);
+        assert_eq!(config.background, st.config.background);
+        assert_eq!(config.display.flip, mirrored.display.flip);
+        st.config = *config;
+        st.revision = 9;
+        app.apply_draft_result(Ok(Box::new(st)));
+        app.draft.display.color.gamma_pct = 120;
+        app.mark_draft_edited(Instant::now() - Duration::from_millis(70));
+        app.poll(&ctx);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::DraftUpdate(Request::Update {
+                base: 9,
+                manual_preset: false,
+                ..
+            }))
+        ));
     }
 
     #[test]

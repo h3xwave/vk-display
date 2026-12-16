@@ -21,6 +21,8 @@ mod desktop;
 mod disk_capacity;
 #[cfg(any(windows, test))]
 pub mod disk_io;
+#[cfg(windows)]
+mod foreground;
 #[cfg(any(windows, test))]
 mod lhm;
 #[cfg(windows)]

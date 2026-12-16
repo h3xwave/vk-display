@@ -105,6 +105,22 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    #[cfg(test)]
+    pub(crate) fn test_settings(keys: &[&str]) -> Self {
+        Self {
+            settings: Some(Settings {
+                path: r"C:\Panel\synthetic.json".into(),
+                keys: keys.iter().map(|key| (*key).into()).collect(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_keys(&self) -> &[String] {
+        &self.active_keys
+    }
+
     pub(crate) fn load(profile: &Path, allowed: bool) -> Self {
         if !allowed || !cfg!(windows) {
             return Self::default();

@@ -67,6 +67,23 @@ impl Version {
     }
 }
 
+/// A manual preset can return to the workbench, but only as part of an
+/// accepted update; no separate command can race its config revision.
+fn accept_config_update(
+    current: &mut Config,
+    next: Config,
+    version: &mut Version,
+    base: u64,
+    rotation: &mut Rotation,
+    manual_preset: bool,
+) -> io::Result<()> {
+    next.to_toml()?;
+    version.accept(base)?;
+    rotation.configure_after_edit(current, &next, manual_preset);
+    *current = next;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct SamplingPlan {
     sensors: Sensors,
@@ -227,6 +244,27 @@ impl SamplingPlan {
 #[cfg(not(windows))]
 fn is_fullscreen() -> bool {
     false
+}
+
+#[cfg(windows)]
+use crate::foreground::executable as foreground_executable;
+
+#[cfg(not(windows))]
+fn foreground_executable() -> Option<String> {
+    None
+}
+
+/// Uses the existing health observation; an effective output mask forbids
+/// even looking up the foreground executable for app-driven scenes.
+fn foreground_on_health_tick(
+    rotation: &mut Rotation,
+    cfg: &Config,
+    tick: bool,
+    paused: bool,
+    output_black: bool,
+    read_name: impl FnOnce() -> Option<String>,
+) -> bool {
+    tick && rotation.observe_foreground(cfg, paused || output_black, read_name)
 }
 
 #[derive(Default)]
@@ -416,7 +454,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     // Bind only after the first desktop-event drain has established the mask.
     let mut json_output_dirty = true;
     let mut sampling = SamplingPlan::new(&cfg);
-    let mut rotation = Rotation::default();
+    let app_pages_supported = cfg!(windows) && !opts.demo && !opts.boot_profile;
+    let mut rotation = Rotation::with_app_source(app_pages_supported);
     rotation.configure(&cfg);
     let mut sensor_busy = false;
     let mut previous_media_demand = None;
@@ -561,17 +600,21 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     if let Some(x) = desktop.presets.resolve(&shown, index) {
                         let mut next = cfg.clone();
                         x.apply(&mut next);
-                        match next.to_toml() {
-                            Ok(_) => {
-                                cfg = next;
-                                rotation.configure(&cfg);
+                        let base = version.number;
+                        match accept_config_update(
+                            &mut cfg,
+                            next,
+                            &mut version,
+                            base,
+                            &mut rotation,
+                            true,
+                        ) {
+                            Ok(()) => {
                                 local_json.bind_output(
-                                    &cfg,
+                                    rotation.output(&cfg),
                                     json_stopped(&cfg, &session_blank, paused, black),
                                     &mut reading,
                                 );
-                                version.number += 1;
-                                version.dirty = true;
                                 save_due = Some(now + Duration::from_millis(300));
                                 updated = true;
                                 controls_changed = true;
@@ -603,9 +646,17 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             controls_changed = true;
         }
-        // The scheduled scene, media and hardware collection still use the
-        // existing manual-control policy. Local JSON is tied to visible output.
-        let page_changed = rotation.advance(&cfg, now, paused || black);
+        // The original timed scene, media and hardware policy stays in place.
+        // Only visible output can read a foreground app or admit JSON values.
+        let mut page_changed = foreground_on_health_tick(
+            &mut rotation,
+            &cfg,
+            app_pages_supported && now >= health_due,
+            paused,
+            output_black,
+            foreground_executable,
+        );
+        page_changed |= rotation.advance(&cfg, now, paused || black);
         controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
         if json_output_dirty || page_changed || lock_changed {
@@ -1055,16 +1106,22 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     instance: req,
                     base,
                     config,
+                    manual_preset,
                 } => {
                     if req != instance {
                         response = Response::err("后台已重启，请先刷新");
-                    } else if let Err(e) = config.to_toml().and_then(|_| version.accept(base)) {
+                    } else if let Err(e) = accept_config_update(
+                        &mut cfg,
+                        *config,
+                        &mut version,
+                        base,
+                        &mut rotation,
+                        manual_preset,
+                    ) {
                         response = Response::err(e);
                     } else {
-                        cfg = *config;
-                        rotation.configure(&cfg);
                         local_json.bind_output(
-                            &cfg,
+                            rotation.output(&cfg),
                             json_stopped(&cfg, &session_blank, paused, black),
                             &mut reading,
                         );
@@ -1091,12 +1148,14 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 } => {
                     if req != instance || base != version.number {
                         response = Response::err("后台或配置已变更，请重新确认轮播");
-                    } else if !cfg.page_rotation.enabled {
-                        response = Response::err("画布页轮播未启用");
+                    } else if !(cfg.page_rotation.enabled
+                        || app_pages_supported && cfg.app_pages.enabled)
+                    {
+                        response = Response::err("未启用自动画布页");
                     } else if rotation.set_hold(hold) {
                         controls_changed = true;
                         local_json.bind_output(
-                            &cfg,
+                            rotation.output(&cfg),
                             json_stopped(&cfg, &session_blank, paused, black),
                             &mut reading,
                         );
@@ -1250,6 +1309,12 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         encode: health.last_encode,
                     });
                 }
+                let visible_page =
+                    if output_black || json_stopped(&cfg, &session_blank, paused, black) {
+                        None
+                    } else {
+                        presented_page.as_deref()
+                    };
                 response.state = Some(State {
                     daemon_version: Some(vk_core::VERSION.to_owned()),
                     daemon_build: vk_core::build_commit().map(str::to_owned),
@@ -1260,7 +1325,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     reading: sampling.status_reading(&reading),
                     device: health.desc,
                     frame_no,
-                    page_rotation: Some(rotation.status()),
+                    page_rotation: Some(rotation.presented_status(visible_page)),
+                    app_pages_ready: app_pages_supported.then(|| rotation.has_app_rules()),
                     paused,
                     black,
                     session_lock: session_lock_supported.then(|| session_blank.status()),
@@ -2385,6 +2451,300 @@ mod tests {
             output_needs_media(&cfg, &rotation, true),
             "legacy single-page behavior"
         );
+    }
+
+    #[test]
+    fn foreground_tick_respects_the_effective_blackout_and_uses_current_json_visibility() {
+        use std::cell::Cell;
+        use vk_core::{
+            app_pages::AppPageRule,
+            config::{Card, Preset},
+            ipc::SessionLockState::{Locked, Unlocked},
+            monitor::template::local_json_keys,
+        };
+
+        let mut cfg = Config::default();
+        cfg.display.blank_on_lock = true;
+        let mut saved = cfg.clone();
+        saved.cards = vec![Card {
+            text_template: "Load #{ext.load}".into(),
+            ..Card::metric(Metric::Text)
+        }];
+        cfg.presets = vec![Preset::capture("Review".into(), &saved)];
+        cfg.app_pages.enabled = true;
+        cfg.app_pages.rules = vec![AppPageRule {
+            executable: "Review.exe".into(),
+            page: "Review".into(),
+        }];
+        let profile = cfg.to_toml().unwrap();
+        let mut rotation = Rotation::with_app_source(true);
+        rotation.configure(&cfg);
+        let mut lock = SessionBlank::new(true);
+        let calls = Cell::new(0);
+        let read_name = || {
+            calls.set(calls.get() + 1);
+            Some("REVIEW.EXE".into())
+        };
+
+        // Opted-in startup is unconfirmed and therefore effectively black.
+        assert!(lock.refresh(cfg.display.blank_on_lock));
+        assert!(!foreground_on_health_tick(
+            &mut rotation,
+            &cfg,
+            true,
+            false,
+            lock.status().blanked,
+            read_name,
+        ));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(rotation.page(), None);
+        lock.observed(Unlocked);
+        assert!(lock.refresh(cfg.display.blank_on_lock));
+        assert!(!foreground_on_health_tick(
+            &mut rotation,
+            &cfg,
+            false,
+            false,
+            false,
+            read_name
+        ));
+        assert!(!foreground_on_health_tick(
+            &mut rotation,
+            &cfg,
+            true,
+            true,
+            false,
+            read_name
+        ));
+        assert!(!foreground_on_health_tick(
+            &mut rotation,
+            &cfg,
+            true,
+            false,
+            true,
+            read_name
+        ));
+        assert_eq!(calls.get(), 0);
+
+        assert!(foreground_on_health_tick(
+            &mut rotation,
+            &cfg,
+            true,
+            false,
+            lock.status().blanked,
+            read_name,
+        ));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(rotation.page(), Some("Review"));
+        let mut edited = cfg.clone();
+        edited.display.color.gamma_pct = 150;
+        rotation.configure_after_edit(&cfg, &edited, false);
+        let projected = rotation.output(&edited);
+        let available = crate::local_json::output_cards(projected, false);
+        assert_eq!(
+            local_json_keys(&available[0].text_template).collect::<Vec<_>>(),
+            ["load"]
+        );
+        assert_eq!(projected.display, edited.display);
+        assert_eq!(projected.sensor, edited.sensor);
+
+        lock.observed(Locked);
+        lock.disconnected();
+        assert!(lock.refresh(edited.display.blank_on_lock));
+        assert!(!foreground_on_health_tick(
+            &mut rotation,
+            &edited,
+            true,
+            false,
+            lock.status().blanked,
+            read_name,
+        ));
+        assert_eq!(
+            calls.get(),
+            1,
+            "a locked session never calls the executable source"
+        );
+        assert_eq!(rotation.page(), Some("Review"));
+        assert!(
+            crate::local_json::output_cards(rotation.output(&edited), lock.status().blanked)
+                .is_empty(),
+            "the hidden projected page cannot request a JSON key"
+        );
+        lock.observed(Unlocked);
+        assert!(lock.refresh(edited.display.blank_on_lock));
+        assert!(foreground_on_health_tick(
+            &mut rotation,
+            &edited,
+            true,
+            false,
+            lock.status().blanked,
+            || None,
+        ));
+        assert!(std::ptr::eq(rotation.output(&edited), &edited));
+        assert_eq!(cfg.to_toml().unwrap(), profile);
+    }
+
+    #[test]
+    fn accepted_manual_preset_restores_pixels_and_json_without_a_second_revision_or_poll() {
+        use vk_core::{
+            app_pages::AppPageRule,
+            config::{Card, Preset},
+        };
+
+        let card = |key| Card {
+            text_template: format!("#{{ext.{key}}}"),
+            ..Card::metric(Metric::Text)
+        };
+        let mut initial = Config {
+            cards: vec![card("work")],
+            ..Config::default()
+        };
+        initial.background.solid = Some([14, 82, 199]);
+        initial.background.dim = 0;
+        let mut separate_page = initial.clone();
+        separate_page.cards = vec![card("app")];
+        separate_page.background.solid = Some([233, 30, 35]);
+        let mut for_orientation = initial.clone();
+        for_orientation.display.flip = true;
+        initial.presets = vec![
+            Preset::capture("App view".into(), &separate_page),
+            Preset::capture("Same layout".into(), &initial),
+            Preset::capture("Other direction".into(), &for_orientation),
+        ];
+        initial.app_pages.enabled = true;
+        initial.app_pages.rules = vec![AppPageRule {
+            executable: "Review.exe".into(),
+            page: "App view".into(),
+        }];
+
+        for (which, flipped) in [(1, false), (2, true)] {
+            let mut working = initial.clone();
+            let mut rotation = Rotation::with_app_source(true);
+            rotation.configure(&working);
+            assert!(rotation.observe_foreground(&working, false, || Some("Review.exe".into())));
+            let mut reading = Reading::default();
+            let mut source = crate::local_json::Source::test_settings(&["work", "app"]);
+            let mut renderer = Renderer::new();
+            let mut version = Version {
+                number: 7,
+                dirty: false,
+            };
+            let bind = |source: &mut crate::local_json::Source,
+                        rotation: &Rotation,
+                        working: &Config,
+                        reading: &mut Reading| {
+                source.bind_output(rotation.output(working), false, reading)
+            };
+            let mut chosen = working.clone();
+            initial.presets[which].apply(&mut chosen);
+            assert_eq!(chosen.cards, working.cards);
+            assert_eq!(chosen.background, working.background);
+            bind(&mut source, &rotation, &working, &mut reading);
+            assert_eq!(source.test_keys(), ["app"]);
+            reading.local_json.insert("app".into(), "42".into());
+
+            // Neither a stale selection nor a normal invalid setting can set Hold.
+            let mut invalid = chosen.clone();
+            invalid.display.fps = 0;
+            for (base, next) in [(6, chosen.clone()), (7, invalid)] {
+                assert!(
+                    accept_config_update(
+                        &mut working,
+                        next,
+                        &mut version,
+                        base,
+                        &mut rotation,
+                        true
+                    )
+                    .is_err()
+                );
+                assert_eq!(version.number, 7);
+                assert!(!version.dirty);
+                assert!(!rotation.status().held);
+                assert_eq!(rotation.page(), Some("App view"));
+                assert_eq!(source.test_keys(), ["app"]);
+                assert_eq!(reading.local_json["app"], "42");
+            }
+
+            let mut normal = working.clone();
+            normal.display.color.gamma_pct = 150;
+            accept_config_update(&mut working, normal, &mut version, 7, &mut rotation, false)
+                .unwrap();
+            assert!(!bind(&mut source, &rotation, &working, &mut reading));
+            assert_eq!(rotation.page(), Some("App view"));
+            assert_eq!(source.test_keys(), ["app"]);
+            assert_eq!(reading.local_json["app"], "42");
+            assert_eq!(rotation.output(&working).display.color.gamma_pct, 150);
+            assert_eq!(
+                renderer.render(rotation.output(&working), &reading, "".as_ref(), 0)[..4],
+                [233, 30, 35, 255]
+            );
+
+            let mut next = working.clone();
+            initial.presets[which].apply(&mut next);
+            accept_config_update(&mut working, next, &mut version, 8, &mut rotation, true).unwrap();
+            assert_eq!(version.number, 9);
+            assert!(version.dirty && rotation.status().held);
+            assert_eq!(rotation.page(), None);
+            assert_eq!(working.display.flip, flipped);
+            assert_eq!(working.display.color.gamma_pct, 150);
+            assert!(bind(&mut source, &rotation, &working, &mut reading));
+            assert_eq!(source.test_keys(), ["work"]);
+            assert!(reading.local_json.is_empty());
+            assert_eq!(
+                renderer.render(rotation.output(&working), &reading, "".as_ref(), 0)[..4],
+                [14, 82, 199, 255]
+            );
+            assert!(
+                !rotation
+                    .observe_foreground(&working, false, || panic!("held foreground cannot query"))
+            );
+            assert!(!working.to_toml().unwrap().contains("manual_preset"));
+        }
+    }
+
+    #[test]
+    fn foreground_music_uses_the_projected_layout_without_restarting_sampling() {
+        use vk_core::{
+            app_pages::AppPageRule,
+            config::{Card, Preset},
+        };
+
+        let mut cfg = Config::default();
+        let mut app_layout = cfg.clone();
+        app_layout.cards = vec![Card::metric(Metric::Music)];
+        cfg.presets = vec![Preset::capture("Music scene".into(), &app_layout)];
+        cfg.app_pages.enabled = true;
+        cfg.app_pages.rules = vec![AppPageRule {
+            executable: "Player.exe".into(),
+            page: "Music scene".into(),
+        }];
+        let mut rotation = Rotation::with_app_source(true);
+        rotation.configure(&cfg);
+        let mut sampling = SamplingPlan::new(&cfg);
+        let at = sampling.waiting_since;
+        let mut demo = Basic::new(true);
+        let mut reading = demo.sample_for(&cfg.sensor, false, at);
+        let epoch = sampling.epoch;
+        let due = at + cfg.sensor.sample_interval();
+        let mut sensor_due = due;
+        assert!(rotation.observe_foreground(&cfg, false, || Some("PLAYER.EXE".into())));
+        let output_cfg = rotation.output(&cfg);
+        let wanted = output_needs_media(&cfg, &rotation, false);
+        assert!(wanted);
+        update_local_media(&mut reading, true, wanted);
+        assert!(reading.music.is_some());
+        assert!(
+            !sampling.music,
+            "app page can display media but cannot enable controls"
+        );
+        assert!(!sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, at));
+        assert_eq!(sensor_due, due);
+        assert_eq!(sampling.epoch, epoch);
+        assert_eq!(output_cfg.sensor, cfg.sensor);
+        assert!(!output_needs_media(&cfg, &rotation, true));
+        assert!(rotation.observe_foreground(&cfg, false, || Some("Other.exe".into())));
+        assert!(!output_needs_media(&cfg, &rotation, false));
     }
 
     #[test]

@@ -17,6 +17,7 @@ impl Editor {
         state.page_rotation = Some(PageRotationStatus {
             held: false,
             ready: false,
+            foreground_presented: false,
         });
         app.apply_status(state);
         let ctx = egui::Context::default();
@@ -185,6 +186,7 @@ fn verify_frame_tag(viewport: egui::Vec2) {
     status.page_rotation = Some(PageRotationStatus {
         held: false,
         ready: true,
+        foreground_presented: false,
     });
     editor.app.apply_status(status.clone());
 
@@ -222,4 +224,75 @@ fn verify_frame_tag(viewport: egui::Vec2) {
     assert_eq!(editor.app.active, 1);
     editor.click("继续轮播");
     editor.read_hold(false);
+}
+
+#[test]
+fn device_foreground_rules_use_real_text_page_picker_and_opt_in_without_other_edits() {
+    let mut editor = Editor::new();
+    let before = editor.app.draft.clone();
+    let mut status = editor.app.state.as_ref().unwrap().clone();
+    status.app_pages_ready = Some(false);
+    editor.app.apply_status(status);
+    editor.click("设备与自检");
+    editor.click("按前台应用切页");
+    editor.click("例如 Code.exe");
+    editor.draw(vec![egui::Event::Text("Code.exe".into())]);
+    editor.click("选择已保存页");
+    editor.click("双大卡");
+    assert!(
+        editor.app.draft.app_pages.rules.is_empty(),
+        "typing is not a saved rule"
+    );
+    editor.click("添加应用规则");
+    assert_eq!(editor.app.draft.app_pages.rules[0].executable, "Code.exe");
+    assert_eq!(editor.app.draft.app_pages.rules[0].page, "双大卡");
+    assert!(!editor.app.draft.app_pages.enabled);
+    editor.click("启用按应用切页");
+    assert!(editor.app.draft.app_pages.enabled);
+    let mut normalized = editor.app.draft.clone();
+    normalized.app_pages = before.app_pages.clone();
+    assert_eq!(normalized, before);
+    editor.click("移除规则");
+    assert!(editor.app.draft.app_pages.rules.is_empty());
+}
+
+#[test]
+fn application_only_preview_uses_the_existing_read_only_frame_and_manual_hold_control() {
+    let mut editor = Editor::new();
+    let mut status = editor.app.state.as_ref().unwrap().clone();
+    status.app_pages_ready = Some(true);
+    status.config.app_pages.enabled = true;
+    editor.app.apply_status(status.clone());
+    assert!(!editor.app.draft.page_rotation.enabled);
+    editor.paint_frame(None);
+    assert!(editor.app.placement_view.is_some());
+    editor.paint_frame(Some("双大卡"));
+    assert!(editor.locate("自动场景画面：双大卡（只读）").is_some());
+    assert!(editor.app.placement_view.is_none());
+    editor.click("返回工作画布");
+    editor.read_hold(true);
+    status.page_rotation.as_mut().unwrap().held = true;
+    editor.app.apply_status(status);
+    editor.paint_frame(Some("双大卡"));
+    assert!(
+        editor.app.placement_view.is_none(),
+        "old projected pixels remain read-only"
+    );
+    editor.paint_frame(None);
+    assert!(editor.app.placement_view.is_some());
+    editor.click("继续自动切页");
+    editor.read_hold(false);
+}
+
+#[test]
+fn daemon_without_the_foreground_capability_does_not_offer_an_application_rule_editor() {
+    let mut editor = Editor::new();
+    editor.click("设备与自检");
+    editor.click("按前台应用切页");
+    assert!(
+        editor
+            .locate("仅支持正常运行的新版 Windows 后台；演示模式不读取前台。")
+            .is_some()
+    );
+    assert!(editor.locate("添加应用规则").is_none());
 }

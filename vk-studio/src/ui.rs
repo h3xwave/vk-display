@@ -1,4 +1,5 @@
 mod alerts;
+mod app_pages;
 mod background;
 mod calibration;
 mod canvas_pages;
@@ -282,8 +283,10 @@ struct App {
     history_step: bool,
     active: usize,
     name: String,
+    app_page_rule: app_pages::RuleDraft,
     error: Option<String>,
     pending_since: Option<Instant>,
+    pending_manual_preset: bool,
     draft_base: Option<DraftBase>,
     draft_error: Option<String>,
     media_ticket: u64,
@@ -368,8 +371,10 @@ impl App {
             history_step: false,
             active: 0,
             name: String::new(),
+            app_page_rule: app_pages::RuleDraft::default(),
             error: None,
             pending_since: None,
+            pending_manual_preset: false,
             draft_base: None,
             draft_error: None,
             media_ticket: 0,
@@ -518,12 +523,18 @@ impl App {
                 instance: instance.clone(),
                 base: *revision,
                 config: Box::new(self.draft.clone()),
+                manual_preset: self.pending_manual_preset
+                    && self
+                        .state
+                        .as_ref()
+                        .is_some_and(|s| s.app_pages_ready == Some(true)),
             };
             match self.draft.validate() {
                 Ok(()) => {
                     if self.tx.try_send(Job::DraftUpdate(request)).is_ok() {
                         self.inflight = true;
                         self.pending_since = None;
+                        self.pending_manual_preset = false;
                     }
                 }
                 Err(e) => self.reject_draft(e.to_string()),
@@ -595,6 +606,7 @@ impl App {
     fn reject_draft(&mut self, error: String) {
         self.inflight = false;
         self.pending_since = None;
+        self.pending_manual_preset = false;
         self.save_next = false;
         self.draft_error = Some(error);
     }
@@ -632,6 +644,7 @@ impl App {
             self.draft_base = None;
             self.draft_error = None;
             self.pending_since = None;
+            self.pending_manual_preset = false;
             self.save_next = false;
         }
     }
@@ -1194,6 +1207,7 @@ impl App {
 
     fn device(&mut self, ui: &mut egui::Ui, paint: Paint) {
         self.page_rotation_settings(ui, paint);
+        self.app_page_settings(ui, paint);
         ui.horizontal(|u| {
             u.label(RichText::new("一键环境自检").strong());
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
@@ -1727,6 +1741,7 @@ impl App {
                                     instance: state.instance.clone(),
                                     base: state.revision,
                                     config: Box::new(cfg),
+                                    manual_preset: state.app_pages_ready == Some(true),
                                 });
                             }
                         }
@@ -2759,6 +2774,7 @@ mod tests {
             device: String::new(),
             frame_no: 0,
             page_rotation: None,
+            app_pages_ready: None,
             paused: false,
             black: false,
             session_lock: None,

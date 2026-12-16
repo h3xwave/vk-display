@@ -62,18 +62,29 @@ impl App {
     }
 
     pub(super) fn page_rotation_banner(&mut self, ui: &mut egui::Ui, paint: Paint) {
-        let enabled = self.online
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|s| s.config.page_rotation.enabled);
+        let live = self.state.as_ref().filter(|_| self.online);
+        let app_ready = live.and_then(|s| s.app_pages_ready);
+        let app_enabled = app_ready.is_some() && live.is_some_and(|s| s.config.app_pages.enabled);
+        let enabled = app_enabled || live.is_some_and(|s| s.config.page_rotation.enabled);
         if !enabled && self.preview_page.is_none() {
             return;
         }
         let status = self.state.as_ref().and_then(|s| s.page_rotation);
         let held = status.is_some_and(|s| s.held);
         let label = if let Some(page) = &self.preview_page {
-            format!("轮播画面：{page}（只读）")
+            if app_ready.is_some() {
+                format!("自动场景画面：{page}（只读）")
+            } else {
+                format!("轮播画面：{page}（只读）")
+            }
+        } else if app_enabled {
+            if held {
+                "已返回工作画布，自动切页暂缓".into()
+            } else if app_ready == Some(false) {
+                "没有可用应用规则 · 工作画布".into()
+            } else {
+                "等待匹配应用 · 工作画布".into()
+            }
         } else if held {
             "已返回工作画布，轮播暂缓".into()
         } else if !status.is_some_and(|s| s.ready) {
@@ -88,12 +99,16 @@ impl App {
                 if u.add_enabled(
                     ready,
                     egui::Button::new(if held {
-                        "继续轮播"
+                        if app_enabled {
+                            "继续自动切页"
+                        } else {
+                            "继续轮播"
+                        }
                     } else {
                         "返回工作画布"
                     }),
                 )
-                .on_hover_text("返回工作画布会暂缓轮播，直到点继续。不会修改已保存设置。")
+                .on_hover_text("返回工作画布会暂缓自动切页，直到点继续。不会修改已保存设置。")
                 .clicked()
                 {
                     self.set_page_rotation_hold(!held);
@@ -102,20 +117,23 @@ impl App {
         });
     }
 
-    pub(super) fn set_page_rotation_hold(&mut self, hold: bool) {
+    pub(super) fn set_page_rotation_hold(&mut self, hold: bool) -> bool {
         if self.online
             && self.draft_base.is_none()
             && !self.inflight
-            && let Some(state) = self
-                .state
-                .as_ref()
-                .filter(|s| s.config.page_rotation.enabled && s.page_rotation.is_some())
+            && let Some(state) = self.state.as_ref().filter(|s| {
+                s.page_rotation.is_some()
+                    && (s.config.page_rotation.enabled
+                        || s.config.app_pages.enabled && s.app_pages_ready.is_some())
+            })
         {
             self.send(Request::HoldPageRotation {
                 instance: state.instance.clone(),
                 base: state.revision,
                 hold,
-            });
+            })
+        } else {
+            false
         }
     }
 }

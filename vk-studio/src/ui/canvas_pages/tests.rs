@@ -122,6 +122,7 @@ impl Editor {
             instance,
             base,
             config,
+            manual_preset: false,
         })) = job
         else {
             panic!("no ordinary revision-checked canvas update");
@@ -143,6 +144,50 @@ impl Editor {
         acknowledged.revision += 1;
         self.app.apply_draft_result(Ok(Box::new(acknowledged)));
         *config
+    }
+}
+
+#[test]
+fn output_monitor_preset_sends_one_revision_checked_manual_update_only_to_capable_daemon() {
+    for (supported, flip) in [
+        (None, false),
+        (Some(false), false),
+        (Some(true), false),
+        (Some(true), true),
+    ] {
+        let mut config = Config::default();
+        let mut stored = config.clone();
+        stored.display.flip = flip;
+        config.presets = vec![Preset::capture("Studio Monitor Preset".into(), &stored)];
+        let mut ui = Editor::new(PathBuf::new(), config.clone(), [1180., 710.]);
+        ui.app.monitor = true;
+        let mut status = ui.app.state.as_ref().unwrap().clone();
+        status.app_pages_ready = supported;
+        ui.app.apply_status(status);
+        ui.click("切换主题");
+        ui.click("Studio Monitor Preset");
+        let requests: Vec<_> = ui
+            .jobs
+            .try_iter()
+            .filter(|job| !matches!(job, Job::WakePreview))
+            .collect();
+        let [
+            Job::Request(Request::Update {
+                instance,
+                base,
+                config: next,
+                manual_preset,
+            }),
+        ] = requests.as_slice()
+        else {
+            panic!("monitor preset must use one atomic Update, not a follow-up Hold");
+        };
+        assert_eq!((instance.as_str(), *base), ("canvas-pages", 3));
+        assert_eq!(*manual_preset, supported == Some(true));
+        assert_eq!(next.cards, config.cards);
+        assert_eq!(next.background, config.background);
+        assert_eq!(next.display.flip, flip);
+        assert_eq!(next.sensor, config.sensor);
     }
 }
 

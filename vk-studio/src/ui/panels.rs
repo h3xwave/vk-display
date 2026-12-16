@@ -1482,6 +1482,7 @@ mod status_tests {
                     instance,
                     base,
                     config,
+                    manual_preset: false,
                 }) => Some((instance, base, config)),
                 _ => None,
             })
@@ -1551,6 +1552,7 @@ mod status_tests {
                     instance,
                     base,
                     config,
+                    manual_preset: false,
                 }) => Some((instance, base, config)),
                 _ => None,
             })
@@ -1645,6 +1647,7 @@ mod status_tests {
                     instance,
                     base,
                     config,
+                    manual_preset: false,
                 }) => Some((instance, base, config)),
                 _ => None,
             })

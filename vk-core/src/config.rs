@@ -1,4 +1,6 @@
-use crate::{background_gradient::CanvasGradient, page_rotation::PageRotation};
+use crate::{
+    app_pages::AppPages, background_gradient::CanvasGradient, page_rotation::PageRotation,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -904,6 +906,8 @@ pub struct Config {
     pub presets: Vec<Preset>,
     #[serde(skip_serializing_if = "PageRotation::is_default")]
     pub page_rotation: PageRotation,
+    #[serde(skip_serializing_if = "AppPages::is_default")]
+    pub app_pages: AppPages,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -931,6 +935,7 @@ impl Default for Config {
             background: Background::default(),
             sensor: Sensors::default(),
             page_rotation: PageRotation::default(),
+            app_pages: AppPages::default(),
             cards: full.clone(),
             presets: vec![
                 Preset {
@@ -990,6 +995,9 @@ impl Background {
 impl Config {
     pub fn validate(&self) -> io::Result<()> {
         self.background.validate()?;
+        if !self.app_pages.valid() {
+            return Err(invalid("前台应用规则需要唯一的 .exe 文件名和有效页名称"));
+        }
         if !self.display.color.valid() {
             return Err(invalid("输出对比度或 Gamma 超出范围"));
         }

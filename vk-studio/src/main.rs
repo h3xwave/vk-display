@@ -86,6 +86,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             instance: s.instance,
             base: s.revision,
             config: Box::new(Config::load(&p)?),
+            manual_preset: false,
         })?)?;
         check(ep.send(Request::Save)?)?;
         return Ok(());

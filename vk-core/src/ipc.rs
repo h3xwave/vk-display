@@ -60,6 +60,10 @@ pub enum Request {
         instance: String,
         base: u64,
         config: Box<Config>,
+        /// A confirmed preset selection, not an ordinary device/draft edit.
+        /// Only sent to daemons that advertise the foreground-page source.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        manual_preset: bool,
     },
     /// Runtime hold only: does not edit the saved rotation plan.
     HoldPageRotation {
@@ -282,6 +286,10 @@ mod doctor_tests {
 pub struct PageRotationStatus {
     pub held: bool,
     pub ready: bool,
+    /// The current visible software output is an app-selected page, not
+    /// merely a match waiting to be rendered. No device readback is implied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreground_presented: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +325,9 @@ pub struct State {
     /// Absent on older daemons that do not implement page rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_rotation: Option<PageRotationStatus>,
+    /// Absent when the Windows foreground source is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pages_ready: Option<bool>,
     pub paused: bool,
     #[serde(default)]
     pub black: bool,
@@ -765,10 +776,70 @@ mod tests {
             instance: "local".into(),
             base: 1,
             config: Box::new(draft),
+            manual_preset: false,
         });
         worker.join().unwrap();
         assert_eq!(read.unwrap().error, Some(expected));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod manual_preset_tests {
+    use super::*;
+
+    #[test]
+    fn old_rotation_status_has_no_rendered_foreground_page() {
+        let old = serde_json::json!({"held": false, "ready": true});
+        let status: PageRotationStatus = serde_json::from_value(old.clone()).unwrap();
+        assert!(!status.foreground_presented);
+        assert_eq!(serde_json::to_value(status).unwrap(), old);
+        let shown = PageRotationStatus {
+            foreground_presented: true,
+            ..status
+        };
+        assert_eq!(
+            serde_json::to_value(shown).unwrap()["foreground_presented"],
+            true
+        );
+    }
+
+    #[test]
+    fn ordinary_update_uses_original_wire_shape_and_missing_intent_is_false() {
+        let ordinary = serde_json::to_value(Request::Update {
+            instance: "session".into(),
+            base: 12,
+            config: Box::default(),
+            manual_preset: false,
+        })
+        .unwrap();
+        assert_eq!(ordinary.as_object().unwrap().len(), 4);
+        assert!(ordinary.get("manual_preset").is_none());
+        assert!(matches!(
+            serde_json::from_value(ordinary.clone()).unwrap(),
+            Request::Update {
+                base: 12,
+                manual_preset: false,
+                ..
+            }
+        ));
+
+        let explicit = serde_json::to_value(Request::Update {
+            instance: "session".into(),
+            base: 12,
+            config: Box::default(),
+            manual_preset: true,
+        })
+        .unwrap();
+        assert_eq!(explicit["manual_preset"], true);
+        assert!(matches!(
+            serde_json::from_value(explicit).unwrap(),
+            Request::Update {
+                base: 12,
+                manual_preset: true,
+                ..
+            }
+        ));
     }
 }
 

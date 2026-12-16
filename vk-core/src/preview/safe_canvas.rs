@@ -25,6 +25,7 @@ fn template() -> Config {
         }],
         presets: Vec::new(),
         page_rotation: Default::default(),
+        app_pages: Default::default(),
     }
 }
 
