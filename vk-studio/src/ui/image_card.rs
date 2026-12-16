@@ -158,6 +158,8 @@ impl App {
                         .on_hover_text("图片着色颜色");
                 }
             });
+            ui.checkbox(&mut image.rounded_clip, "圆角裁切")
+                .on_hover_text("沿组件外框裁出圆角，露出下层画面。只影响实时显示，不改原素材。");
             if image.supports_temperature_swap() {
                 let mut enabled = image.temperature_swap.is_some();
                 if ui.checkbox(&mut enabled, "按温度切换 PNG").changed() {
@@ -299,7 +301,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn real_canvas_color_picker_and_history_keep_tint_in_the_image_draft() {
+    fn real_canvas_color_picker_and_history_keep_tint_and_clip_in_the_image_draft() {
         fn location(
             shape: &egui::Shape,
             test: &impl Fn(&egui::Shape) -> Option<egui::Pos2>,
@@ -409,8 +411,19 @@ mod tests {
         assert_eq!(tint(&app), Some(changed));
         click(&mut app, "重做");
         assert_eq!(app.draft.cards[0], card);
+        let rounded = |app: &App| app.draft.cards[0].image.as_ref().unwrap().rounded_clip;
+        assert!(!rounded(&app));
+        click(&mut app, "圆角裁切");
+        assert!(rounded(&app));
+        click(&mut app, "撤销");
+        assert_eq!(app.draft.cards[0], card);
+        click(&mut app, "重做");
+        assert!(rounded(&app));
+        click(&mut app, "圆角裁切");
+        assert_eq!(app.draft.cards[0], card);
         app.draft.cards[0].locked = true;
         assert!(find_text(&mut app, "单色着色").is_none());
+        assert!(find_text(&mut app, "圆角裁切").is_none());
         assert!(
             jobs.try_iter()
                 .all(|job| !matches!(job, crate::ui::Job::Request(Request::ReloadImage { .. }))),

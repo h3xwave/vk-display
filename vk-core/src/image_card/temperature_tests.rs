@@ -107,6 +107,20 @@ fn actual_static_pixels_follow_only_selected_temperature_including_boundary_and_
     assert_eq!(renderer.next_image_frame(), None);
     picture_mut(&mut cfg).tint = None;
 
+    picture_mut(&mut cfg).scale = 200;
+    let corner = |renderer: &mut Renderer, cfg: &Config, read: &Reading| {
+        renderer.render(cfg, read, &root, 0).as_chunks::<4>().0[60 * WIDTH + 50]
+    };
+    assert_eq!(corner(&mut renderer, &cfg, &cold), MAIN);
+    assert_eq!(corner(&mut renderer, &cfg, &at), HOT);
+    cfg.background.solid = Some([3, 7, 11]);
+    cfg.background.dim = 0;
+    picture_mut(&mut cfg).rounded_clip = true;
+    for (r, expected) in [(&cold, MAIN), (&at, HOT)] {
+        assert_eq!(corner(&mut renderer, &cfg, r), [3, 7, 11, 255]);
+        assert_eq!(center(&mut renderer, &cfg, &root, r), expected);
+    }
+
     picture_mut(&mut cfg)
         .temperature_swap
         .as_mut()

@@ -539,6 +539,24 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         assert rgb(snap("picture-tint-alternate.bmp"), 130, 110) == tint
         print("single-color pictures preserve the same pixels and frame ID across the alternate switch: PASS")
 
+        # Tile clipping changes real output corners, not the image source or cadence.
+        conditional["cards"][0]["image"].update(scale=200, rounded_clip=True)
+        plain = [10, 20, 32]
+        conditional["background"].update(solid=plain, gradient=None, dim=0, effect="off")
+        current = state()
+        clipped = request("update", instance=current["instance"], base=current["revision"],
+                          config=conditional)
+        assert clipped["ok"]
+        wait_until(lambda: state()["frame_no"] > current["frame_no"])
+        picture = snap("picture-rounded-clip.bmp")
+        assert rgb(picture, 50, 60) == plain
+        assert rgb(picture, 130, 110) == tint
+        assert rgb(picture, 53, 63) not in (plain, tint)
+        quiet_clip = state()["frame_no"]
+        time.sleep(1.15)
+        assert state()["frame_no"] == quiet_clip
+        print("picture rounded clipping antialiases actual corners without a new frame cadence: PASS")
+
         # Ordinary two-frame GIF: one-pixel screen, two palette colors and
         # GIF centisecond delays. No image library is needed on CI runners.
         gif_file = d / "motion.gif"

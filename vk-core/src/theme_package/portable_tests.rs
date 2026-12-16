@@ -191,19 +191,30 @@ fn only_marked_primary_png_roundtrips_on_clean_profile_not_spare_or_rule() {
 }
 
 #[test]
-fn picture_tint_is_portable_in_json_v1_and_v2_without_its_local_source_name() {
+fn picture_tint_and_clip_are_portable_in_json_v1_and_v2_without_local_source_name() {
     let (parent, source, clean) = profile_pair();
     let filename = "local-original-tint-test.png";
     png(&source.join(filename), MAIN);
     let mut config = template(vec![picture(filename, 50)]);
     let color = [41, 84, 235];
-    config.cards[0].image.as_mut().unwrap().tint = Some(color);
+    let image = config.cards[0].image.as_mut().unwrap();
+    image.tint = Some(color);
+    image.rounded_clip = true;
+    image.scale = 200;
     let roundtrip: Config = toml::from_str(&config.to_toml().unwrap()).unwrap();
     assert_eq!(roundtrip.cards, config.cards);
-    let legacy: ImageCard =
-        serde_json::from_str(r#"{"path":"ordinary.png","scale":100,"opacity":100}"#).unwrap();
-    assert!(legacy.tint.is_none());
-    assert!(!serde_json::to_string(&legacy).unwrap().contains("tint"));
+    let legacy_json = r#"{"path":"ordinary.png","scale":100,"opacity":100}"#;
+    let mut legacy: ImageCard = serde_json::from_str(legacy_json).unwrap();
+    assert!(legacy.tint.is_none() && !legacy.rounded_clip);
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), legacy_json);
+    legacy.rounded_clip = true;
+    assert!(
+        serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("rounded_clip")
+    );
+    legacy.rounded_clip = false;
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), legacy_json);
 
     let preset = Preset::capture("Portable colors".into(), &config);
     let json = parent.join("visual.json");
@@ -222,12 +233,14 @@ fn picture_tint_is_portable_in_json_v1_and_v2_without_its_local_source_name() {
         let image = layout.cards[0].image.as_ref().unwrap();
         assert!(image.path.is_empty());
         assert_eq!(image.tint, Some(color));
+        assert!(image.rounded_clip);
     }
     fs::remove_dir_all(source).unwrap();
     let (restored, write) = import(&v2).unwrap().prepare(&clean).unwrap();
     let image = restored.cards[0].image.as_ref().unwrap();
     assert!(image.path.starts_with("vk-theme-art-"));
     assert_eq!(image.tint, Some(color));
+    assert!(image.rounded_clip);
     write.unwrap().save().unwrap().keep();
     assert_eq!(
         image::open(clean.join(&image.path))
@@ -239,10 +252,18 @@ fn picture_tint_is_portable_in_json_v1_and_v2_without_its_local_source_name() {
     );
     let mut config = Config::default();
     restored.apply(&mut config);
-    assert_eq!(
-        pixels(&config, &clean, &Reading::default()).0,
-        [41, 84, 235, 255]
-    );
+    let mut renderer = Renderer::new();
+    let samples = |renderer: &mut Renderer, config: &Config| {
+        let out = renderer
+            .render(config, &Reading::default(), &clean, 0)
+            .as_chunks::<4>()
+            .0;
+        [out[110 * WIDTH + 130], out[60 * WIDTH + 50]]
+    };
+    let tinted = [41, 84, 235, 255];
+    assert_eq!(samples(&mut renderer, &config), [tinted, [8, 11, 13, 255]]);
+    config.cards[0].image.as_mut().unwrap().rounded_clip = false;
+    assert_eq!(samples(&mut renderer, &config), [tinted; 2]);
     fs::remove_dir_all(parent).unwrap();
 }
 

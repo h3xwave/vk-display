@@ -543,7 +543,7 @@ impl App {
                     chosen.retain(|item| candidates.contains(item));
                     if !candidates.is_empty() {
                         u.small(
-                            "勾选会携带主图素材，不是着色后的截图。未勾选时仍为 V1，只有壁纸，没有组件素材。",
+                            "勾选会携带主图素材，不是着色或圆角裁切后的截图。未勾选时仍为 V1，只有壁纸，没有组件素材。",
                         );
                         egui::ScrollArea::vertical().max_height(125.).show(u, |u| {
                             for item in candidates {

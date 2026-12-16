@@ -16,9 +16,10 @@ use std::{
     fs::File,
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
-use tiny_skia::Pixmap;
+use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
 
 const PNG_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 4096;
@@ -32,6 +33,9 @@ pub struct ImageCard {
     /// Flat RGB for this card; the image's alpha still shapes the result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tint: Option<[u8; 3]>,
+    /// Clip the four corners of the component, without changing its source.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rounded_clip: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature_swap: Option<TemperatureSwap>,
 }
@@ -43,6 +47,7 @@ impl Default for ImageCard {
             scale: 100,
             opacity: 100,
             tint: None,
+            rounded_clip: false,
             temperature_swap: None,
         }
     }
@@ -309,6 +314,31 @@ pub fn load(name: &str, root: &Path, slot: ImageSlot) -> io::Result<RgbaImage> {
     })
 }
 
+const CORNER_RADIUS: u32 = 12;
+
+fn rounded_corner(tile: Tile) -> Option<&'static Mask> {
+    static CORNERS: [OnceLock<Mask>; CORNER_RADIUS as usize] =
+        [const { OnceLock::new() }; CORNER_RADIUS as usize];
+    let radius = CORNER_RADIUS.min(tile.w / 2).min(tile.h / 2);
+    let slot = CORNERS.get(radius.checked_sub(1)? as usize)?;
+    Some(slot.get_or_init(|| {
+        // The upper-left quarter of an antialiased circle, mirrored at the
+        // other three corners. Never allocate a mask the size of the card.
+        let mut mask = Mask::new(radius, radius).expect("small positive radius");
+        let r = radius as f32;
+        let circle = PathBuilder::from_circle(r, r, r).expect("small positive radius");
+        mask.fill_path(&circle, FillRule::Winding, true, Transform::identity());
+        mask
+    }))
+}
+
+// The paint loop visits only pixels in the original card rectangle, even
+// when drawn against an edge of the frame.
+fn distance_to_edge(coord: u32, origin: u32, size: u32) -> usize {
+    let offset = coord - origin;
+    offset.min(size - 1 - offset) as usize
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
     // The alternate cache must not reuse a main-slot decode that did not
@@ -409,19 +439,37 @@ impl Cache {
         let bottom = (tile.y + tile.h).min(HEIGHT as u32);
         let dst = frame.data_mut().as_chunks_mut::<4>().0;
         let tint = card.tint;
+        let corner = if card.rounded_clip {
+            rounded_corner(tile)
+        } else {
+            None
+        };
         for y in tile.y..bottom {
             let sy = (f64::from(y) + 0.5 - cy) / scale + ih / 2.;
             if !(0. ..ih).contains(&sy) {
                 continue;
             }
+            let corner_row = corner.and_then(|mask| {
+                mask.data()
+                    .chunks_exact(mask.width() as usize)
+                    .nth(distance_to_edge(y, tile.y, tile.h))
+            });
             for x in tile.x..right {
                 let sx = (f64::from(x) + 0.5 - cx) / scale + iw / 2.;
                 if !(0. ..iw).contains(&sx) {
                     continue;
                 }
                 let src = source.get_pixel(sx as u32, sy as u32).0;
+                let mut alpha = u16::from(src[3]) * u16::from(card.opacity) / 100;
+                if let Some(row) = corner_row
+                    && let Some(&coverage) = row.get(distance_to_edge(x, tile.x, tile.w))
+                {
+                    if coverage == 0 {
+                        continue;
+                    }
+                    alpha = (alpha * u16::from(coverage) + 127) / 255;
+                }
                 let out = &mut dst[y as usize * WIDTH + x as usize];
-                let alpha = u16::from(src[3]) * u16::from(card.opacity) / 100;
                 let rgb = tint.unwrap_or([src[0], src[1], src[2]]);
                 for (channel, color) in rgb.into_iter().enumerate() {
                     out[channel] =
@@ -442,6 +490,79 @@ mod tests {
         monitor::{Reading, Renderer},
         theme_file, theme_package,
     };
+
+    #[test]
+    fn rounded_clip_softens_corners_at_existing_alpha_only() {
+        let root = std::env::temp_dir().join(format!("vk-round-picture-{}", random_id().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("sample.png");
+        RgbaImage::from_fn(16, 10, |x, y| {
+            image::Rgba([255, 0, 0, if (x, y) == (8, 5) { 0 } else { 128 }])
+        })
+        .save(&source)
+        .unwrap();
+        let mut card = Card::metric(Metric::Image);
+        card.placement = Some(CardPlacement {
+            x: 50,
+            y: 60,
+            width: 160,
+            height: 100,
+        });
+        let image = card.image.as_mut().unwrap();
+        image.path = "sample.png".into();
+        image.opacity = 50;
+        let mut config = Config {
+            cards: vec![card],
+            ..Default::default()
+        };
+        config.background.dim = 0;
+        config.background.solid = Some([0, 0, 200]);
+
+        let mut renderer = Renderer::new();
+        let frame = |renderer: &mut Renderer, cfg: &Config| {
+            renderer.render(cfg, &Reading::default(), &root, 0).to_vec()
+        };
+        let pixel = |frame: &[u8], x: usize, y: usize| frame.as_chunks::<4>().0[y * WIDTH + x];
+        let below = [0, 0, 200, 255];
+        let ordinary = [64, 0, 150, 255];
+        let uncut = frame(&mut renderer, &config);
+        std::fs::remove_file(source).unwrap();
+        config.cards[0].image.as_mut().unwrap().rounded_clip = true;
+        let cut = frame(&mut renderer, &config);
+        for (x, y) in [(50, 60), (209, 60), (50, 159), (209, 159)] {
+            assert_eq!(pixel(&uncut, x, y), ordinary);
+            assert_eq!(pixel(&cut, x, y), below);
+        }
+        let edge = pixel(&cut, 53, 63);
+        assert!(edge[0] > 0 && edge[0] < ordinary[0], "{edge:?}");
+        assert!(edge[2] > ordinary[2] && edge[2] < below[2], "{edge:?}");
+        for (x, y) in [(206, 63), (53, 156), (206, 156)] {
+            assert_eq!(pixel(&cut, x, y), edge);
+        }
+        for (x, y) in [(62, 60), (50, 72), (90, 90)] {
+            assert_eq!(pixel(&cut, x, y), ordinary);
+        }
+        assert_eq!(pixel(&cut, 130, 110), below, "original transparent pixel");
+        assert_eq!(renderer.next_image_frame(), None);
+        config.cards[0].image.as_mut().unwrap().rounded_clip = false;
+        assert_eq!(frame(&mut renderer, &config), uncut);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rounded_clip_radius_fits_even_short_or_narrow_tiles() {
+        let tile = |w, h| Tile { x: 0, y: 0, w, h };
+        for (width, height, radius) in [(3, 15, 1), (99, 6, 3), (100, 64, CORNER_RADIUS)] {
+            let cut = rounded_corner(tile(width, height)).unwrap();
+            assert_eq!((cut.width(), cut.height()), (radius, radius));
+            assert!(radius * 2 <= width.min(height));
+            assert!(std::ptr::eq(
+                cut,
+                rounded_corner(tile(width, height)).unwrap()
+            ));
+        }
+        assert!(rounded_corner(tile(1, 10)).is_none());
+    }
 
     #[test]
     fn normal_render_respects_picture_scale_opacity_transparency_and_tile_clip() {
@@ -769,6 +890,25 @@ mod tests {
             None,
             "tint does not restart the GIF"
         );
+        cfg.cards[0].image.as_mut().unwrap().scale = 200;
+        let edge = |renderer: &mut Renderer, cfg: &Config| {
+            renderer
+                .render_live(cfg, &Reading::default(), &root, 0, 0, None)
+                .as_chunks::<4>()
+                .0[60 * WIDTH + 50]
+        };
+        assert_eq!(edge(&mut renderer, &cfg), [1, 53, 105, 255]);
+        cfg.cards[0].image.as_mut().unwrap().rounded_clip = true;
+        assert_eq!(edge(&mut renderer, &cfg), backdrop);
+        assert_eq!(
+            check(&mut renderer, &cfg, time(1000)),
+            [[1, 53, 105, 255], backdrop]
+        );
+        assert_eq!(
+            renderer.next_image_frame(),
+            None,
+            "clip does not restart GIF"
+        );
         cfg.cards[0].visible = false;
         assert_eq!(check(&mut renderer, &cfg, time(1000)), [backdrop; 2]);
         assert_eq!(renderer.next_image_frame(), None);
@@ -829,7 +969,20 @@ mod tests {
             pixels(&mut renderer, &cfg),
             [[19, 172, 102, 255], background],
         );
-        cfg.cards[0].image.as_mut().unwrap().tint = None;
+        let picture = cfg.cards[0].image.as_mut().unwrap();
+        picture.tint = None;
+        picture.scale = 200;
+        let corner = |renderer: &mut Renderer, cfg: &Config| {
+            renderer
+                .render(cfg, &Reading::default(), &root, 0)
+                .as_chunks::<4>()
+                .0[60 * WIDTH + 50]
+        };
+        assert_eq!(corner(&mut renderer, &cfg), red);
+        cfg.cards[0].image.as_mut().unwrap().rounded_clip = true;
+        assert_eq!(corner(&mut renderer, &cfg), background);
+        assert_eq!(pixels(&mut renderer, &cfg), [red, background]);
+        cfg.cards[0].image = Some(image.clone());
 
         std::fs::write(
             &path,
