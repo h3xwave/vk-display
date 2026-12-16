@@ -18,6 +18,33 @@ pub(super) struct Animation {
     repeat: Repeat,
     current: usize,
     next: Option<Duration>,
+    rate: Rate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Rate {
+    Half,
+    #[default]
+    Original,
+    Double,
+}
+
+impl Rate {
+    pub(super) fn for_rpm(rpm: Option<u32>) -> Self {
+        match rpm {
+            Some(..1000) => Self::Half,
+            Some(2000..) => Self::Double,
+            _ => Self::Original,
+        }
+    }
+
+    fn units(self) -> u32 {
+        match self {
+            Self::Half => 1,
+            Self::Original => 2,
+            Self::Double => 4,
+        }
+    }
 }
 
 pub(super) fn decode(reader: impl io::Read) -> io::Result<Animation> {
@@ -90,6 +117,7 @@ pub(super) fn decode(reader: impl io::Read) -> io::Result<Animation> {
         repeat: decoder.repeat(),
         current: 0,
         next: None,
+        rate: Rate::Original,
     })
 }
 
@@ -113,6 +141,18 @@ impl Animation {
         self.next
     }
 
+    pub(super) fn set_rate(&mut self, now: Duration, rate: Rate) {
+        if self.rate != rate {
+            // Preserve progress in the current frame. A frame already due
+            // stays due, but we never advance it from a sample or control edit.
+            self.next = self.next.map(|next| {
+                let remaining = next.saturating_sub(now);
+                now.saturating_add(remaining.saturating_mul(self.rate.units()) / rate.units())
+            });
+            self.rate = rate;
+        }
+    }
+
     pub(super) fn advance(&mut self, now: Duration) {
         if self.next.is_none_or(|deadline| now < deadline) {
             return;
@@ -132,7 +172,13 @@ impl Animation {
 
     fn set_deadline(&mut self, now: Duration) {
         self.next = (self.current + 1 < self.frames.len() || self.repeat != Repeat::Finite(0))
-            .then(|| now.saturating_add(self.frames[self.current].delay));
+            .then(|| {
+                let delay = self.frames[self.current]
+                    .delay
+                    .saturating_mul(Rate::Original.units())
+                    / self.rate.units();
+                now.saturating_add(delay)
+            });
     }
 }
 
@@ -216,6 +262,39 @@ mod tests {
             .map(|f| f.delay.as_millis())
             .collect();
         assert_eq!(delays, [300, 550, 20, 240]);
+    }
+
+    #[test]
+    fn gif_rate_changes_preserve_frame_progress_and_do_not_advance_without_a_tick() {
+        let bytes = gif_bytes(
+            1,
+            1,
+            None,
+            vec![
+                patch(0, &[1], 30, DisposalMethod::Keep),
+                patch(0, &[2], 50, DisposalMethod::Keep),
+            ],
+        );
+        let mut animation = decode(&*bytes).unwrap();
+        let ms = Duration::from_millis;
+        assert_eq!(animation.pixels(ms(0)).get_pixel(0, 0).0, RED);
+        assert_eq!(animation.next_frame(), Some(ms(300)));
+        animation.set_rate(ms(100), Rate::Double);
+        assert_eq!(animation.next_frame(), Some(ms(200)));
+        animation.set_rate(ms(150), Rate::Half);
+        assert_eq!(animation.next_frame(), Some(ms(350)));
+        animation.set_rate(ms(250), Rate::Original);
+        assert_eq!(animation.next_frame(), Some(ms(300)));
+        animation.advance(ms(299));
+        assert_eq!(animation.pixels(ms(299)).get_pixel(0, 0).0, RED);
+        animation.set_rate(ms(310), Rate::Double);
+        assert!(animation.next_frame().unwrap() <= ms(310));
+        assert_eq!(animation.pixels(ms(310)).get_pixel(0, 0).0, RED);
+        animation.advance(ms(310));
+        assert_eq!(animation.pixels(ms(310)).get_pixel(0, 0).0, BLUE);
+        assert_eq!(animation.next_frame(), None);
+        animation.set_rate(ms(500), Rate::Half);
+        assert_eq!(animation.next_frame(), None);
     }
 
     #[test]

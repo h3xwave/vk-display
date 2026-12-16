@@ -722,6 +722,19 @@ impl Renderer {
         self.image_cards.refresh(root, image, slot)
     }
 
+    /// Re-time visible GIFs from the latest existing fan sample without drawing
+    /// a frame or changing the paused-aware display clock.
+    pub fn update_gif_rates(
+        &mut self,
+        output: &Config,
+        reading: &Reading,
+        root: &Path,
+        elapsed: Duration,
+    ) {
+        self.image_cards
+            .update_gif_rates(&output.cards, root, reading, elapsed);
+    }
+
     pub fn next_image_frame(&self) -> Option<Duration> {
         self.image_cards.next_frame()
     }

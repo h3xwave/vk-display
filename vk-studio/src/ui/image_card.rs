@@ -4,7 +4,7 @@ use super::{
 };
 use std::{io, path::Path, sync::mpsc, thread};
 use vk_core::{
-    config::TemperatureWarning,
+    config::{FanRole, TemperatureWarning},
     image_card::{ImageSlot, TemperatureSensor, TemperatureSwap},
     ipc::Request,
 };
@@ -105,6 +105,9 @@ impl App {
         match pending.slot {
             ImageSlot::Main => {
                 picture.path.clone_from(&pending.path);
+                if !picture.supports_gif_speed() {
+                    picture.gif_speed_role = None;
+                }
                 if !picture.supports_temperature_swap() {
                     picture.temperature_swap = None;
                     self.image_import.alternate = SlotInput::default();
@@ -160,6 +163,18 @@ impl App {
             });
             ui.checkbox(&mut image.rounded_clip, "圆角裁切")
                 .on_hover_text("沿组件外框裁出圆角，露出下层画面。只影响实时显示，不改原素材。");
+            if image.supports_gif_speed() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("GIF 随风扇转速");
+                    ui.selectable_value(&mut image.gif_speed_role, None, "不跟随");
+                    for role in [FanRole::Cpu, FanRole::Gpu] {
+                        ui.selectable_value(&mut image.gif_speed_role, Some(role), role.label());
+                    }
+                });
+                if image.gif_speed_role.is_some() {
+                    ui.small("沿用本页风扇卡的角色分配：低于 1000 RPM 为 0.5 倍，2000 RPM 起为 2 倍，其余为原速。缺测、角色冲突或同文件设置不同也用原速。");
+                }
+            }
             if image.supports_temperature_swap() {
                 let mut enabled = image.temperature_swap.is_some();
                 if ui.checkbox(&mut enabled, "按温度切换 PNG").changed() {
@@ -301,7 +316,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn real_canvas_color_picker_and_history_keep_tint_and_clip_in_the_image_draft() {
+    fn real_canvas_picture_controls_keep_tint_clip_and_gif_role_in_undo_history() {
         fn location(
             shape: &egui::Shape,
             test: &impl Fn(&egui::Shape) -> Option<egui::Pos2>,
@@ -421,9 +436,25 @@ mod tests {
         assert!(rounded(&app));
         click(&mut app, "圆角裁切");
         assert_eq!(app.draft.cards[0], card);
+        assert!(find_text(&mut app, "GIF 随风扇转速").is_none());
+        app.draft.cards[0].image.as_mut().unwrap().path = "ordinary.gif".into();
+        let role = |app: &App| app.draft.cards[0].image.as_ref().unwrap().gif_speed_role;
+        assert!(find_text(&mut app, "GIF 随风扇转速").is_some());
+        assert_eq!(role(&app), None);
+        click(&mut app, "CPU 角色");
+        assert_eq!(role(&app), Some(FanRole::Cpu));
+        click(&mut app, "GPU 角色");
+        assert_eq!(role(&app), Some(FanRole::Gpu));
+        click(&mut app, "撤销");
+        assert_eq!(role(&app), Some(FanRole::Cpu));
+        click(&mut app, "重做");
+        assert_eq!(role(&app), Some(FanRole::Gpu));
+        click(&mut app, "不跟随");
+        assert_eq!(role(&app), None);
         app.draft.cards[0].locked = true;
         assert!(find_text(&mut app, "单色着色").is_none());
         assert!(find_text(&mut app, "圆角裁切").is_none());
+        assert!(find_text(&mut app, "GIF 随风扇转速").is_none());
         assert!(
             jobs.try_iter()
                 .all(|job| !matches!(job, crate::ui::Job::Request(Request::ReloadImage { .. }))),
@@ -677,6 +708,11 @@ mod tests {
         let preview = &app.image_import.main.preview.as_ref().unwrap().1;
         assert_eq!(preview.size(), [1, 1]);
         let gif_texture = preview.id();
+        click(&mut app, "CPU 角色");
+        assert_eq!(
+            app.draft.cards[0].image.as_ref().unwrap().gif_speed_role,
+            Some(FanRole::Cpu)
+        );
         assert!(
             jobs.try_recv().is_err(),
             "new GIF path uses the draft pipeline"
@@ -711,6 +747,10 @@ mod tests {
             assert_eq!(
                 app.draft.cards[0].image.as_ref().unwrap().path,
                 "outline.svg"
+            );
+            assert_eq!(
+                app.draft.cards[0].image.as_ref().unwrap().gif_speed_role,
+                None
             );
             let svg_preview = &app.image_import.main.preview.as_ref().unwrap().1;
             assert_eq!(svg_preview.size(), [360, 180]);
@@ -781,6 +821,17 @@ mod tests {
                 .iter()
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if matches!(t.galley.text(), "导入图片" | "重新导入图片")))
         );
+        app.draft.cards[0].locked = false;
+        app.state.as_mut().unwrap().config = app.draft.clone();
+        // The active path may be the valid SVG (Windows) or the retained
+        // GIF (Linux). Neither may leave a GIF binding on a new static PNG.
+        image::RgbaImage::from_pixel(3, 3, image::Rgba([10, 30, 55, 255]))
+            .save(root.join("replacement.png"))
+            .unwrap();
+        run_import(&mut app, "replacement.png");
+        let replacement = app.draft.cards[0].image.as_ref().unwrap();
+        assert_eq!(replacement.path, "replacement.png");
+        assert_eq!(replacement.gif_speed_role, None);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

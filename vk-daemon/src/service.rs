@@ -501,6 +501,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut instrument_phase = 0u64;
     let mut image_clock = ImageTime::default();
     let mut image_time = Duration::ZERO;
+    let mut gif_rates_dirty = true;
     let mut rate_start = Instant::now();
     let mut health_due = rate_start + Duration::from_secs(1);
     let mut health_last = 0u64;
@@ -711,6 +712,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             update_local_media(&mut v, opts.demo, media_needed);
             updated |= sampling.apply(epoch, v, &mut reading, output_cfg, started, now);
+            gif_rates_dirty = true;
         }
         let clock_visible = output_cfg
             .cards
@@ -777,13 +779,15 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         }
         let resume_ready = paused && black_resume.ready(output_black);
         let redraw_now = resume_ready || controls_changed || (night_level_changed && !output_black);
+        gif_rates_dirty |= controls_changed || resume_ready;
         let next_frame = if auto_blank && !lock_changed {
             None
         } else if redraw_now || cadence.is_due(now) {
-            let (next_image, animated_image) = gif_schedule(
+            let image_page_changed = presented_page.as_deref() != rotation.page();
+            let (mut next_image, animated_image) = gif_schedule(
                 &renderer,
                 output_cfg,
-                presented_page.as_deref() != rotation.page(),
+                image_page_changed,
                 controls_changed || resume_ready,
             );
             let next_motion = FrameMotion::current(
@@ -807,6 +811,12 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
             motion = next_motion;
             image_time = image_clock.at(Instant::now(), motion.image);
+            if motion.image && std::mem::take(&mut gif_rates_dirty) {
+                renderer.update_gif_rates(output_cfg, &reading, profile_root, image_time);
+                if !image_page_changed {
+                    next_image = renderer.next_image_frame();
+                }
+            }
             let image_due = motion.image && next_image.is_some_and(|due| image_time >= due);
             cadence.frame(
                 now,
@@ -3352,6 +3362,127 @@ mod tests {
         timer.stop(start + ms(1000));
         assert_eq!(timer.at(start + ms(1400), false), ms(700));
         assert_eq!(timer.at(start + ms(3400), true), ms(700));
+    }
+
+    #[test]
+    fn gif_rate_applies_to_remaining_active_delay_and_keeps_pause_black_and_fps() {
+        use vk_core::{
+            WIDTH,
+            config::{Card, CardPlacement, FanRole, Instrument, Metric},
+            image_card::ImageCard,
+            monitor::FanReading,
+        };
+        let root = std::env::temp_dir().join(random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        write_two_color_fixture(&root);
+        let mut cfg = Config {
+            cards: vec![
+                Card {
+                    image: Some(ImageCard {
+                        path: "two-colors.gif".into(),
+                        gif_speed_role: Some(FanRole::Cpu),
+                        ..Default::default()
+                    }),
+                    placement: Some(CardPlacement {
+                        x: 50,
+                        y: 60,
+                        width: 160,
+                        height: 100,
+                    }),
+                    ..Card::metric(Metric::Image)
+                },
+                Card {
+                    visible: false,
+                    instrument: Some(Instrument {
+                        fan_role: Some(FanRole::Cpu),
+                        fan_id: Some("synthetic-role-fan".into()),
+                        ..Default::default()
+                    }),
+                    ..Card::metric(Metric::Fan)
+                },
+            ],
+            ..Default::default()
+        };
+        cfg.display.fps = 2;
+        let fast = Reading {
+            fans: vec![FanReading {
+                id: "synthetic-role-fan".into(),
+                rpm: Some(2200),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let missing = Reading::default();
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let at = |n| start + ms(n);
+        for (paused, black) in [(true, false), (false, true)] {
+            let mut renderer = Renderer::new();
+            let mut clock = ImageTime::default();
+            let mut cadence = FrameCadence::new(start, cfg.display.fps);
+            let (due, active) = gif_schedule(&renderer, &cfg, false, true);
+            assert!(due.is_none() && active);
+            let motion = FrameMotion::current(&cfg, &fast, active, false, false, || false);
+            assert_eq!(motion.fps(&cfg), 2);
+            let elapsed = clock.at(at(0), motion.image);
+            renderer.update_gif_rates(&cfg, &fast, &root, elapsed);
+            assert_eq!(
+                cadence.frame(at(0), motion.fps(&cfg), false, true),
+                Some(true)
+            );
+            renderer.set_image_time(elapsed, true);
+            let first = renderer
+                .render_live(&cfg, &fast, &root, 0, 0, None)
+                .to_vec();
+            assert_eq!(
+                first.as_chunks::<4>().0[110 * WIDTH + 130],
+                [245, 20, 7, 255]
+            );
+            assert_eq!(renderer.next_image_frame(), Some(ms(150)));
+
+            // Pause/clear-black occur at the command boundary, not when the next tick arrives.
+            clock.stop(at(100));
+            let stopped = FrameMotion::current(&cfg, &missing, true, paused, black, || false);
+            assert!(!stopped.image);
+            assert_eq!(clock.at(at(700), stopped.image), ms(100));
+            assert_eq!(renderer.next_image_frame(), Some(ms(150)));
+            assert_eq!(
+                cadence.frame(at(700), stopped.fps(&cfg), false, false),
+                None
+            );
+
+            let resumed = FrameMotion::current(&cfg, &missing, true, false, false, || false);
+            let elapsed = clock.at(at(850), resumed.image);
+            renderer.update_gif_rates(&cfg, &missing, &root, elapsed);
+            assert_eq!(elapsed, ms(100));
+            assert_eq!(renderer.next_image_frame(), Some(ms(200)));
+            assert_eq!(
+                cadence.frame(at(850), resumed.fps(&cfg), false, true),
+                Some(true)
+            );
+            renderer.set_image_time(elapsed, true);
+            // A resume redraw can retain exactly the same framebuffer identity.
+            assert_eq!(
+                renderer.render_live(&cfg, &missing, &root, 0, 0, None),
+                first
+            );
+            let elapsed = clock.at(at(950), resumed.image);
+            assert_eq!(elapsed, ms(200));
+            assert_eq!(cadence.frame(at(950), resumed.fps(&cfg), true, false), None);
+            let elapsed = clock.at(at(1350), resumed.image);
+            assert_eq!(
+                cadence.frame(at(1350), resumed.fps(&cfg), true, false),
+                Some(true)
+            );
+            renderer.set_image_time(elapsed, true);
+            let frame = renderer.render_live(&cfg, &missing, &root, 0, 0, None);
+            assert_eq!(
+                frame.as_chunks::<4>().0[110 * WIDTH + 130],
+                [4, 58, 239, 255]
+            );
+            assert_eq!(renderer.next_image_frame(), None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn write_two_color_fixture(root: &std::path::Path) {

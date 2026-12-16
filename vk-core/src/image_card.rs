@@ -1,14 +1,17 @@
 //! Local PNG, GIF and static SVG widgets share layout and output composition.
 mod gif_animation;
+#[cfg(test)]
+mod gif_rate_tests;
 #[cfg(any(windows, test))]
 mod svg;
 #[cfg(test)]
 mod temperature_tests;
 use crate::{
     HEIGHT, WIDTH,
-    config::TemperatureWarning,
+    config::{Card, FanRole, TemperatureWarning},
     monitor::{Reading, Tile},
 };
+use gif_animation::Rate;
 use image::{ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +39,9 @@ pub struct ImageCard {
     /// Clip the four corners of the component, without changing its source.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rounded_clip: bool,
+    /// Use an explicitly assigned local fan role for GIF playback only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gif_speed_role: Option<FanRole>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature_swap: Option<TemperatureSwap>,
 }
@@ -48,6 +54,7 @@ impl Default for ImageCard {
             opacity: 100,
             tint: None,
             rounded_clip: false,
+            gif_speed_role: None,
             temperature_swap: None,
         }
     }
@@ -58,6 +65,7 @@ impl ImageCard {
         (10..=200).contains(&self.scale)
             && self.opacity <= 100
             && (self.path.is_empty() || local_format(&self.path).is_some())
+            && (self.gif_speed_role.is_none() || self.supports_gif_speed())
             && self.temperature_swap.as_ref().is_none_or(|rule| {
                 self.supports_temperature_swap()
                     && TemperatureWarning::RANGE_C.contains(&rule.threshold_c)
@@ -95,6 +103,7 @@ impl ImageCard {
     pub fn clear_local_assets(&mut self) {
         self.path.clear();
         self.temperature_swap = None;
+        self.gif_speed_role = None;
     }
 
     pub fn can_pack_main_image(&self) -> bool {
@@ -102,8 +111,12 @@ impl ImageCard {
         format == Some(Format::Png) || cfg!(windows) && format == Some(Format::Svg)
     }
 
+    pub fn supports_gif_speed(&self) -> bool {
+        local_format(&self.path) == Some(Format::Gif)
+    }
+
     pub fn shows_gif(&self) -> bool {
-        self.opacity != 0 && local_format(&self.path) == Some(Format::Gif)
+        self.opacity != 0 && self.supports_gif_speed()
     }
 }
 
@@ -339,19 +352,36 @@ fn distance_to_edge(coord: u32, origin: u32, size: u32) -> usize {
     offset.min(size - 1 - offset) as usize
 }
 
+// A role can have repeated cards for the same channel, but we never guess
+// between different assignments, duplicate readings, or an absent RPM.
+fn role_rpm(role: FanRole, cards: &[Card], reading: &Reading) -> Option<u32> {
+    let mut ids = cards
+        .iter()
+        .filter(|card| card.fan_role() == Some(role))
+        .filter_map(|card| card.instrument.as_ref()?.fan_id.as_deref());
+    let id = ids.next()?;
+    if ids.any(|other| other != id) {
+        return None;
+    }
+    reading.selected_fan(Some(id))?.rpm
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
     // The alternate cache must not reuse a main-slot decode that did not
     // pass the alternate's fixed-volume check on Windows.
     items: HashMap<(PathBuf, ImageSlot), Option<Asset>>,
+    gif_rates: HashMap<PathBuf, Rate>,
     elapsed: Duration,
 }
 
 impl Cache {
     pub fn retain<'a>(&mut self, root: &Path, names: impl Iterator<Item = (ImageSlot, &'a str)>) {
-        if !self.items.is_empty() {
+        if !self.items.is_empty() || !self.gif_rates.is_empty() {
             let active: Vec<_> = names.map(|(slot, name)| (root.join(name), slot)).collect();
             self.items.retain(|key, _| active.contains(key));
+            self.gif_rates
+                .retain(|path, _| active.iter().any(|(p, slot)| p == path && slot.is_main()));
         }
     }
 
@@ -365,6 +395,56 @@ impl Cache {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    pub fn update_gif_rates(
+        &mut self,
+        cards: &[Card],
+        root: &Path,
+        reading: &Reading,
+        now: Duration,
+    ) {
+        let images = cards
+            .iter()
+            .filter(|card| card.visible)
+            .filter_map(|card| card.image.as_ref())
+            .filter(|image| image.shows_gif());
+        if self.gif_rates.is_empty() && !images.clone().any(|image| image.gif_speed_role.is_some())
+        {
+            return;
+        }
+        self.gif_rates.clear();
+        let mut bindings = HashMap::new();
+        for image in images {
+            // A GIF has one existing timeline per pathname. Conflicting
+            // settings (including a disabled copy) all keep the original rate.
+            let role = image.gif_speed_role;
+            bindings
+                .entry(root.join(&image.path))
+                .and_modify(|active| {
+                    if *active != role {
+                        *active = None;
+                    }
+                })
+                .or_insert(role);
+        }
+        let cpu = Rate::for_rpm(role_rpm(FanRole::Cpu, cards, reading));
+        let gpu = Rate::for_rpm(role_rpm(FanRole::Gpu, cards, reading));
+        for (path, role) in bindings {
+            let rate = match role {
+                Some(FanRole::Cpu) => cpu,
+                Some(FanRole::Gpu) => gpu,
+                None => Rate::Original,
+            };
+            if let Some(Some(Asset::Gif(animation))) =
+                self.items.get_mut(&(path.clone(), ImageSlot::Main))
+            {
+                animation.set_rate(now, rate);
+            }
+            if rate != Rate::Original {
+                self.gif_rates.insert(path, rate);
+            }
         }
     }
 
@@ -418,13 +498,18 @@ impl Cache {
         root: &Path,
         (path, slot): (&str, ImageSlot),
     ) -> bool {
+        let key = (root.join(path), slot);
+        let rate = self.gif_rates.get(&key.0).copied().unwrap_or_default();
         let asset = self
             .items
-            .entry((root.join(path), slot))
+            .entry(key)
             .or_insert_with(|| decode(path, root, slot).ok().map(Asset::for_canvas));
         let source = match asset {
             Some(Asset::Still(pixels)) => pixels,
-            Some(Asset::Gif(animation)) => animation.pixels(self.elapsed),
+            Some(Asset::Gif(animation)) => {
+                animation.set_rate(self.elapsed, rate);
+                animation.pixels(self.elapsed)
+            }
             None => return false,
         };
         // Preserve aspect ratio; over 100% zoom crops symmetrically to the card.

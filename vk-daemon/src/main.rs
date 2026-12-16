@@ -205,9 +205,24 @@ fn redact_ctl_config(config: &mut Config) {
 mod cli_tests {
     use super::*;
     use vk_core::{
-        config::{Card, Metric, Preset},
+        config::{Card, FanRole, Metric, Preset},
         image_card::{ImageCard, ImageSlot, TemperatureSwap},
     };
+
+    #[test]
+    fn gif_rate_adds_only_a_role_to_cli_display_not_a_new_local_path() {
+        let mut card = Card::metric(Metric::Image);
+        card.image.as_mut().unwrap().path = "normal.gif".into();
+        let mut cfg = Config {
+            cards: vec![card],
+            ..Default::default()
+        };
+        let mut expected = serde_json::to_value(&cfg).unwrap();
+        cfg.cards[0].image.as_mut().unwrap().gif_speed_role = Some(FanRole::Cpu);
+        redact_ctl_config(&mut cfg);
+        expected["cards"][0]["image"]["gif_speed_role"] = "cpu".into();
+        assert_eq!(serde_json::to_value(&cfg).unwrap(), expected);
+    }
 
     #[test]
     fn ctl_display_omits_only_alternate_paths_from_working_layout_and_saved_presets() {

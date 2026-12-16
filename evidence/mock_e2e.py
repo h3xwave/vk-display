@@ -651,6 +651,30 @@ with tempfile.TemporaryDirectory(prefix="vk-e2e-") as d:
         wait_until(lambda: gif_matches("gif-resume-on-time.bmp", gif_blue), sleep=.05)
         print("GIF calibrates shared pixels, holds its final frame and keeps good pixels on failed reload: PASS")
 
+        # The existing demo fan is always above 2000 RPM. A seven-second frame
+        # must advance at 2x, without adding frames before its actual deadline.
+        fan_gif = d / "fan-rpm.gif"
+        fan_gif.write_bytes(gif_data(False, first_delay=700))
+        fan_config = json.loads(json.dumps(image_config))
+        fan_config["display"].update(fps=5, dirty_check=True)
+        fan_config["cards"][0]["image"].update(path=fan_gif.name, gif_speed_role="cpu")
+        fan_config["cards"].append({
+            "metric": "fan", "visible": False,
+            "instrument": {"fan_id": "demo:fan-1", "fan_role": "cpu"},
+        })
+        before = state()
+        bound = request("update", instance=before["instance"], base=before["revision"],
+                        config=fan_config)
+        assert bound["ok"]
+        wait_until(lambda: state()["frame_no"] > bound["state"]["frame_no"])
+        assert rgb(snap("fan-gif-initial.bmp"), 130, 110) == red
+        first_fan_frame = state()["frame_no"]
+        time.sleep(.35)
+        assert state()["frame_no"] == first_fan_frame
+        wait_until(lambda: state()["frame_no"] > first_fan_frame, sleep=.08, limit=5.5)
+        assert rgb(snap("fan-gif-final.bmp"), 130, 110) == blue
+        print("GIF uses the existing demo fan role at double speed without redrawing unchanged pixels: PASS")
+
         # A Page owns its framebuffer ID together with GIF and read-only media.
         rotation_config = json.loads(json.dumps(gif_config))
         rotation_config["display"]["fps"] = 5
