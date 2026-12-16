@@ -18,16 +18,18 @@ pub enum Metric {
     Gpu,
     Memory,
     Network,
+    Disk,
     Music,
     Clock,
 }
 impl Metric {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Fan,
         Self::Cpu,
         Self::Gpu,
         Self::Memory,
         Self::Network,
+        Self::Disk,
         Self::SystemPower,
         Self::Clock,
         Self::Music,
@@ -40,6 +42,7 @@ impl Metric {
             Self::Gpu => "GPU 显卡",
             Self::Memory => "内存",
             Self::Network => "网络流量",
+            Self::Disk => "磁盘容量",
             Self::Music => "正在播放",
             Self::Clock => "数字时钟",
         }
@@ -263,6 +266,8 @@ pub struct Card {
     pub instrument: Option<Instrument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<CardPlacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_letter: Option<char>,
 }
 fn classic_style(s: &CardStyle) -> bool {
     *s == CardStyle::Classic
@@ -288,6 +293,7 @@ impl Default for Card {
             highlight: None,
             instrument: None,
             placement: None,
+            disk_letter: None,
         }
     }
 }
@@ -307,6 +313,7 @@ impl Card {
             Metric::Gpu => [199, 161, 255, 255],
             Metric::Memory => [104, 223, 196, 255],
             Metric::Network => [252, 181, 104, 255],
+            Metric::Disk => [135, 215, 190, 255],
             Metric::Music => [246, 153, 204, 255],
             Metric::Clock => [123, 186, 250, 255],
         };
@@ -789,6 +796,8 @@ impl Config {
                 && c.iter().all(|x| {
                     (1..=3).contains(&x.span)
                         && x.placement.is_none_or(CardPlacement::valid)
+                        && x.disk_letter
+                            .is_none_or(|d| x.metric == Metric::Disk && d.is_ascii_uppercase())
                         && x.instrument.as_ref().is_none_or(|item| {
                             (item.fan_role.is_none()
                                 || (x.metric == Metric::Fan && item.fan_id.is_some()))

@@ -107,6 +107,8 @@ pub struct Reading {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_write_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_volumes: Vec<crate::disk_capacity::DiskVolume>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fans: Vec<FanReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwinfo_alert: Option<HwinfoAlertSample>,
@@ -147,6 +149,21 @@ pub struct Reading {
     pub clock_date: Option<ClockDate>,
 }
 impl Reading {
+    pub fn disk_volume(&self, letter: Option<char>) -> Option<&crate::disk_capacity::DiskVolume> {
+        letter.map_or_else(
+            || self.disk_volumes.first(),
+            |letter| {
+                self.disk_volumes
+                    .iter()
+                    .find(|volume| volume.letter == letter)
+            },
+        )
+    }
+
+    pub fn machine_disk_io_label(&self) -> String {
+        crate::disk_capacity::machine_io_label(self.disk_read_bps, self.disk_write_bps)
+    }
+
     /// Copy only the fields sent in the IPC status. The renderer keeps the
     /// cover pixels, trends and raw sensor rows in the original sample.
     pub fn for_status(&self) -> Self {
@@ -167,6 +184,7 @@ impl Reading {
             down: self.down,
             disk_read_bps: self.disk_read_bps,
             disk_write_bps: self.disk_write_bps,
+            disk_volumes: self.disk_volumes.clone(),
             fans: self.fan_channels().map(FanReading::for_status).collect(),
             hwinfo_alert: self.hwinfo_alert,
             system_watts: self.system_watts,
@@ -308,6 +326,7 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
             format!("↑ {}", rate(r.up)),
             None,
         ),
+        Metric::Disk => disk_value(None, r),
         Metric::Clock => (
             r.clock.map_or_else(
                 || "--:--:--".into(),
@@ -331,6 +350,26 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
             },
         ),
     }
+}
+
+fn disk_value(letter: Option<char>, r: &Reading) -> (String, String, Option<u8>) {
+    let space = r.disk_volume(letter).and_then(|volume| volume.space);
+    let detail = r.machine_disk_io_label();
+    let Some(space) = space else {
+        return ("--".into(), detail, None);
+    };
+    (
+        format!(
+            "{:.1}/{:.1} GiB",
+            bytes_to_gb(space.available_bytes),
+            bytes_to_gb(space.total_bytes)
+        ),
+        detail,
+        ratio(
+            Some(space.total_bytes.saturating_sub(space.available_bytes)),
+            Some(space.total_bytes),
+        ),
+    )
 }
 
 pub fn trend_slot(metric: Metric) -> Option<usize> {
@@ -399,6 +438,15 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
             return true;
         }
         let metric = card.metric;
+        if metric == Metric::Disk {
+            let (a_capacity, a_io, a_usage) = disk_value(card.disk_letter, a);
+            let (b_capacity, b_io, b_usage) = disk_value(card.disk_letter, b);
+            return a.disk_volume(card.disk_letter).map(|d| d.letter)
+                != b.disk_volume(card.disk_letter).map(|d| d.letter)
+                || a_capacity != b_capacity
+                || card.show_bar && a_usage != b_usage
+                || tile.h > 64 && a_io != b_io;
+        }
         if metric == Metric::Clock {
             return a.clock != b.clock
                 || card.show_details && a.clock.is_some() && a.clock_date != b.clock_date;
@@ -667,7 +715,9 @@ impl Renderer {
         self.txt(15, 9, 0, "VK / DISPLAY", 500, main_ink);
         self.txt(790, 9, 0, "SYSTEM MONITOR", 155, sub_ink);
         for (card, b) in c.cards.iter().zip(tiles(c)) {
-            if let Some(instrument) = &card.instrument {
+            if let Some(instrument) = &card.instrument
+                && card.metric != Metric::Disk
+            {
                 instruments::draw(
                     self,
                     card,
@@ -742,7 +792,11 @@ impl Renderer {
                 rect(&mut self.frame, b.x, b.y, 3, b.h, card.accent);
             }
             let t = card.metric;
-            let (main, mut detail, activity) = value(t, r);
+            let (main, mut detail, activity) = if t == Metric::Disk {
+                disk_value(card.disk_letter, r)
+            } else {
+                value(t, r)
+            };
             if !card.show_details && matches!(t, Metric::Cpu | Metric::Gpu) {
                 detail = if t == Metric::Cpu {
                     r.cpu_name.clone()
@@ -768,8 +822,15 @@ impl Renderer {
             let gauge = style == CardStyle::Gauge && b.h >= 88 && b.w >= 188;
             let max =
                 b.w.saturating_sub(if art.is_some() || gauge { 82 } else { 26 });
+            let disk_label;
             let label = if t == Metric::Music {
                 "音乐"
+            } else if t == Metric::Disk {
+                disk_label = card
+                    .disk_letter
+                    .or_else(|| r.disk_volume(None).map(|d| d.letter))
+                    .map_or_else(|| "磁盘".into(), |letter| format!("{letter}: 可用/总量"));
+                &disk_label
             } else {
                 t.label()
             };
@@ -814,7 +875,7 @@ impl Renderer {
                 (b.x + 13, max)
             };
             let mut readout_size = if b.h > 90 { 2 } else { 1 };
-            if t == Metric::Clock {
+            if matches!(t, Metric::Clock | Metric::Disk) {
                 readout_size = self.clock_text_size(&main, readout_width, readout_size);
             }
             self.txt(
@@ -1507,6 +1568,62 @@ mod tests {
         );
         assert!(renderer.gradient.is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disk_card_distinguishes_full_missing_and_other_volumes_in_real_frames() {
+        use crate::{
+            config::Card,
+            disk_capacity::{DiskSpace, DiskVolume},
+        };
+        let c = Config {
+            cards: vec![Card {
+                disk_letter: Some('E'),
+                ..Card::metric(Metric::Disk)
+            }],
+            ..Config::default()
+        };
+        let mut r = Reading {
+            disk_volumes: vec![
+                DiskVolume {
+                    letter: 'C',
+                    space: DiskSpace::new(256 << 30, 184 << 30),
+                },
+                DiskVolume {
+                    letter: 'E',
+                    space: DiskSpace::new(512 << 30, 0),
+                },
+            ],
+            ..Reading::default()
+        };
+        let encoded = c.to_toml().unwrap();
+        assert_eq!(toml::from_str::<Config>(&encoded).unwrap().cards, c.cards);
+        assert_eq!(r.disk_volume(None).unwrap().letter, 'C');
+        assert_eq!(r.for_status().disk_volumes, r.disk_volumes);
+        assert_eq!(disk_value(Some('E'), &r).0, "0.0/512.0 GiB");
+        let mut renderer = Renderer::new();
+        let full = renderer.render(&c, &r, Path::new("."), 0).to_vec();
+        let before = r.clone();
+        r.disk_volumes[0].space = DiskSpace::new(256 << 30, 20 << 30);
+        assert!(
+            !visible_reading_changed(&c, &before, &r),
+            "unselected capacity is not shown"
+        );
+        assert_eq!(renderer.render(&c, &r, Path::new("."), 0), full);
+        r.disk_read_bps = Some(0.);
+        r.disk_write_bps = Some(1_048_576.);
+        assert_eq!(disk_value(Some('E'), &r).1, "全机读 0 B/s · 写 1.0 MiB/s");
+        assert_eq!(disk_value(Some('C'), &r).1, disk_value(Some('E'), &r).1);
+        assert!(visible_reading_changed(&c, &before, &r));
+        assert_ne!(renderer.render(&c, &r, Path::new("."), 0), full);
+        let before = r.clone();
+        r.disk_volumes.pop();
+        assert_eq!(disk_value(Some('E'), &r).0, "--");
+        assert!(
+            visible_reading_changed(&c, &before, &r),
+            "selected volume loss redraws"
+        );
+        assert_ne!(renderer.render(&c, &r, Path::new("."), 0), full);
     }
 
     #[test]

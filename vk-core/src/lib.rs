@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod config;
 pub mod diagnostics;
+pub mod disk_capacity;
 pub mod icons;
 pub mod ipc;
 pub mod monitor;

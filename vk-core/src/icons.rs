@@ -107,6 +107,7 @@ impl Icon {
             Metric::Cpu | Metric::Gpu => Self::Chip,
             Metric::Memory => Self::Memory,
             Metric::Network => Self::Network,
+            Metric::Disk => Self::Disk,
             Metric::Music => Self::Music,
             Metric::Clock => Self::Clock,
         }
