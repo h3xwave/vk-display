@@ -1,6 +1,7 @@
 //! Local single-pointer calibration board; it never sends device or OS actions.
 mod details;
 mod pages;
+mod standby;
 mod wipe_lock;
 
 use super::{HEIGHT, Paint, WIDTH, egui, workspace};
@@ -13,6 +14,9 @@ use vk_core::{config::Config, monitor::Reading};
 const OPEN: &str = "离线触控测试";
 const WIPE_ENABLE: &str = "开启擦屏锁";
 const WIPE_HINT: &str = "擦屏锁已开启：按住测试板右上角约 2 秒解锁";
+const STANDBY_ENTER: &str = "模拟纯黑";
+const STANDBY_EXIT: &str = "结束纯黑演练";
+const STANDBY_HINT: &str = "仅演练板纯黑：在板内同一位置快速点按两次恢复";
 pub(super) type FreshReading<'a> = (&'a str, &'a Reading);
 
 #[derive(Default)]
@@ -25,6 +29,7 @@ pub(super) struct Preview {
     last: Option<Gesture>,
     pages: pages::Pages,
     wipe: wipe_lock::WipeLock,
+    standby: standby::Standby,
 }
 
 impl Preview {
@@ -71,15 +76,25 @@ impl Preview {
                 ui.set_width(width);
                 ui.heading(OPEN);
                 ui.label("用鼠标左键点按、长按或拖动。屏面左滑下一页、右滑上一页。不连接 HID，不控制实体屏或系统。");
+                let mut control_changed = false;
                 ui.horizontal(|ui| {
                     let locked = self.wipe.locked();
+                    let black = self.standby.is_black();
                     ui.add_enabled(
-                        !locked,
+                        !locked && !black,
                         egui::Checkbox::new(&mut self.flipped, "模拟画面旋转 180°"),
                     );
                     if ui.add_enabled(!locked, egui::Button::new(WIPE_ENABLE)).clicked() {
                         self.cancel();
+                        self.standby = standby::Standby::default();
                         self.wipe.enable();
+                        control_changed = true;
+                    }
+                    let standby_label = if self.standby.is_black() { STANDBY_EXIT } else { STANDBY_ENTER };
+                    if ui.add_enabled(!self.wipe.locked(), egui::Button::new(standby_label)).clicked() {
+                        self.cancel();
+                        self.standby.toggle();
+                        control_changed = true;
                     }
                 });
 
@@ -96,6 +111,11 @@ impl Preview {
                     let visible = rect.intersect(ui.clip_rect());
                     let corner = wipe_lock::corner(rect, visible);
                     let repaint_after = ctx.input(|input| {
+                        // Buttons resolve before replaying the raw batch. Do not reinterpret
+                        // its earlier board events under the mode just chosen by the button.
+                        if control_changed {
+                            return None;
+                        }
                         if !input.focused {
                             self.cancel();
                             return None;
@@ -106,16 +126,26 @@ impl Preview {
                             if locked {
                                 self.wipe.event(corner, at_ms, event);
                             }
-                            if let egui::Event::PointerButton {
+                            let black = self.standby.is_black();
+                            let position = match *event {
+                                egui::Event::PointerButton {
                                     pos,
                                     button: egui::PointerButton::Primary,
                                     ..
-                                } = *event
-                                    && !visible.contains(pos)
-                            {
+                                } => Some(pos),
+                                egui::Event::PointerMoved(pos) if black => Some(pos),
+                                _ => None,
+                            };
+                            if position.is_some_and(|p| {
+                                !visible.contains(p) || black && mapped.to_canvas(point(p)).is_none()
+                            }) {
                                 self.cancel();
                             } else {
                                 self.event(mapped, at_ms, event, sample);
+                            }
+                            if black && !self.standby.is_black() {
+                                self.cancel();
+                                break; // Nothing else in the wake batch touched a visible board.
                             }
                         }
                         let remaining = self.wipe.tick(
@@ -128,18 +158,25 @@ impl Preview {
                         }
                         remaining
                     });
+                    let black = self.standby.is_black();
                     let pointer = self.pointer.filter(|p| {
-                        !self.wipe.locked() && raw.to_canvas(point(*p)).is_some()
+                        !black && !self.wipe.locked() && raw.to_canvas(point(*p)).is_some()
                     });
-                    paint_board(
-                        ui,
-                        paint,
-                        rect,
-                        pointer,
-                        self.active.is_some(),
-                        self.pages.details(),
-                        self.flipped,
-                    );
+                    if black {
+                        ui.painter()
+                            .with_clip_rect(visible)
+                            .rect_filled(rect, 0., egui::Color32::BLACK);
+                    } else {
+                        paint_board(
+                            ui,
+                            paint,
+                            rect,
+                            pointer,
+                            self.active.is_some(),
+                            self.pages.details(),
+                            self.flipped,
+                        );
+                    }
                     if self.wipe.locked() && corner.is_positive() {
                         let painter = ui.painter().with_clip_rect(corner);
                         painter.rect_filled(corner, 5., paint.control);
@@ -151,7 +188,10 @@ impl Preview {
                             paint.ink,
                         );
                     }
-                    if let Some((r, m)) = pointer
+                    if black {
+                        ui.add(egui::Label::new(STANDBY_HINT).truncate())
+                            .on_hover_text(STANDBY_HINT);
+                    } else if let Some((r, m)) = pointer
                         .and_then(|p| Some((raw.to_canvas(point(p))?, mapped.to_canvas(point(p))?)))
                     {
                         ui.label(format!(
@@ -201,6 +241,7 @@ impl Preview {
         if self.viewport != Some(viewport) {
             self.active = None;
             self.wipe.cancel_hold();
+            self.standby.interrupt();
             self.last = None;
             self.pages.details_mut().clear();
             self.viewport = Some(viewport);
@@ -211,6 +252,7 @@ impl Preview {
         self.active = None;
         self.pointer = None;
         self.wipe.cancel_hold();
+        self.standby.interrupt();
     }
 
     fn event(
@@ -237,20 +279,29 @@ impl Preview {
             } => {
                 self.pointer = Some(pos);
                 if pressed {
+                    if self.active.is_some() {
+                        self.standby.interrupt();
+                    }
                     self.active = viewport.to_canvas(point(pos)).map(|_| {
                         let mut sim = TouchSimulator::new(viewport);
                         sim.set_locked(self.wipe.locked());
                         feed(&mut sim, ContactEvent::Press(point(pos)));
                         sim
                     });
-                } else if let Some(mut sim) = self.active.take()
-                    && let Some(gesture) = feed(&mut sim, ContactEvent::Release(point(pos)))
-                {
-                    self.last = Some(gesture);
-                    if let GestureKind::Swipe(direction) = gesture.kind {
-                        self.pages.swipe(direction, self.flipped);
+                } else {
+                    let gesture = self
+                        .active
+                        .take()
+                        .and_then(|mut sim| feed(&mut sim, ContactEvent::Release(point(pos))));
+                    if self.standby.is_black() {
+                        self.standby.release(at_ms, gesture);
+                    } else if let Some(gesture) = gesture {
+                        self.last = Some(gesture);
+                        if let GestureKind::Swipe(direction) = gesture.kind {
+                            self.pages.swipe(direction, self.flipped);
+                        }
+                        self.pages.details_mut().inspect(gesture, sample);
                     }
-                    self.pages.details_mut().inspect(gesture, sample);
                 }
             }
             egui::Event::PointerMoved(pos) => {
@@ -881,14 +932,14 @@ mod tests {
         assert!(jobs.try_recv().is_err());
     }
 
-    struct WipeFixture {
+    struct BoardFixture {
         app: App,
         ctx: egui::Context,
         jobs: mpsc::Receiver<Job>,
         time: f64,
     }
 
-    impl WipeFixture {
+    impl BoardFixture {
         fn new() -> Self {
             use vk_core::config::{Card, CardPlacement, Metric, Preset};
 
@@ -972,7 +1023,7 @@ mod tests {
 
     #[test]
     fn real_offline_wipe_lock_blocks_gestures_then_holds_at_physical_corner() {
-        let mut f = WipeFixture::new();
+        let mut f = BoardFixture::new();
         let original = f.app.draft.clone();
         let out = f.open();
         let mut status = crate::ui::tests::state("offline-wipe-mock", 1);
@@ -1041,7 +1092,7 @@ mod tests {
 
     #[test]
     fn real_offline_wipe_lock_cancels_interrupted_holds_and_resets_on_close() {
-        let mut f = WipeFixture::new();
+        let mut f = BoardFixture::new();
         let original = f.app.draft.clone();
         let out = f.open();
         let out = f.lock(&out);
@@ -1107,6 +1158,211 @@ mod tests {
         assert!(!f.app.touch_preview.wipe.locked());
         assert!(f.app.touch_preview.last.is_none());
         assert_eq!(f.app.draft, original);
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    fn standby_board(
+        f: &mut BoardFixture,
+        out: &egui::FullOutput,
+        center: egui::Pos2,
+    ) -> egui::FullOutput {
+        f.draw(0.1, click(label_pos(out, STANDBY_ENTER)));
+        let out = f.draw(0.1, vec![]);
+        label_pos(&out, STANDBY_EXIT);
+        label_pos(&out, STANDBY_HINT);
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape, egui::Shape::Rect(rect)
+                if rect.fill == egui::Color32::BLACK
+                    && rect.rect.width() > 650.
+                    && rect.rect.height() > 220.
+                    && rect.rect.contains(center)
+        )));
+        assert!(f.app.touch_preview.standby.is_black());
+        out
+    }
+
+    #[test]
+    fn real_standby_paints_only_black_until_two_complete_in_bounds_taps() {
+        let mut f = BoardFixture::new();
+        let original = f.app.draft.clone();
+        let out = f.open();
+        let (near, near2) = (board_pos(&out, 470., 170.), board_pos(&out, 478., 174.));
+        let out = f.draw(0.1, click(near));
+        let last = f.app.touch_preview.last;
+        let detail = f.app.touch_preview.pages.details().label();
+        assert_eq!(last.unwrap().kind, GestureKind::Tap);
+        standby_board(&mut f, &out, near);
+
+        // The pre-standby tap and a leftover release are not the first tap.
+        f.draw(0.08, vec![button(near, false)]);
+        let out = f.draw(0.08, click(near));
+        label_pos(&out, STANDBY_HINT);
+        assert!(f.app.touch_preview.standby.is_black());
+        assert!(!f.repaint_from_board());
+
+        let out = f.draw(0.09, vec![button(near2, true)]);
+        label_pos(&out, STANDBY_HINT);
+        assert!(f.app.touch_preview.standby.is_black());
+        let out = f.draw(0.07, vec![button(near2, false)]);
+        assert!(!f.app.touch_preview.standby.is_black());
+        board_pos(&out, 470., 170.); // the normal calibration guides returned
+        label_pos(&out, "离线预演页 1/2 · 工作画布");
+        label_pos(&out, detail.as_str());
+        assert_eq!(f.app.touch_preview.last, last);
+        assert_eq!(f.app.draft, original);
+        assert_eq!(f.app.preview_demand.load(Ordering::Relaxed), PREVIEW_OFF);
+        assert!(!f.app.history.available(false));
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_standby_rejects_expired_far_interrupted_and_non_tap_pairs() {
+        let mut f = BoardFixture::new();
+        let mut out = f.open();
+        let (near, far) = (board_pos(&out, 460., 160.), board_pos(&out, 710., 170.));
+        let outside = board_pos(&out, 464., -14.);
+        let cases = [
+            vec![(0.45, click(near))],
+            vec![(0.10, click(far))],
+            vec![(0.08, vec![button(near, false)]), (0.08, click(near))],
+            vec![(0.08, vec![egui::Event::PointerGone]), (0.08, click(near))],
+            vec![
+                (0.08, vec![egui::Event::WindowFocused(false)]),
+                (0.08, click(near)),
+            ],
+            vec![
+                (
+                    0.08,
+                    vec![
+                        egui::Event::PointerMoved(outside),
+                        egui::Event::PointerMoved(near),
+                    ],
+                ),
+                (0.08, click(near)),
+            ],
+            vec![
+                (0.08, vec![button(near, true)]),
+                (0.65, vec![button(near, false)]),
+                (0.08, click(near)),
+            ],
+            vec![
+                (0.06, vec![button(near, true)]),
+                (0.06, vec![egui::Event::PointerMoved(far)]),
+                (0.06, vec![button(far, false)]),
+                (0.06, click(near)),
+            ],
+            vec![
+                (0.06, vec![button(near, true)]),
+                (0.06, vec![egui::Event::PointerMoved(outside)]),
+                (0.06, vec![button(near, false)]),
+                (0.06, click(near)),
+            ],
+        ];
+        for (case, events) in cases.into_iter().enumerate() {
+            standby_board(&mut f, &out, near);
+            f.draw(0.08, click(near));
+            for (elapsed, input) in events {
+                out = f.draw(elapsed, input);
+            }
+            assert!(f.app.touch_preview.standby.is_black(), "case {case}");
+            label_pos(&out, "离线预演页 1/2 · 工作画布");
+            assert!(f.app.touch_preview.last.is_none());
+            f.draw(0.08, click(label_pos(&out, STANDBY_EXIT)));
+            out = f.draw(0.08, vec![]);
+            assert!(!f.app.touch_preview.standby.is_black());
+        }
+
+        standby_board(&mut f, &out, near);
+        f.draw(0.08, click(near));
+        f.draw_with_focus(0.07, vec![], false);
+        let out = f.draw(0.08, click(near));
+        assert!(f.app.touch_preview.standby.is_black());
+        f.draw(0.08, click(label_pos(&out, "关闭触控测试")));
+        assert!(!f.app.touch_preview.is_open());
+        let out = f.open();
+        label_pos(&out, STANDBY_ENTER);
+        assert!(!f.app.touch_preview.standby.is_black());
+        assert!(f.app.touch_preview.last.is_none());
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_wipe_lock_keeps_standby_entry_disabled_and_cannot_be_double_tapped_away() {
+        let mut f = BoardFixture::new();
+        let out = f.open();
+        let center = board_pos(&out, 465., 155.);
+        standby_board(&mut f, &out, center);
+        let out = f.draw(0.08, click(center));
+        let out = f.lock(&out);
+        assert!(!f.app.touch_preview.standby.is_black());
+        let mark = label_pos(&out, "2 秒");
+        let out = f.draw(0.08, click(label_pos(&out, STANDBY_ENTER)));
+        label_pos(&out, WIPE_HINT);
+        f.draw(0.08, click(mark));
+        let out = f.draw(0.11, click(mark));
+        label_pos(&out, WIPE_HINT);
+        assert!(f.app.touch_preview.wipe.locked());
+        assert!(!f.app.touch_preview.standby.is_black());
+        assert!(f.app.touch_preview.last.is_none());
+        assert!(!f.repaint_from_board());
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_standby_transitions_do_not_replay_other_taps_from_the_same_frame() {
+        let mut f = BoardFixture::new();
+        let out = f.open();
+        let center = board_pos(&out, 465., 155.);
+        let mut enters = click(center);
+        enters.extend(click(label_pos(&out, STANDBY_ENTER)));
+        f.draw(0.1, enters);
+        let out = f.draw(0.1, click(center));
+        label_pos(&out, STANDBY_HINT);
+        assert!(f.app.touch_preview.standby.is_black());
+        assert!(f.app.touch_preview.last.is_none());
+
+        let mut exits = click(center);
+        exits.extend(click(label_pos(&out, STANDBY_EXIT)));
+        let out = f.draw(0.1, exits);
+        board_pos(&out, 465., 155.);
+        assert!(!f.app.touch_preview.standby.is_black());
+        assert!(f.app.touch_preview.last.is_none());
+        assert!(
+            !f.app
+                .touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照")
+        );
+
+        let out = f.draw(0.1, vec![]);
+        standby_board(&mut f, &out, center);
+        f.draw(0.08, click(center));
+        let mut wakes = click(center);
+        wakes.extend(click(center));
+        let out = f.draw(0.12, wakes);
+        assert!(!f.app.touch_preview.standby.is_black());
+        assert!(f.app.touch_preview.last.is_none());
+        assert!(
+            !f.app
+                .touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照")
+        );
+
+        f.draw(0.12, click(board_pos(&out, 465., 155.)));
+        assert_eq!(f.app.touch_preview.last.unwrap().kind, GestureKind::Tap);
+        assert!(
+            f.app
+                .touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照")
+        );
         assert!(f.jobs.try_recv().is_err());
     }
 
