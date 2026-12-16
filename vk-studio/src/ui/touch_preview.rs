@@ -1,6 +1,7 @@
 //! Local single-pointer calibration board; it never sends device or OS actions.
 mod details;
 mod pages;
+mod wipe_lock;
 
 use super::{HEIGHT, Paint, WIDTH, egui, workspace};
 use vk_core::touch_sim::{
@@ -10,6 +11,8 @@ use vk_core::touch_sim::{
 use vk_core::{config::Config, monitor::Reading};
 
 const OPEN: &str = "离线触控测试";
+const WIPE_ENABLE: &str = "开启擦屏锁";
+const WIPE_HINT: &str = "擦屏锁已开启：按住测试板右上角约 2 秒解锁";
 pub(super) type FreshReading<'a> = (&'a str, &'a Reading);
 
 #[derive(Default)]
@@ -21,6 +24,7 @@ pub(super) struct Preview {
     viewport: Option<TouchViewport>,
     last: Option<Gesture>,
     pages: pages::Pages,
+    wipe: wipe_lock::WipeLock,
 }
 
 impl Preview {
@@ -67,7 +71,17 @@ impl Preview {
                 ui.set_width(width);
                 ui.heading(OPEN);
                 ui.label("用鼠标左键点按、长按或拖动。屏面左滑下一页、右滑上一页。不连接 HID，不控制实体屏或系统。");
-                ui.checkbox(&mut self.flipped, "模拟画面旋转 180°");
+                ui.horizontal(|ui| {
+                    let locked = self.wipe.locked();
+                    ui.add_enabled(
+                        !locked,
+                        egui::Checkbox::new(&mut self.flipped, "模拟画面旋转 180°"),
+                    );
+                    if ui.add_enabled(!locked, egui::Button::new(WIPE_ENABLE)).clicked() {
+                        self.cancel();
+                        self.wipe.enable();
+                    }
+                });
 
                 let native = egui::vec2(WIDTH as f32, HEIGHT as f32);
                 let height = (screen.height() - 258.).max(1.);
@@ -75,33 +89,48 @@ impl Preview {
                 let (slot, _) = ui
                     .allocate_exact_size(egui::vec2(width, native.y * scale), egui::Sense::hover());
                 let rect = egui::Rect::from_center_size(slot.center(), native * scale);
-                if let (Some(raw), Some(mapped)) =
+                let repaint_after = if let (Some(raw), Some(mapped)) =
                     (viewport(rect, false), viewport(rect, self.flipped))
                 {
                     self.update_viewport(mapped);
                     let visible = rect.intersect(ui.clip_rect());
-                    ctx.input(|input| {
-                        if input.focused {
-                            let at_ms = (input.time * 1000.) as u64;
-                            for event in &input.events {
-                                if let egui::Event::PointerButton {
+                    let corner = wipe_lock::corner(rect, visible);
+                    let repaint_after = ctx.input(|input| {
+                        if !input.focused {
+                            self.cancel();
+                            return None;
+                        }
+                        let at_ms = (input.time * 1000.) as u64;
+                        let locked = self.wipe.locked();
+                        for event in &input.events {
+                            if locked {
+                                self.wipe.event(corner, at_ms, event);
+                            }
+                            if let egui::Event::PointerButton {
                                     pos,
                                     button: egui::PointerButton::Primary,
                                     ..
                                 } = *event
                                     && !visible.contains(pos)
-                                {
-                                    self.cancel();
-                                } else {
-                                    self.event(mapped, at_ms, event, sample);
-                                }
+                            {
+                                self.cancel();
+                            } else {
+                                self.event(mapped, at_ms, event, sample);
                             }
-                        } else {
-                            self.cancel();
                         }
+                        let remaining = self.wipe.tick(
+                            at_ms,
+                            input.pointer.primary_down()
+                                && input.pointer.latest_pos().is_some_and(|p| corner.contains(p)),
+                        );
+                        if locked && !self.wipe.locked() {
+                            self.cancel(); // A release from the unlock hold is not a new gesture.
+                        }
+                        remaining
                     });
-
-                    let pointer = self.pointer.filter(|p| raw.to_canvas(point(*p)).is_some());
+                    let pointer = self.pointer.filter(|p| {
+                        !self.wipe.locked() && raw.to_canvas(point(*p)).is_some()
+                    });
                     paint_board(
                         ui,
                         paint,
@@ -111,6 +140,17 @@ impl Preview {
                         self.pages.details(),
                         self.flipped,
                     );
+                    if self.wipe.locked() && corner.is_positive() {
+                        let painter = ui.painter().with_clip_rect(corner);
+                        painter.rect_filled(corner, 5., paint.control);
+                        painter.text(
+                            corner.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "2 秒",
+                            egui::FontId::proportional(14.),
+                            paint.ink,
+                        );
+                    }
                     if let Some((r, m)) = pointer
                         .and_then(|p| Some((raw.to_canvas(point(p))?, mapped.to_canvas(point(p))?)))
                     {
@@ -118,10 +158,16 @@ impl Preview {
                             "原始模拟坐标 ({}, {}) · 画布坐标 ({}, {})",
                             r.x, r.y, m.x, m.y
                         ));
+                    } else if self.wipe.locked() {
+                        ui.add(egui::Label::new(WIPE_HINT).truncate()).on_hover_text(WIPE_HINT);
                     } else {
                         ui.label("原始模拟坐标 (—, —) · 画布坐标 (—, —)");
                     }
-                }
+                    repaint_after
+                } else {
+                    self.cancel();
+                    None
+                };
                 let label = self.last.map_or_else(
                     || "最近手势：—".to_owned(),
                     |g| {
@@ -142,15 +188,19 @@ impl Preview {
                 if ui.button("关闭触控测试").clicked() {
                     ui.close();
                 }
+                repaint_after
             });
         if modal.should_close() {
             *self = Self::default();
+        } else if let Some(remaining) = modal.inner {
+            ctx.request_repaint_after(remaining);
         }
     }
 
     fn update_viewport(&mut self, viewport: TouchViewport) {
         if self.viewport != Some(viewport) {
             self.active = None;
+            self.wipe.cancel_hold();
             self.last = None;
             self.pages.details_mut().clear();
             self.viewport = Some(viewport);
@@ -160,6 +210,7 @@ impl Preview {
     fn cancel(&mut self) {
         self.active = None;
         self.pointer = None;
+        self.wipe.cancel_hold();
     }
 
     fn event(
@@ -188,6 +239,7 @@ impl Preview {
                 if pressed {
                     self.active = viewport.to_canvas(point(pos)).map(|_| {
                         let mut sim = TouchSimulator::new(viewport);
+                        sim.set_locked(self.wipe.locked());
                         feed(&mut sim, ContactEvent::Press(point(pos)));
                         sim
                     });
@@ -276,7 +328,7 @@ fn paint_board(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{App, PREVIEW_OFF, View};
+    use crate::ui::{App, Job, PREVIEW_OFF, View};
     use std::sync::{Arc, atomic::Ordering, mpsc};
 
     fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
@@ -827,6 +879,235 @@ mod tests {
         assert_eq!(app.active, 0);
         assert!(!app.history.available(false));
         assert!(jobs.try_recv().is_err());
+    }
+
+    struct WipeFixture {
+        app: App,
+        ctx: egui::Context,
+        jobs: mpsc::Receiver<Job>,
+        time: f64,
+    }
+
+    impl WipeFixture {
+        fn new() -> Self {
+            use vk_core::config::{Card, CardPlacement, Metric, Preset};
+
+            let (tx, jobs) = mpsc::sync_channel(8);
+            let (_, reads) = mpsc::sync_channel(1);
+            let mut app = App::new(tx, reads, Arc::default(), Default::default(), None);
+            app.view = View::Device;
+            app.preview_demand.store(PREVIEW_OFF, Ordering::Relaxed);
+            app.draft.display.flip = true;
+            app.draft.cards = vec![Card {
+                placement: Some(CardPlacement {
+                    x: 400,
+                    y: 115,
+                    width: 150,
+                    height: 135,
+                }),
+                ..Card::metric(Metric::Cpu)
+            }];
+            app.draft.presets = vec![Preset {
+                name: "保存页".into(),
+                cards: vec![Card::metric(Metric::Gpu)],
+                visual: None,
+            }];
+            let ctx = egui::Context::default();
+            Paint::from(true, 0).apply(&ctx, true);
+            Self {
+                app,
+                ctx,
+                jobs,
+                time: 1.,
+            }
+        }
+
+        fn draw(&mut self, elapsed: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.draw_with_focus(elapsed, events, true)
+        }
+
+        fn draw_with_focus(
+            &mut self,
+            elapsed: f64,
+            events: Vec<egui::Event>,
+            focused: bool,
+        ) -> egui::FullOutput {
+            self.time += elapsed;
+            self.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720., 590.),
+                    )),
+                    time: Some(self.time),
+                    focused,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| self.app.draw_workspace(ctx),
+            )
+        }
+
+        fn open(&mut self) -> egui::FullOutput {
+            let pos = label_pos(&self.draw(0.1, vec![]), OPEN);
+            self.draw(0.1, click(pos));
+            self.draw(0.1, vec![])
+        }
+
+        fn lock(&mut self, out: &egui::FullOutput) -> egui::FullOutput {
+            self.draw(0.1, click(label_pos(out, WIPE_ENABLE)));
+            let out = self.draw(0.1, vec![]);
+            label_pos(&out, WIPE_HINT);
+            assert!(self.app.touch_preview.wipe.locked());
+            out
+        }
+
+        fn repaint_from_board(&self) -> bool {
+            self.ctx
+                .repaint_causes()
+                .iter()
+                .any(|cause| cause.file.ends_with("touch_preview.rs"))
+        }
+    }
+
+    #[test]
+    fn real_offline_wipe_lock_blocks_gestures_then_holds_at_physical_corner() {
+        let mut f = WipeFixture::new();
+        let original = f.app.draft.clone();
+        let out = f.open();
+        let mut status = crate::ui::tests::state("offline-wipe-mock", 1);
+        status.config = original.clone();
+        status.reading.cpu_pct = Some(0);
+        f.app.apply_status(status);
+        let center = board_pos(&out, 470., 170.);
+        let out = f.draw(0.1, click(center));
+        let last = f.app.touch_preview.last;
+        let detail = f.app.touch_preview.pages.details().label();
+        assert!(detail.starts_with(vk_core::config::Metric::Cpu.label()));
+        assert!(detail.contains("负载 0%"));
+        let out = f.lock(&out);
+        let working = "离线预演页 1/2 · 工作画布";
+        let corner = label_pos(&out, "2 秒");
+        let (left, right) = (board_pos(&out, 180., 190.), board_pos(&out, 770., 190.));
+        assert!(corner.x > right.x && corner.y < right.y);
+        let out = f.draw(0.1, click(label_pos(&out, "模拟画面旋转 180°")));
+        assert!(f.app.touch_preview.flipped);
+
+        f.draw(0.1, click(board_pos(&out, 105., 115.)));
+        f.draw(0.1, vec![button(left, true)]);
+        f.draw(0.7, vec![button(left, false)]);
+        f.draw(0.1, vec![button(right, true)]);
+        f.draw(0.12, vec![egui::Event::PointerMoved(left)]);
+        let out = f.draw(0.12, vec![button(left, false)]);
+        label_pos(&out, working);
+        label_pos(&out, detail.as_str());
+        assert_eq!(f.app.touch_preview.last, last);
+        assert!(!f.repaint_from_board());
+
+        let corner = label_pos(&out, "2 秒");
+        f.draw(0.1, vec![button(corner, true)]);
+        f.draw(
+            0.7,
+            vec![egui::Event::PointerMoved(corner + egui::vec2(3., 4.))],
+        );
+        let out = f.draw(1.29, vec![]);
+        label_pos(&out, WIPE_HINT);
+        assert!(
+            f.repaint_from_board(),
+            "only the pending hold asks for one deadline"
+        );
+        assert!(f.app.touch_preview.wipe.locked());
+        let out = f.draw(0.02, vec![]);
+        assert!(!f.app.touch_preview.wipe.locked());
+        assert!(f.app.touch_preview.active.is_none());
+        label_pos(&out, working);
+        f.draw(0.1, vec![button(corner, false)]);
+        assert_eq!(f.app.touch_preview.last, last);
+        assert!(!f.repaint_from_board());
+
+        f.draw(0.1, vec![button(right, true)]);
+        f.draw(0.12, vec![egui::Event::PointerMoved(left)]);
+        let out = f.draw(0.12, vec![button(left, false)]);
+        label_pos(&out, "离线预演页 2/2 · 保存页");
+        assert_eq!(
+            f.app.touch_preview.last.unwrap().kind,
+            GestureKind::Swipe(Direction::Right),
+        );
+        assert_eq!(f.app.draft, original);
+        assert_eq!(f.app.preview_demand.load(Ordering::Relaxed), PREVIEW_OFF);
+        assert!(!f.app.history.available(false));
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_offline_wipe_lock_cancels_interrupted_holds_and_resets_on_close() {
+        let mut f = WipeFixture::new();
+        let original = f.app.draft.clone();
+        let out = f.open();
+        let out = f.lock(&out);
+        let corner = label_pos(&out, "2 秒");
+        let outside = board_pos(&out, 760., 100.);
+
+        // Starting outside then entering is not an unlock, nor is reentering
+        // after a departure in the same raw input frame.
+        f.draw(0.1, vec![button(outside, true)]);
+        f.draw(0.25, vec![egui::Event::PointerMoved(corner)]);
+        f.draw(2.1, vec![]);
+        assert!(f.app.touch_preview.wipe.locked());
+        f.draw(0.1, vec![button(corner, false)]);
+
+        f.draw(0.1, vec![button(corner, true)]);
+        f.draw(0.3, vec![button(corner, false)]);
+        f.draw(2.1, vec![]);
+        assert!(f.app.touch_preview.wipe.locked());
+
+        let interruptions = [
+            vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerMoved(corner),
+            ],
+            vec![egui::Event::PointerGone, egui::Event::PointerMoved(corner)],
+            vec![egui::Event::WindowFocused(false)],
+            vec![button(corner, false)],
+            vec![button(outside, false)],
+        ];
+        for events in interruptions {
+            f.draw(0.1, vec![button(corner, true)]);
+            // The interruption must win if first observed at the deadline.
+            f.draw(2.01, events);
+            f.draw(2.1, vec![]);
+            assert!(f.app.touch_preview.wipe.locked());
+            assert!(!f.repaint_from_board());
+            f.draw(0.1, vec![button(corner, false)]);
+        }
+        f.draw(0.1, vec![button(corner, true)]);
+        f.draw_with_focus(0.35, vec![], false);
+        f.draw(2.1, vec![]);
+        assert!(f.app.touch_preview.wipe.locked());
+        assert!(!f.repaint_from_board());
+        f.draw(0.1, vec![button(corner, false)]);
+
+        // Closing intentionally still works, and a pending old hold cannot
+        // escape into the newly opened rehearsal.
+        f.draw(0.1, vec![button(corner, true)]);
+        f.draw(
+            0.4,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!f.app.touch_preview.is_open());
+        f.draw(2.1, vec![button(corner, false)]);
+        let out = f.open();
+        label_pos(&out, "离线预演页 1/2 · 工作画布");
+        assert!(!f.app.touch_preview.wipe.locked());
+        assert!(f.app.touch_preview.last.is_none());
+        assert_eq!(f.app.draft, original);
+        assert!(f.jobs.try_recv().is_err());
     }
 
     #[test]
