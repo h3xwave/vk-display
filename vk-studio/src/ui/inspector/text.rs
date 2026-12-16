@@ -40,6 +40,7 @@ pub(super) fn edit(ui: &mut egui::Ui, text: &mut String, reading: Option<&Readin
     ui.small(format!(
         "单行最多 {TEXT_TEMPLATE_LIMIT} 字，单位自行输入。未知或缺测显示 --。"
     ));
+    ui.small("已在设备页授权的本地 JSON 键可写为 #{ext.load}；值只在后台实时画面中显示。");
     if let Some(r) = reading {
         ui.add(egui::Label::new(format!("预览：{}", template::expand(text, r))).wrap());
     }

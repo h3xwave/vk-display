@@ -37,6 +37,11 @@ pub enum Request {
         base: u64,
         card: usize,
     },
+    /// An explicit device-settings action. Never accepted through Config/Update.
+    SetLocalJson {
+        instance: String,
+        settings: Option<crate::local_json::Settings>,
+    },
     SensorPage {
         offset: usize,
     },
@@ -323,6 +328,9 @@ pub struct State {
     pub autostart_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_controls: Option<MediaControls>,
+    /// Only support and enabled state are public; not names, paths or data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_json_configured: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensorPage {

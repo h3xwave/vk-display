@@ -68,16 +68,23 @@ pub fn import(path: &Path) -> io::Result<Preset> {
     if raw.len() > MAX {
         return Err(invalid("主题文件超过 64 KiB"));
     }
-    let doc: ThemeFile = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    let mut doc: ThemeFile = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     if doc.version != 1 {
         return Err(invalid("不支持这个主题文件版本"));
     }
     verify_portable(&doc.theme)?;
+    strip_local_bindings(&mut doc.theme);
     Ok(doc.theme)
 }
-/// Remove local paths from either portable format. Only a package can
-/// use the returned wallpaper path to re-encode background pixels.
+pub(crate) fn strip_local_bindings(theme: &mut Preset) {
+    for card in &mut theme.cards {
+        crate::monitor::template::strip_local_json_bindings(&mut card.text_template);
+    }
+}
+/// Remove local paths and bindings from either portable format. Only a package
+/// can use the returned wallpaper path to re-encode background pixels.
 pub(crate) fn strip_local_paths(theme: &mut Preset) -> String {
+    strip_local_bindings(theme);
     for image in theme
         .cards
         .iter_mut()

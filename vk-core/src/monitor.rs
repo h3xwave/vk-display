@@ -208,6 +208,9 @@ pub struct Reading {
     /// Private baseline for reapplying display-only transforms to the current sample.
     #[serde(skip)]
     pub calibration_input: Option<crate::calibration::Input>,
+    /// Only approved active text fields; never serialized or copied to Status.
+    #[serde(skip)]
+    pub local_json: crate::local_json::Values,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_watts: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +291,7 @@ impl Reading {
             cpu_origin: None,
             gpu_origin: None,
             calibration_input: None,
+            local_json: Default::default(),
             system_watts: self.system_watts,
             cpu_cores: self.cpu_cores,
             cpu_mhz: self.cpu_mhz,

@@ -3,7 +3,7 @@
 use crate::{
     config::Preset,
     monitor::{load_wallpaper, wallpaper_limits},
-    theme_file::{local_theme_path, strip_local_paths, verify_portable},
+    theme_file::{local_theme_path, strip_local_bindings, strip_local_paths, verify_portable},
 };
 use image::{ImageEncoder, ImageFormat, ImageReader, codecs::png::PngEncoder};
 use std::{
@@ -115,8 +115,9 @@ pub fn import(path: &Path) -> io::Result<Package> {
     }
     let mut raw = vec![0; layout_size];
     file.read_exact(&mut raw)?;
-    let theme: Preset = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    let mut theme: Preset = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     verify_portable(&theme)?;
+    strip_local_bindings(&mut theme);
     let mut png = Vec::new();
     file.take((MAX_IMAGE + 1) as u64).read_to_end(&mut png)?;
     if png.len() > MAX_IMAGE {
@@ -267,6 +268,79 @@ mod tests {
         let actual = renderer.render(&restored_cfg, &reading, &root, 0);
         assert!(actual.as_chunks::<4>().0.contains(&[111, 67, 42, 255]));
         assert!(renderer.wallpaper_warning.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_json_and_vktheme_never_activate_existing_local_json_keys() {
+        use crate::{
+            config::{Card, Config, Metric},
+            monitor::{Reading, template},
+        };
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        fs::create_dir(&root).unwrap();
+        let local = Config {
+            cards: vec![Card {
+                text_template: "私有 #{ext.temperature} CPU #{cpu_pct}%".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let original = Preset::capture("本地版面".into(), &local);
+        let read = Reading {
+            local_json: [("temperature".into(), "89321".into())].into(),
+            cpu_pct: Some(6),
+            ..Reading::default()
+        };
+        let mut local_draft = Config::default();
+        original.apply(&mut local_draft);
+        assert_eq!(
+            template::expand(&local_draft.cards[0].text_template, &read),
+            "私有 89321 CPU 6%"
+        );
+
+        let json = root.join("theme.json");
+        let package = root.join("theme.vktheme");
+        crate::theme_file::export(&json, original.clone()).unwrap();
+        export(&package, &root, original.clone()).unwrap();
+        for path in [&json, &package] {
+            let raw = fs::read(path).unwrap();
+            assert!(
+                !raw.windows(b"ext.temperature".len())
+                    .any(|slice| slice == b"ext.temperature")
+            );
+            assert!(!raw.windows(b"89321".len()).any(|slice| slice == b"89321"));
+        }
+        // A handcrafted shared file may contain the old token, even though our
+        // exports strip it. Both importers remove it without losing other text.
+        fs::write(
+            &json,
+            serde_json::to_vec(&serde_json::json!({"version":1,"theme":original})).unwrap(),
+        )
+        .unwrap();
+        let layout = serde_json::to_vec(&original).unwrap();
+        let mut bytes = Vec::from(MAGIC);
+        bytes.extend_from_slice(&(layout.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&layout);
+        fs::write(&package, bytes).unwrap();
+        for from_shared in [
+            crate::theme_file::import(&json).unwrap(),
+            import(&package).unwrap().prepare(&root).unwrap().0,
+        ] {
+            assert_eq!(
+                template::expand(&from_shared.cards[0].text_template, &read),
+                "私有 -- CPU 6%"
+            );
+            assert!(
+                template::local_json_keys(&from_shared.cards[0].text_template)
+                    .next()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            original.cards[0].text_template,
+            local.cards[0].text_template
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![deny(unsafe_op_in_unsafe_fn)]
+mod local_json;
 mod output_color;
 mod page_rotation;
 #[cfg(any(windows, test))]

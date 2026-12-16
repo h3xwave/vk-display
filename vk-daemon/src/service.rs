@@ -125,6 +125,7 @@ impl SamplingPlan {
                 hwinfo: "等待新采样".into(),
                 clock: current.clock,
                 clock_date: current.clock_date,
+                local_json: std::mem::take(&mut current.local_json),
                 ..Reading::default()
             };
         }
@@ -182,6 +183,7 @@ impl SamplingPlan {
             media: std::mem::take(&mut current.media),
             hwinfo: "采样超时，等待恢复".into(),
             clock_date: current.clock_date,
+            local_json: std::mem::take(&mut current.local_json),
             ..Reading::default()
         };
         true
@@ -205,6 +207,7 @@ impl SamplingPlan {
         self.display_smoothing.apply(&mut next, &cfg.sensor);
         next.clock = current.clock;
         next.clock_date = current.clock_date;
+        next.local_json.clone_from(&current.local_json);
         // Instrument shapes can change without changing the underlying network stream.
         if cfg.cards.iter().any(|c| {
             c.style == CardStyle::Trend || c.metric == Metric::Network && c.instrument.is_some()
@@ -399,6 +402,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             }
         })?;
     let mut reading = Reading::default();
+    let mut local_json = crate::local_json::Source::load(&p, !opts.boot_profile && !opts.demo);
+    let mut json_layout_changed = true;
     let mut sampling = SamplingPlan::new(&cfg);
     let mut rotation = Rotation::default();
     rotation.configure(&cfg);
@@ -474,6 +479,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Event::Pause => {
                     paused = !paused && !black;
+                    json_layout_changed = true;
                     if paused {
                         image_clock.stop(Instant::now());
                     }
@@ -507,6 +513,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             Ok(_) => {
                                 cfg = next;
                                 rotation.configure(&cfg);
+                                json_layout_changed = true;
                                 version.number += 1;
                                 version.dirty = true;
                                 save_due = Some(now + Duration::from_millis(300));
@@ -525,8 +532,15 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         if quit.load(Ordering::Relaxed) {
             break;
         }
-        controls_changed |= rotation.advance(&cfg, now, paused || black);
+        let page_changed = rotation.advance(&cfg, now, paused || black);
+        controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
+        if std::mem::take(&mut json_layout_changed) || page_changed {
+            updated |= local_json.bind(
+                crate::local_json::output_cards(output_cfg, paused || black),
+                &mut reading,
+            );
+        }
         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
             #[cfg(windows)]
             {
@@ -604,6 +618,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             updated |= media.pump(&mut reading, output_cfg);
         }
         if now >= health_due {
+            updated |= local_json.poll(now, &mut reading);
+            local_json.request();
             (ws, cpu) = health_sampler.read(now);
             let device = sink.health.lock().unwrap().clone();
             if device.desc != last_device {
@@ -771,6 +787,21 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             let mut state = true;
             match rq {
                 Request::State => {}
+                Request::SetLocalJson {
+                    instance: expected,
+                    settings,
+                } => {
+                    if expected != instance {
+                        response = Response::err("后台已重启，请先刷新");
+                    } else {
+                        controls_changed = true;
+                        let cards =
+                            crate::local_json::output_cards(rotation.output(&cfg), paused || black);
+                        if let Err(error) = local_json.configure(settings, cards, &mut reading) {
+                            response = Response::err(error);
+                        }
+                    }
+                }
                 Request::SensorPage { offset } => {
                     state = false;
                     response.sensors = Some(vk_core::ipc::SensorPage::from_rows(
@@ -887,6 +918,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     } else {
                         cfg = *config;
                         rotation.configure(&cfg);
+                        json_layout_changed = true;
                         #[cfg(windows)]
                         desktop.presets.publish(&cfg.presets);
                         if sampling.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now) {
@@ -913,7 +945,9 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     } else if !cfg.page_rotation.enabled {
                         response = Response::err("画布页轮播未启用");
                     } else {
-                        controls_changed |= rotation.set_hold(hold);
+                        let page_changed = rotation.set_hold(hold);
+                        controls_changed |= page_changed;
+                        json_layout_changed |= page_changed;
                     }
                 }
                 Request::Save => match cfg.save(&p) {
@@ -931,6 +965,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         frozen_map = None;
                     }
                     paused = true;
+                    json_layout_changed = true;
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
                     if let Err(e) = sink.control(|q| q.pause = true) {
@@ -939,6 +974,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Request::Resume => {
                     paused = false;
+                    json_layout_changed = true;
                     rotation.restart_wait();
                     frozen = None;
                     frozen_page = None;
@@ -955,6 +991,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Request::Black => {
                     black = true;
+                    json_layout_changed = true;
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
                     if let Err(e) = sink.control(|q| q.black = true) {
@@ -1083,6 +1120,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     #[cfg(not(windows))]
                     autostart_pending: false,
                     autostart_error: startup.error.map(str::to_owned),
+                    local_json_configured: local_json.configured(),
                     #[cfg(windows)]
                     media_controls: if opts.demo
                         || !sampling.music
@@ -2245,6 +2283,47 @@ mod tests {
             let motion = FrameMotion::current(&cfg, &reading, false, false, false, || false);
             assert_eq!(motion.active(), rpm == Some(1200));
         }
+    }
+
+    #[test]
+    fn local_json_survives_hardware_epochs_without_rearming_pdh() {
+        use vk_core::config::{Card, SensorSource};
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "#{ext.flow}".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let now = Instant::now();
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut reading = Reading {
+            local_json: [("flow".into(), "0".into())].into(),
+            ..Reading::default()
+        };
+        let mut sensor_due = now + cfg.sensor.sample_interval();
+        let original_due = sensor_due;
+        assert!(!plan.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now));
+        assert_eq!(sensor_due, original_due);
+        plan.apply(
+            plan.epoch,
+            Reading {
+                cpu_temp: Some(38),
+                ..Reading::default()
+            },
+            &mut reading,
+            &cfg,
+            now,
+            now,
+        );
+        assert_eq!(reading.local_json["flow"], "0");
+        assert!(plan.expire(now + plan.timeout(), &mut reading));
+        assert!(reading.cpu_temp.is_none());
+        assert_eq!(reading.local_json["flow"], "0");
+        cfg.sensor.source = SensorSource::Basic;
+        assert!(plan.sync_and_reschedule(&cfg, &mut reading, &mut sensor_due, now));
+        assert_eq!(reading.local_json["flow"], "0");
+        assert!(plan.status_reading(&reading).local_json.is_empty());
     }
 
     #[test]

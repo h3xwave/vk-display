@@ -7,6 +7,7 @@ pub mod icons;
 pub mod image_card;
 pub mod ipc;
 pub mod local_file;
+pub mod local_json;
 pub mod monitor;
 pub mod page_rotation;
 pub mod panel;

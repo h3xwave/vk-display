@@ -64,21 +64,56 @@ pub fn fields() -> impl Iterator<Item = (&'static str, &'static str)> {
     FIELDS.iter().map(|&(key, label, _)| (key, label))
 }
 
+fn next_token<'a>(text: &mut &'a str) -> Option<(&'a str, &'a str)> {
+    let (literal, tail) = (*text).split_once("#{")?;
+    let (key, rest) = tail.split_once('}')?;
+    *text = rest;
+    Some((literal, key))
+}
+
+pub fn local_json_keys(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || next_token(&mut text).map(|(_, key)| key)).filter_map(|key| {
+        key.strip_prefix("ext.")
+            .filter(|name| crate::local_json::valid_key(name))
+    })
+}
+
+/// Disable the binding (not the layout) in either direction of portable theme sharing.
+pub(crate) fn strip_local_json_bindings(template: &mut String) {
+    if !template.contains("#{ext.") {
+        return;
+    }
+    let mut text = template.as_str();
+    let mut line = String::with_capacity(text.len());
+    while let Some((literal, key)) = next_token(&mut text) {
+        line.push_str(literal);
+        if key.starts_with("ext.") {
+            line.push_str("--");
+        } else {
+            line.push_str("#{");
+            line.push_str(key);
+            line.push('}');
+        }
+    }
+    line.push_str(text);
+    *template = line;
+}
+
 /// Unknown keys and unavailable readings use the same placeholder as other cards.
 /// Leave an unfinished token visible while the user is still typing it.
 pub fn expand(mut text: &str, reading: &Reading) -> String {
     let mut line = String::with_capacity(text.len());
-    while let Some((literal, tail)) = text.split_once("#{") {
-        let Some((key, rest)) = tail.split_once('}') else {
-            break;
-        };
+    while let Some((literal, key)) = next_token(&mut text) {
         line.push_str(literal);
-        let value = FIELDS
-            .iter()
-            .find(|(id, _, _)| *id == key)
-            .and_then(|(_, _, read)| read(reading));
-        line.push_str(value.as_deref().unwrap_or("--"));
-        text = rest;
+        if let Some(name) = key.strip_prefix("ext.") {
+            line.push_str(reading.local_json.get(name).map_or("--", String::as_str));
+        } else {
+            let value = FIELDS
+                .iter()
+                .find(|(id, _, _)| *id == key)
+                .and_then(|(_, _, read)| read(reading));
+            line.push_str(value.as_deref().unwrap_or("--"));
+        }
     }
     line.push_str(text);
     // A preview can render an in-memory draft before Config::validate.
@@ -135,6 +170,53 @@ mod tests {
             "-- -- -- -- -- --"
         );
         assert_eq!(expand("", &r), "");
+    }
+
+    #[test]
+    fn local_binding_renders_real_pixels_but_does_not_enter_status() {
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "读数 #{ext.zero} · #{ext.missing} · #{cpu_pct}%".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let reading = Reading {
+            local_json: crate::local_json::selected_values(
+                br#"{"zero":0,"private":599287}"#,
+                &["zero".into(), "missing".into()],
+            )
+            .unwrap(),
+            cpu_pct: Some(25),
+            ..Reading::default()
+        };
+        let none = Reading {
+            local_json: Default::default(),
+            ..reading.clone()
+        };
+        assert_eq!(
+            expand(&cfg.cards[0].text_template, &reading),
+            "读数 0 · -- · 25%"
+        );
+        assert_eq!(
+            local_json_keys("#{ext.zero} #{ext.bad/key} #{ext.missing} #{ext.pending")
+                .collect::<Vec<_>>(),
+            ["zero", "missing"]
+        );
+        assert!(visible_reading_changed(&cfg, &none, &reading));
+        let wire = serde_json::to_value(&reading).unwrap();
+        assert!(wire.get("local_json").is_none());
+        assert!(reading.for_status().local_json.is_empty());
+        assert_eq!(wire, serde_json::to_value(reading.for_status()).unwrap());
+        let mut renderer = Renderer::new();
+        let root = Path::new(".");
+        let selected = renderer.render(&cfg, &reading, root, 0).to_vec();
+        assert_ne!(renderer.render(&cfg, &none, root, 0), selected);
+        cfg.cards[0].text_template = "读数 0 · -- · 25%".into();
+        assert_eq!(renderer.render(&cfg, &none, root, 0), selected);
+        cfg.cards[0].text_template = "读数 #{ext.zero}".into();
+        cfg.cards[0].visible = false;
+        assert!(!visible_reading_changed(&cfg, &none, &reading));
     }
 
     #[test]
