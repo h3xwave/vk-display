@@ -367,6 +367,8 @@ pub struct Card {
     pub placement: Option<CardPlacement>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text_template: String,
+    #[serde(skip_serializing_if = "disabled")]
+    pub text_tabular_digits: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_sum: Option<TextSum>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -402,6 +404,7 @@ impl Default for Card {
             instrument: None,
             placement: None,
             text_template: String::new(),
+            text_tabular_digits: false,
             text_sum: None,
             disk_letter: None,
             image: None,
@@ -411,7 +414,9 @@ impl Default for Card {
 impl Card {
     fn valid_template(&self) -> bool {
         if self.metric != Metric::Text {
-            return self.text_template.is_empty() && self.text_sum.is_none();
+            return self.text_template.is_empty()
+                && self.text_sum.is_none()
+                && !self.text_tabular_digits;
         }
         self.instrument.is_none()
             && self.text_template.chars().count() <= TEXT_TEMPLATE_LIMIT

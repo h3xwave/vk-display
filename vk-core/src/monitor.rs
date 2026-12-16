@@ -20,6 +20,7 @@ mod music;
 mod temperature_warning;
 pub mod template;
 mod text_font;
+mod text_numbers;
 pub use clock::ClockDate;
 pub use music::MusicProgress;
 pub use text_font::TextFont;

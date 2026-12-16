@@ -46,6 +46,10 @@ pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>
     ));
     ui.small("已在设备页授权的本地 JSON 键可写为 #{ext.load}；值只在后台实时画面中显示。");
     ui.small("本机推送数值用 #{cli.value}，需在设备页启用；值只在后台实时画面中显示。");
+    ui.checkbox(&mut card.text_tabular_digits, "纯数值等宽")
+        .on_hover_text(
+            "只对整行 ASCII 0–9（可带 +、- 和小数点）固定同位数的间距；带单位或其他文字保留原排版。",
+        );
     ui.label("组合指标");
     egui::ComboBox::from_id_salt("text_sum")
         .selected_text(card.text_sum.map_or("不使用组合指标", TextSum::label))
@@ -255,6 +259,22 @@ mod tests {
         assert!(locate(&mut app, "预览：合计 --").is_some());
         assert!(!app.draft.to_toml().unwrap().contains("text_sum"));
 
+        assert!(!app.draft.cards[0].text_tabular_digits);
+        click(&mut app, "纯数值等宽");
+        assert!(app.draft.cards[0].text_tabular_digits);
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert!(!app.draft.cards[0].text_tabular_digits);
+        click(&mut app, "纯数值等宽");
+        assert!(app.draft.cards[0].text_tabular_digits);
         click(&mut app, "不使用组合指标");
         click(&mut app, TextSum::NetworkTraffic.label());
         let text_card = app.draft.cards[0].clone();
@@ -262,6 +282,7 @@ mod tests {
         click(&mut app, Metric::Cpu.label());
         assert_eq!(app.draft.cards[0].metric, Metric::Cpu);
         assert!(app.draft.cards[0].text_sum.is_none());
+        assert!(!app.draft.cards[0].text_tabular_digits);
         assert!(app.draft.validate().is_ok());
         frame(
             &mut app,

@@ -67,6 +67,25 @@ impl TextFont {
         })
     }
 
+    pub(super) fn draw_number(
+        &mut self,
+        frame: &mut Pixmap,
+        tile: Tile,
+        line: &str,
+        ink: [u8; 4],
+    ) -> bool {
+        let attrs = self.attrs.as_attrs();
+        super::text_numbers::draw(
+            self.sizes
+                .iter_mut()
+                .rev()
+                .map(|buffer| (buffer, attrs.clone())),
+            (&mut self.font, &mut self.swash),
+            (frame, tile, ink),
+            line,
+        )
+    }
+
     pub(super) fn draw(
         &mut self,
         frame: &mut Pixmap,
@@ -254,6 +273,67 @@ mod tests {
             run.glyphs
                 .iter()
                 .all(|glyph| glyph.font_id == id && glyph.glyph_id != 0)
+        );
+    }
+
+    #[test]
+    fn proportional_figures_keep_existing_sign_and_point_glyphs_at_fixed_positions() {
+        let mut font =
+            TextFont::from_bytes(epaint_default_fonts::UBUNTU_LIGHT.to_vec(), "en".into()).unwrap();
+        // The public stock font has standard proportional figure alternates.
+        // Exercise them in-memory without shipping another font or changing the selector.
+        let mut attrs = font.attrs.as_attrs();
+        attrs
+            .font_features
+            .enable(cosmic_text::FeatureTag::new(b"pnum"));
+        let buffer = &mut font.sizes[2];
+        let mut sample = |text| {
+            buffer.set_wrap(&mut font.font, Wrap::None);
+            buffer.set_size(&mut font.font, None, None);
+            buffer.set_text(&mut font.font, text, &attrs, Shaping::Advanced);
+            let run = buffer.layout_runs().next().unwrap();
+            let original_width = run.line_w;
+            let original_symbols = [run.glyphs[0].glyph_id, run.glyphs[4].glyph_id];
+            let (fixed_width, glyphs) =
+                super::super::text_numbers::place(&mut font.font, run).unwrap();
+            let fixed_symbols = [&glyphs[0], &glyphs[4]].map(|g| (g.x, g.y, g.cache_key.glyph_id));
+            assert_eq!(original_symbols, fixed_symbols.map(|g| g.2));
+            (original_width, fixed_width, fixed_symbols)
+        };
+        let a = sample("-111.1");
+        let b = sample("-888.8");
+        assert_ne!(
+            a.0, b.0,
+            "fixture should have ordinary proportional figures"
+        );
+        assert_eq!((a.1, a.2), (b.1, b.2));
+
+        font.attrs
+            .font_features
+            .enable(cosmic_text::FeatureTag::new(b"pnum"));
+        let mut renderer = Renderer::new();
+        renderer.set_text_font(Some(font));
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "-111.1".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let root = Path::new(".");
+        let readings = Reading::default();
+        let original = renderer
+            .render_live(&cfg, &readings, root, 0, 0, None)
+            .to_vec();
+        cfg.cards[0].text_tabular_digits = true;
+        let fixed = renderer
+            .render_live(&cfg, &readings, root, 0, 0, None)
+            .to_vec();
+        assert_ne!(original, fixed, "not taking the new renderer path");
+        cfg.cards[0].text_template = "-888.8".into();
+        assert_ne!(
+            renderer.render_live(&cfg, &readings, root, 0, 0, None),
+            fixed
         );
     }
 

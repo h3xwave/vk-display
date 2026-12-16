@@ -189,10 +189,30 @@ impl Renderer {
         ink: [u8; 4],
     ) {
         let line = expand_card(card, reading);
-        if let Some(font) = &mut self.text_font
-            && font.draw(&mut self.frame, tile, &line, ink)
-        {
-            return;
+        let tabular = card.text_tabular_digits && super::text_numbers::eligible(&line);
+        if let Some(font) = &mut self.text_font {
+            if (tabular && font.draw_number(&mut self.frame, tile, &line, ink))
+                || font.draw(&mut self.frame, tile, &line, ink)
+            {
+                return;
+            }
+            // A selected face with missing glyphs retains the normal
+            // whole-line system fallback regardless of the option.
+        } else if tabular {
+            use cosmic_text::{Attrs, Family, Weight};
+            let normal = Attrs::new().family(Family::SansSerif);
+            if super::text_numbers::draw(
+                [
+                    (&mut self.big, normal.clone().weight(Weight::BOLD)),
+                    (&mut self.medium, normal.clone()),
+                    (&mut self.small, normal),
+                ],
+                (&mut self.font, &mut self.swash),
+                (&mut self.frame, tile, ink),
+                &line,
+            ) {
+                return;
+            }
         }
         let width = tile.w - 20;
         let size = self.clock_text_size(&line, width, 2);
@@ -211,6 +231,97 @@ mod tests {
         monitor::{FanReading, visible_reading_changed},
     };
     use std::path::Path;
+
+    #[test]
+    fn tabular_option_is_omitted_by_default_and_leaves_mixed_or_missing_text_unchanged() {
+        let mut r = Renderer::new();
+        let input = Reading {
+            gpu_temp: Some(8),
+            ..Default::default()
+        };
+        let missing = Reading::default();
+        let root = Path::new(".");
+        let mut c = Config {
+            cards: vec![Card::metric(Metric::Text)],
+            ..Default::default()
+        };
+        for (template, reading) in [("温度 #{gpu_temp}°C", &input), ("#{gpu_temp}", &missing)] {
+            c.cards[0].text_template = template.into();
+            c.cards[0].text_tabular_digits = false;
+            let legacy = c.to_toml().unwrap();
+            assert!(!legacy.contains("text_tabular_digits"));
+            let baseline = r.render_live(&c, reading, root, 0, 0, None).to_vec();
+            c.cards[0].text_tabular_digits = true;
+            assert_eq!(r.render_live(&c, reading, root, 0, 0, None), baseline);
+        }
+        assert!(c.to_toml().unwrap().contains("text_tabular_digits = true"));
+        let mut card = Card::metric(Metric::Cpu);
+        card.text_tabular_digits = true;
+        c.cards = vec![card];
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn selected_face_missing_a_numeric_sign_falls_back_to_plain_system_pixels() {
+        let mut renderer = Renderer::new();
+        let mut c = Config {
+            cards: vec![Card {
+                text_template: "-111.1".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Default::default()
+        };
+        let root = Path::new(".");
+        let reading = Reading::default();
+        let ordinary = renderer
+            .render_live(&c, &reading, root, 0, 0, None)
+            .to_vec();
+        // This ordinary public face contains the ASCII digits for keycaps,
+        // but has no hyphen or decimal point on its single-face text path.
+        let mut selected = super::super::TextFont::from_bytes(
+            epaint_default_fonts::NOTO_EMOJI_REGULAR.to_vec(),
+            renderer.text_font_locale().to_owned(),
+        )
+        .unwrap();
+        let tile = super::super::tiles(&c)[0];
+        assert!(!selected.draw_number(&mut renderer.frame, tile, "-111.1", [255; 4]));
+        assert!(!selected.draw(&mut renderer.frame, tile, "-111.1", [255; 4]));
+        assert!(renderer.set_text_font(Some(selected)));
+        for enabled in [true, false] {
+            c.cards[0].text_tabular_digits = enabled;
+            assert_eq!(
+                renderer.render_live(&c, &reading, root, 0, 0, None),
+                ordinary
+            );
+        }
+    }
+
+    #[test]
+    fn tabular_option_roundtrips_in_config_and_v1_theme() {
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let mut c = Config {
+            cards: vec![Card {
+                text_template: "#{gpu_temp}".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            c.cards[0].text_tabular_digits = enabled;
+            assert_eq!(toml::from_str::<Config>(&c.to_toml().unwrap()).unwrap(), c);
+            let source = Preset::capture("Numeric".into(), &c);
+            let package = root.join(format!("{enabled}.vktheme"));
+            crate::theme_package::export(&package, &root, source).unwrap();
+            let (decoded, assets) = crate::theme_package::import(&package)
+                .unwrap()
+                .prepare(&root)
+                .unwrap();
+            assert!(assets.is_none());
+            assert_eq!(decoded.cards, c.cards);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn literal_unicode_adjacent_repeated_and_incomplete_tokens_do_not_run_expressions() {
