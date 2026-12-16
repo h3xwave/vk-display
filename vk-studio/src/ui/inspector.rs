@@ -365,41 +365,43 @@ impl App {
         let card = &mut self.draft.cards[self.active];
         title(ui, "组件形状与样式", paint);
         section(ui, paint, |u| {
-            u.label(eyebrow("组件形状", paint));
-            let shape = card
-                .instrument
-                .as_ref()
-                .map_or(InstrumentShape::Rectangle, |i| i.shape);
-            if let Some(choice) = shape_options(u, paint, shape) {
-                set_shape(card, choice);
-            }
-            if card.instrument.is_some()
-                && !matches!(card.metric, Metric::Fan | Metric::SystemPower)
-                && u.button("恢复经典矩形")
-                    .on_hover_text("保留配色、位置和经典显示选项；清除仪表专用选项。可撤销。")
-                    .clicked()
-            {
-                restore_classic(card);
-            }
-            if let Some(i) = &mut card.instrument
-                && radial(i.shape)
-            {
-                u.label(eyebrow("表盘弧度", paint));
-                u.horizontal(|u| {
-                    u.spacing_mut().item_spacing.x = 3.;
-                    let width = (u.available_width() - 6.) / 3.;
-                    for (arc, label) in [
-                        (DialArc::Deg270, "270°"),
-                        (DialArc::Deg360, "360°"),
-                        (DialArc::Deg180, "180°"),
-                    ] {
-                        if segment(u, label, i.arc == arc, width, paint, SegmentTone::Neutral)
-                            .clicked()
-                        {
-                            i.arc = arc;
+            if card.metric != Metric::Disk {
+                u.label(eyebrow("组件形状", paint));
+                let shape = card
+                    .instrument
+                    .as_ref()
+                    .map_or(InstrumentShape::Rectangle, |i| i.shape);
+                if let Some(choice) = shape_options(u, paint, shape) {
+                    set_shape(card, choice);
+                }
+                if card.instrument.is_some()
+                    && !matches!(card.metric, Metric::Fan | Metric::SystemPower)
+                    && u.button("恢复经典矩形")
+                        .on_hover_text("保留配色、位置和经典显示选项；清除仪表专用选项。可撤销。")
+                        .clicked()
+                {
+                    restore_classic(card);
+                }
+                if let Some(i) = &mut card.instrument
+                    && radial(i.shape)
+                {
+                    u.label(eyebrow("表盘弧度", paint));
+                    u.horizontal(|u| {
+                        u.spacing_mut().item_spacing.x = 3.;
+                        let width = (u.available_width() - 6.) / 3.;
+                        for (arc, label) in [
+                            (DialArc::Deg270, "270°"),
+                            (DialArc::Deg360, "360°"),
+                            (DialArc::Deg180, "180°"),
+                        ] {
+                            if segment(u, label, i.arc == arc, width, paint, SegmentTone::Neutral)
+                                .clicked()
+                            {
+                                i.arc = arc;
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
             settings_rule(u, paint);
             let before = card.metric;
@@ -415,7 +417,10 @@ impl App {
                     });
             });
             if card.metric != before {
-                if card.metric == Metric::Fan && card.instrument.is_none() {
+                card.disk_letter = None;
+                if card.metric == Metric::Disk {
+                    card.instrument = None;
+                } else if card.metric == Metric::Fan && card.instrument.is_none() {
                     set_shape(card, InstrumentShape::Dial);
                 } else if card.metric != Metric::Fan
                     && let Some(i) = &mut card.instrument
@@ -474,6 +479,42 @@ impl App {
                     sample_stale,
                     i.fan_id.as_deref(),
                     i.fan_field,
+                ));
+            } else if card.metric == Metric::Disk {
+                let selected = card
+                    .disk_letter
+                    .map_or_else(|| "自动：首个本地卷".into(), |d| format!("{d}:"));
+                egui::ComboBox::from_id_salt("disk_volume")
+                    .width(u.available_width())
+                    .selected_text(selected)
+                    .show_ui(u, |u| {
+                        u.selectable_value(&mut card.disk_letter, None, "自动：首个本地卷");
+                        for volume in reading.into_iter().flat_map(|r| &r.disk_volumes) {
+                            u.selectable_value(
+                                &mut card.disk_letter,
+                                Some(volume.letter),
+                                format!("{}:", volume.letter),
+                            );
+                        }
+                    });
+                let font = |b: u64| format!("{:.1} GiB", b as f64 / 1_073_741_824.);
+                if let Some(volume) = reading.and_then(|r| r.disk_volume(card.disk_letter)) {
+                    if let Some(space) = volume.space {
+                        u.small(format!(
+                            "{}: 可用 {} / 总量 {}",
+                            volume.letter,
+                            font(space.available_bytes),
+                            font(space.total_bytes)
+                        ));
+                    } else {
+                        u.small(format!("{}: 当前无容量读数", volume.letter));
+                    }
+                } else {
+                    u.small("当前没有该本地卷的容量读数。");
+                }
+                u.small(reading.map_or_else(
+                    || vk_core::disk_capacity::machine_io_label(None, None),
+                    |r| r.machine_disk_io_label(),
                 ));
             } else {
                 u.add(egui::Label::new(eyebrow(metric_info(card.metric).1, paint)).wrap());
@@ -864,6 +905,7 @@ fn metric_info(metric: Metric) -> (&'static str, &'static str) {
         Metric::Gpu => ("硬件监控", "显示显卡负载、显存和功耗。"),
         Metric::Memory => ("硬件监控", "显示内存用量与占用比例。"),
         Metric::Network => ("网络监控", "显示当前上传和下载速率。"),
+        Metric::Disk => ("硬件监控", "显示所选本地卷的容量。"),
         Metric::Music => ("媒体播放", "显示曲目、艺人和可用的封面。"),
         Metric::Clock => ("时间", "显示本机时间，可在显示选项里隐藏日期和星期。"),
         Metric::Fan => ("硬件监控", "读取当前可用风扇遥测，不控制硬件。"),
@@ -954,6 +996,7 @@ fn metric_icon(p: &egui::Painter, c: egui::Pos2, m: Metric, color: Color32) {
                 line(x, 2., x, 6.);
             }
         }
+        Metric::Disk => super::canvas_stage::component_icon(p, c, m, color),
         Metric::Network => {
             line(-5., 7., -5., -6.);
             line(-5., -6., -8., -3.);
@@ -1062,6 +1105,88 @@ mod tests {
                 "the inspector only edits the draft"
             );
         }
+    }
+
+    #[test]
+    fn disk_inspector_selects_a_real_volume_and_shows_full_not_missing() {
+        use vk_core::disk_capacity::{DiskSpace, DiskVolume};
+        fn find(shape: &egui::Shape, expected: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == expected => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                egui::Shape::Vec(parts) => parts.iter().find_map(|s| find(s, expected)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        let paint = Paint::from(true, 0);
+        paint.apply(&ctx, true);
+        let (tx, _) = mpsc::sync_channel(2);
+        let (_, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+        let mut state = super::super::tests::state("disk-picker", 3);
+        state.config.cards = vec![Card::metric(Metric::Disk)];
+        state.reading.disk_volumes = vec![
+            DiskVolume {
+                letter: 'C',
+                space: DiskSpace::new(256 << 30, 128 << 30),
+            },
+            DiskVolume {
+                letter: 'G',
+                space: DiskSpace::new(512 << 30, 0),
+            },
+        ];
+        state.reading.disk_read_bps = Some(0.);
+        state.reading.disk_write_bps = Some(1_048_576.);
+        app.apply_status(state);
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300., 920.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.inspector_ui(ui, paint));
+                },
+            )
+        };
+        let click = |app: &mut App, label| {
+            let result = frame(app, vec![]);
+            let pos = result
+                .shapes
+                .iter()
+                .find_map(|s| find(&s.shape, label).filter(|p| s.clip_rect.contains(*p)))
+                .unwrap_or_else(|| panic!("missing disk selector label {label}"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(app, vec![button(false)]);
+        };
+        frame(&mut app, vec![]);
+        click(&mut app, "自动：首个本地卷");
+        click(&mut app, "G:");
+        assert_eq!(app.draft.cards[0].disk_letter, Some('G'));
+        assert!(
+            frame(&mut app, vec![])
+                .shapes
+                .iter()
+                .any(|s| { find(&s.shape, "全机读 0 B/s · 写 1.0 MiB/s").is_some() })
+        );
+        assert!(
+            frame(&mut app, vec![])
+                .shapes
+                .iter()
+                .any(|s| { find(&s.shape, "G: 可用 0.0 GiB / 总量 512.0 GiB").is_some() })
+        );
     }
 
     #[test]

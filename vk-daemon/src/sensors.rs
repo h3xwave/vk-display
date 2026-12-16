@@ -17,6 +17,10 @@ pub struct Basic {
     #[cfg(windows)]
     disk_io: Option<crate::disk_io::DiskIoSampler>,
     #[cfg(windows)]
+    disks: Vec<vk_core::disk_capacity::DiskVolume>,
+    #[cfg(windows)]
+    next_disk_capacity: Instant,
+    #[cfg(windows)]
     nvml: Option<crate::nvml::Nvml>,
     #[cfg(windows)]
     retry_nvml: Instant,
@@ -75,6 +79,10 @@ impl Basic {
             disk_io: (!demo)
                 .then(|| crate::disk_io::DiskIoSampler::new(Sensors::default().stale_after())),
             #[cfg(windows)]
+            disks: Vec::new(),
+            #[cfg(windows)]
+            next_disk_capacity: Instant::now(),
+            #[cfg(windows)]
             nvml: None,
             #[cfg(windows)]
             retry_nvml: Instant::now(),
@@ -127,6 +135,10 @@ impl Basic {
                 down: Some(2_400_000),
                 disk_read_bps: Some(6_291_456.),
                 disk_write_bps: Some(1_572_864.),
+                disk_volumes: vec![vk_core::disk_capacity::DiskVolume {
+                    letter: 'C',
+                    space: vk_core::disk_capacity::DiskSpace::new(512 << 30, 306 << 30),
+                }],
                 music: music.then(|| Music {
                     title: "霓虹轨道 · 演示".into(),
                     artist: "VK Display".into(),
@@ -155,6 +167,11 @@ impl Basic {
         if now >= self.next_cpu_clock {
             self.sys.refresh_cpu_frequency();
             self.next_cpu_clock = now + Duration::from_secs(2);
+        }
+        #[cfg(windows)]
+        if now >= self.next_disk_capacity {
+            self.disks = crate::disk_capacity::read();
+            self.next_disk_capacity = now + Duration::from_secs(2);
         }
         self.sys.refresh_memory();
         self.net.refresh(true);
@@ -186,6 +203,8 @@ impl Basic {
             disk_read_bps: disk.and_then(|rates| rates.read_bytes_per_second),
             #[cfg(windows)]
             disk_write_bps: disk.and_then(|rates| rates.write_bytes_per_second),
+            #[cfg(windows)]
+            disk_volumes: self.disks.clone(),
             hwinfo: match source {
                 SensorSource::Basic => "仅基础采集",
                 _ => "HWiNFO 不可用",

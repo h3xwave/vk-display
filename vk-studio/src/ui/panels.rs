@@ -894,7 +894,7 @@ enum DockChoice {
     Add(Card),
 }
 
-const DOCK_ENTRIES: [DockEntry; 12] = [
+const DOCK_ENTRIES: [DockEntry; 13] = [
     DockEntry::metric(Metric::Fan, "风扇转速"),
     DockEntry::metric(Metric::Cpu, "CPU 处理器"),
     DockEntry::metric(Metric::Gpu, "GPU 显卡"),
@@ -907,6 +907,7 @@ const DOCK_ENTRIES: [DockEntry; 12] = [
     DockEntry::instrument(Metric::Gpu, InstrumentShape::Capsule, "胶囊卡片"),
     DockEntry::instrument(Metric::Memory, InstrumentShape::Ring, "环形进度"),
     DockEntry::instrument(Metric::Network, InstrumentShape::Asymmetric, "自定义异形"),
+    DockEntry::metric(Metric::Disk, "磁盘容量"),
 ];
 
 impl DockEntry {
@@ -1215,7 +1216,7 @@ mod status_tests {
     }
 
     #[test]
-    fn component_dock_exposes_twelve_actions_and_routes_each_click_to_the_draft_only() {
+    fn component_dock_exposes_all_actions_and_routes_each_click_to_the_draft_only() {
         use vk_core::config::Metric;
         for width in [430., 720.] {
             for (n, entry) in DOCK_ENTRIES.iter().enumerate() {
