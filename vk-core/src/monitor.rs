@@ -1108,7 +1108,7 @@ pub fn wallpaper_thumbnail(name: &str, root: &Path) -> io::Result<(usize, usize,
     Ok((img.width() as usize, img.height() as usize, img.into_raw()))
 }
 
-fn load_wallpaper(name: &str, root: &Path) -> io::Result<image::DynamicImage> {
+pub(crate) fn load_wallpaper(name: &str, root: &Path) -> io::Result<image::DynamicImage> {
     if name.is_empty()
         || name.len() > 2048
         || name.contains("://")
@@ -1128,16 +1128,21 @@ fn load_wallpaper(name: &str, root: &Path) -> io::Result<image::DynamicImage> {
             return Err(io::Error::other("背景只支持本机磁盘路径"));
         }
     }
-    if std::fs::metadata(&path)?.len() > 32 * 1024 * 1024 {
-        return Err(io::Error::other("背景文件最大 32 MiB"));
+    let metadata = std::fs::metadata(&path)?;
+    if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
+        return Err(io::Error::other("背景必须是最大 32 MiB 的普通文件"));
     }
     let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    reader.limits(wallpaper_limits());
+    reader.decode().map_err(io::Error::other)
+}
+
+pub(crate) fn wallpaper_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(96 * 1024 * 1024);
-    reader.limits(limits);
-    reader.decode().map_err(io::Error::other)
+    limits
 }
 fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
     if b.path.is_empty() {

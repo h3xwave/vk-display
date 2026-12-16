@@ -16,7 +16,7 @@ struct ThemeFile {
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
-fn local_json(p: &Path) -> io::Result<()> {
+pub(crate) fn local_theme_path(p: &Path, extension: &str) -> io::Result<()> {
     let s = p.to_str().ok_or_else(|| invalid("无法识别主题文件路径"))?;
     if s.starts_with("\\")
         || s.starts_with("//")
@@ -24,13 +24,16 @@ fn local_json(p: &Path) -> io::Result<()> {
         || !p
             .extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+            .is_some_and(|s| s.eq_ignore_ascii_case(extension))
     {
-        return Err(invalid("仅接受本地 .json 文件"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("仅接受本地 .{extension} 文件"),
+        ));
     }
     Ok(())
 }
-fn verify(p: &Preset) -> io::Result<()> {
+pub(crate) fn verify_portable(p: &Preset) -> io::Result<()> {
     if p.name.chars().any(char::is_control) {
         return Err(invalid("主题名含控制字符"));
     }
@@ -47,7 +50,7 @@ fn verify(p: &Preset) -> io::Result<()> {
     .validate()
 }
 pub fn import(path: &Path) -> io::Result<Preset> {
-    local_json(path)?;
+    local_theme_path(path, "json")?;
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(invalid("主题必须是普通本地文件"));
     }
@@ -62,15 +65,15 @@ pub fn import(path: &Path) -> io::Result<Preset> {
     if doc.version != 1 {
         return Err(invalid("不支持这个主题文件版本"));
     }
-    verify(&doc.theme)?;
+    verify_portable(&doc.theme)?;
     Ok(doc.theme)
 }
 pub fn export(path: &Path, mut theme: Preset) -> io::Result<()> {
-    local_json(path)?;
+    local_theme_path(path, "json")?;
     if let Some(v) = &mut theme.visual {
         v.background.path.clear();
     }
-    verify(&theme)?;
+    verify_portable(&theme)?;
     let raw =
         serde_json::to_vec_pretty(&ThemeFile { version: 1, theme }).map_err(io::Error::other)?;
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -299,7 +302,7 @@ mod tests {
     fn rejects_theme_requesting_local_file_access() {
         let mut theme = Preset::midnight_aurora();
         theme.visual.as_mut().unwrap().background.path = "image.png".into();
-        assert!(verify(&theme).is_err());
-        assert!(local_json(Path::new("//remote/share/theme.json")).is_err());
+        assert!(verify_portable(&theme).is_err());
+        assert!(local_theme_path(Path::new("//remote/share/theme.json"), "json").is_err());
     }
 }
