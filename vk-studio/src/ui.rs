@@ -1004,7 +1004,7 @@ impl App {
                     {
                         let target =
                             drag.target(pointer - drag.view.screen.min, drag.view.scale, &bounds);
-                        target.paint(&painter, r, size, paint.blue, &drag);
+                        target.paint(&painter, r, size, paint.blue, &drag, !released);
                         if released && target.placement != drag.initial {
                             self.draft.cards[drag.index].placement = Some(target.placement);
                         }

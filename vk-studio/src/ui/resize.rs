@@ -153,6 +153,19 @@ fn axis(
     }
 }
 
+fn canvas_alignment(start: u16, length: u16, low: u16, high: u16, center: u16) -> Option<u16> {
+    let end = start + length;
+    if start == low {
+        Some(low)
+    } else if end == high {
+        Some(high)
+    } else if start + end == 2 * center {
+        Some(center)
+    } else {
+        None
+    }
+}
+
 impl Target {
     pub(super) fn paint(
         &self,
@@ -161,6 +174,7 @@ impl Target {
         scale: f32,
         blue: Color32,
         drag: &PlacementDrag,
+        during_drag: bool,
     ) {
         let p = painter.with_clip_rect(screen);
         let to = self.placement;
@@ -182,11 +196,38 @@ impl Target {
             Stroke::new(2_f32, blue),
             StrokeKind::Inside,
         );
+        // Report exact alignment of the existing move result; these are not
+        // new snap targets. Neighbor guides keep their existing priority.
+        let (vertical, horizontal) =
+            if during_drag && drag.snapped && drag.grip == Align2::CENTER_CENTER {
+                (
+                    self.vertical.or_else(|| {
+                        canvas_alignment(
+                            to.x,
+                            to.width,
+                            CardPlacement::LEFT,
+                            CardPlacement::RIGHT,
+                            WIDTH as u16 / 2,
+                        )
+                    }),
+                    self.horizontal.or_else(|| {
+                        canvas_alignment(
+                            to.y,
+                            to.height,
+                            CardPlacement::TOP,
+                            CardPlacement::BOTTOM,
+                            HEIGHT as u16 / 2,
+                        )
+                    }),
+                )
+            } else {
+                (self.vertical, self.horizontal)
+            };
         for stroke in [
             Stroke::new(3_f32, Color32::from_black_alpha(100)),
             Stroke::new(1.5_f32, Color32::from_rgb(64, 244, 202)),
         ] {
-            if let Some(x) = self.vertical {
+            if let Some(x) = vertical {
                 let x = if drag.flipped { WIDTH as u16 - x } else { x };
                 p.vline(
                     screen.left() + f32::from(x) * scale,
@@ -194,7 +235,7 @@ impl Target {
                     stroke,
                 );
             }
-            if let Some(y) = self.horizontal {
+            if let Some(y) = horizontal {
                 let y = if drag.flipped { HEIGHT as u16 - y } else { y };
                 p.hline(
                     screen.x_range(),

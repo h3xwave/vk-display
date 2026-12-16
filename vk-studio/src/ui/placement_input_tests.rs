@@ -237,6 +237,21 @@ fn layer_rail_actions_use_shared_undoable_draft() {
     assert!(!c.app.draft.cards[0].visible);
 }
 
+fn alignment_lines(output: &FullOutput) -> Vec<[Pos2; 2]> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if stroke.color == Color32::from_rgb(64, 244, 202) =>
+            {
+                Some(*points)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn automatic_neighbor_guides_match_the_committed_edges_and_never_enter_the_job_queue() {
     for flip in [false, true] {
@@ -252,18 +267,7 @@ fn automatic_neighbor_guides_match_the_committed_edges_and_never_enter_the_job_q
             let to = start + vec2(26., 147.) * c.scale() * corner.to_sign();
             let output = c.frame(vec![Event::PointerMoved(to)]);
             c.assert_unedited();
-            let guides: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::LineSegment { points, stroke }
-                        if stroke.color == Color32::from_rgb(64, 244, 202) =>
-                    {
-                        Some(points)
-                    }
-                    _ => None,
-                })
-                .collect();
+            let guides = alignment_lines(&output);
             assert_eq!(guides.len(), if snap { 2 } else { 0 });
             if snap {
                 let p = c.point(316., 347.);
@@ -296,6 +300,135 @@ fn automatic_neighbor_guides_match_the_committed_edges_and_never_enter_the_job_q
             );
             assert!(c.jobs.try_recv().is_err());
         }
+    }
+}
+
+fn canvas_alignment_editor(flip: bool, snap: bool) -> Canvas {
+    let mut c = Canvas::new(Zoom::Half, flip, snap, false, vec2(1220., 780.));
+    let mut state = tests::state("placement", 4);
+    state.config = c.app.draft.clone();
+    state.config.cards[0].placement = Some(CardPlacement {
+        width: 160,
+        height: 104,
+        ..ORIGINAL
+    });
+    c.app.apply_status(state);
+    c.frame(vec![]);
+    c
+}
+
+fn move_toward(c: &mut Canvas, x: u16, y: u16) -> (Pos2, FullOutput) {
+    let initial = c.app.draft.cards[0].placement.unwrap();
+    let start = c.start(Align2::CENTER_CENTER);
+    let delta = vec2(
+        f32::from(x) - f32::from(initial.x),
+        f32::from(y) - f32::from(initial.y),
+    );
+    let sign = if c.app.draft.display.flip { -1. } else { 1. };
+    let end = start + delta * c.scale() * sign;
+    (end, c.frame(vec![Event::PointerMoved(end)]))
+}
+
+#[test]
+fn free_body_move_draws_canvas_center_and_limits_without_changing_the_grid_result() {
+    let center = (WIDTH as u16 / 2, HEIGHT as u16 / 2);
+    let low = (CardPlacement::LEFT, CardPlacement::TOP);
+    let high = (CardPlacement::RIGHT, CardPlacement::BOTTOM);
+    for flip in [false, true] {
+        for ((x, y), line) in [
+            ((center.0 - 80, center.1 - 52), center),
+            (low, low),
+            ((high.0 - 160, high.1 - 104), high),
+        ] {
+            let mut c = canvas_alignment_editor(flip, true);
+            let before = c.app.draft.cards[0].placement.unwrap();
+            let (end, out) = move_toward(&mut c, x, y);
+            assert_eq!(c.app.draft.cards[0].placement, Some(before));
+            assert!(!c.app.history.available(false));
+            assert!(
+                c.jobs.try_recv().is_err(),
+                "an overlay is not a draft update"
+            );
+            let guides = alignment_lines(&out);
+            assert_eq!(guides.len(), 2, "flip={flip} {line:?}");
+            let expected = c.point(f32::from(line.0), f32::from(line.1));
+            assert!(
+                guides
+                    .iter()
+                    .any(|l| l.iter().all(|v| (v.x - expected.x).abs() < 0.01))
+            );
+            assert!(
+                guides
+                    .iter()
+                    .any(|l| l.iter().all(|v| (v.y - expected.y).abs() < 0.01))
+            );
+            assert!(alignment_lines(&c.frame(vec![button(end, false)])).is_empty());
+            assert_eq!(
+                c.app.draft.cards[0].placement,
+                Some(CardPlacement { x, y, ..before })
+            );
+            c.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+            assert_eq!(c.app.draft.cards[0].placement, Some(before));
+            assert!(!c.app.history.available(false), "one move is one Undo");
+        }
+    }
+}
+
+#[test]
+fn canvas_alignment_disappears_on_cancel_or_pure_preview_and_never_appears_outside_free_moves() {
+    for blocker in [
+        "escape",
+        "clean",
+        "snap_off",
+        "ordinary_grid",
+        "locked",
+        "automatic",
+    ] {
+        let mut c = canvas_alignment_editor(false, blocker != "snap_off");
+        if matches!(blocker, "locked" | "automatic") {
+            let mut state = tests::state("placement", 5);
+            state.config = c.app.draft.clone();
+            if blocker == "locked" {
+                state.config.cards[0].locked = true;
+            } else {
+                state.config.cards[0].placement = None;
+            }
+            c.app.apply_status(state);
+            c.frame(vec![]);
+        }
+        let before = c.app.draft.cards.clone();
+        let (end, out) = if matches!(blocker, "locked" | "automatic") {
+            let start = canvas_card_body(&c, 0);
+            let end = start + vec2(34., 24.);
+            c.frame(vec![Event::PointerMoved(start)]);
+            c.frame(vec![button(start, true)]);
+            (end, c.frame(vec![Event::PointerMoved(end)]))
+        } else if blocker == "ordinary_grid" {
+            move_toward(&mut c, 408, 136)
+        } else {
+            move_toward(&mut c, 400, 128)
+        };
+        assert_eq!(
+            egui::DragAndDrop::has_payload_of_type::<CardDrag>(&c.ctx),
+            blocker == "automatic",
+        );
+        let shown = matches!(blocker, "escape" | "clean");
+        assert_eq!(
+            alignment_lines(&out).len(),
+            if shown { 2 } else { 0 },
+            "{blocker}"
+        );
+        let stopped = if blocker == "clean" {
+            c.app.clean = true;
+            c.frame(vec![])
+        } else {
+            c.frame(vec![key(Key::Escape, Modifiers::NONE)])
+        };
+        assert!(alignment_lines(&stopped).is_empty(), "{blocker}");
+        assert!(!egui::DragAndDrop::has_any_payload(&c.ctx), "{blocker}");
+        assert!(alignment_lines(&c.frame(vec![button(end, false)])).is_empty());
+        assert_eq!(c.app.draft.cards, before);
+        assert!(!c.app.history.available(false));
     }
 }
 
