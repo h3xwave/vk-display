@@ -101,6 +101,7 @@
 - **目标**：打 tag 自动产出"签名安装包 + 便携 ZIP + `SHA256SUMS` + Release notes"。
 - **REL-4a 便携包预检（独立于签名和安装器）**：`check.yml` 进入默认分支后，有写权限的维护者可在 **Actions → Rust off-device checks → Run workflow** 选择可信分支。推送和 PR 仍只构建、验证，不上传便携包。
 - **获取与核验**：在手动运行的 Windows x64 MSVC 构建、解包 smoke 和 SHA-256 复核通过后，从该次运行的 Artifacts 下载 `vk-portable-preflight-<提交>-<尝试号>`（保留 7 天）。解开外层归档，用 `Get-FileHash .\vk-display-*-windows-x64-portable.zip -Algorithm SHA256` 核对**内层** ZIP、同名 `.sha256` 和预检日志。校验值不等于签名；产物按仓库权限可见，不创建标签或 GitHub Release。即便可下载，也不能替代该提交的全部 CI 和真机验收。
+- **REL-4b 离线材料核对（候选）**：按[发布材料验单](packaging/windows/RELEASE-MATERIALS.md)核对明确版本的 Setup、便携 ZIP、Release notes 与目录根的 `SHA256SUMS`。只读、不执行归档中的内容；摘要一致不是签名、真实 CI、原生验收或发布批准。
 - **要点**：新增 `release.yml`（tag 触发）；构建矩阵 Win x64；签名；`package_portable.py` 复用；发布前在 runner 上跑安装→启动→升级→卸载 smoke；产物留存与校验和公开。
 - **依赖**：REL-1、REL-2。
 - **验收**：`v0.2.0` tag 一次跑通，Release 页面三类产物齐全且校验和可复核。
