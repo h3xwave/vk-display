@@ -4,7 +4,12 @@ use vk_core::{
     monitor::{Reading, template},
 };
 
-pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>) {
+pub(super) fn edit(
+    ui: &mut egui::Ui,
+    card: &mut Card,
+    reading: Option<&Reading>,
+    role_fans: template::RoleFans<'_>,
+) {
     let text = &mut card.text_template;
     if ui
         .add(
@@ -17,38 +22,14 @@ pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>
     {
         text.retain(is_template_char);
     }
-    let used = text.chars().count();
-    egui::ComboBox::from_id_salt("text_fields")
-        .selected_text("追加指标")
-        .width(ui.available_width())
-        .show_ui(ui, |ui| {
-            for (key, label) in template::fields() {
-                let token = format!("#{{{key}}}");
-                let button = ui.add_enabled(
-                    used + token.chars().count() <= TEXT_TEMPLATE_LIMIT,
-                    egui::Button::selectable(false, label),
-                );
-                let button = if key == template::CPU_GPU_WATTS_KEY {
-                    button.on_hover_text(format!(
-                        "{token}\n只加总 CPU 和 GPU 的当前显示功耗，不含其他部件，不是插座实测。"
-                    ))
-                } else if key == template::CPU_GPU_MAX_TEMP_KEY {
-                    button.on_hover_text(format!(
-                        "{token}\n取 CPU 和 GPU 当前显示温度中较高的一项，单位 °C；两路缺一显示 --，不用于温度警告。"
-                    ))
-                } else if key == template::CPU_GPU_MAX_LOAD_KEY {
-                    button.on_hover_text(format!(
-                        "{token}\n取 CPU 和 GPU 当前负载中较高的一项，单位 %；两路缺一显示 --，不是历史峰值。"
-                    ))
-                } else {
-                    button.on_hover_text(&token)
-                };
-                if button.on_disabled_hover_text("剩余字符不足").clicked() {
-                    text.push_str(&token);
-                    ui.close();
-                }
-            }
-        });
+    append_picker(ui, text, "text_fields", "追加指标", template::fields());
+    append_picker(
+        ui,
+        text,
+        "role_fan_fields",
+        "追加风扇指标",
+        template::role_fan_fields(),
+    );
     ui.small(format!(
         "单行最多 {TEXT_TEMPLATE_LIMIT} 字，单位自行输入。未知或缺测显示 --。"
     ));
@@ -88,8 +69,67 @@ pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>
         }
     }
     if let Some(r) = reading {
-        ui.add(egui::Label::new(format!("预览：{}", template::expand_card(card, r))).wrap());
+        ui.add(
+            egui::Label::new(format!(
+                "预览：{}",
+                template::expand_card_with_fans(card, r, role_fans)
+            ))
+            .wrap(),
+        );
+    } else if template::uses_role_fans(&card.text_template) {
+        ui.add(
+            egui::Label::new(format!(
+                "预览：{}",
+                template::expand_card(card, &Reading::default())
+            ))
+            .wrap(),
+        );
     }
+}
+
+fn append_picker(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    id: &str,
+    title: &str,
+    fields: impl Iterator<Item = (&'static str, &'static str)>,
+) {
+    let used = text.chars().count();
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(title)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for (key, label) in fields {
+                let token = format!("#{{{key}}}");
+                let button = ui.add_enabled(
+                    used + token.chars().count() <= TEXT_TEMPLATE_LIMIT,
+                    egui::Button::selectable(false, label),
+                );
+                let button = if key == template::CPU_GPU_WATTS_KEY {
+                    button.on_hover_text(format!(
+                        "{token}\n只加总 CPU 和 GPU 的当前显示功耗，不含其他部件，不是插座实测。"
+                    ))
+                } else if key == template::CPU_GPU_MAX_TEMP_KEY {
+                    button.on_hover_text(format!(
+                        "{token}\n取 CPU 和 GPU 当前显示温度中较高的一项，单位 °C；两路缺一显示 --，不用于温度警告。"
+                    ))
+                } else if key == template::CPU_GPU_MAX_LOAD_KEY {
+                    button.on_hover_text(format!(
+                        "{token}\n取 CPU 和 GPU 当前负载中较高的一项，单位 %；两路缺一显示 --，不是历史峰值。"
+                    ))
+                } else if template::is_role_fan_field(key) {
+                    button.on_hover_text(format!(
+                        "{token}\n读取当前画布明确分配的风扇角色。没有绑定、读数缺失或绑定冲突时显示 --。"
+                    ))
+                } else {
+                    button.on_hover_text(&token)
+                };
+                if button.on_disabled_hover_text("剩余字符不足").clicked() {
+                    text.push_str(&token);
+                    ui.close();
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -250,6 +290,50 @@ mod tests {
         assert_eq!(app.draft.cards[0].text_template, "パワー３１ W。");
         assert!(app.draft.cards[0].text_tabular_units);
         assert!(locate(&mut app, "预览：パワー３１ W。").is_some());
+        use vk_core::{
+            config::{FanRole, Instrument},
+            monitor::FanReading,
+        };
+        for (role, id, rpm, duty_pct) in [
+            (FanRole::Cpu, "selected-cpu", Some(0), Some(0)),
+            (FanRole::Gpu, "selected-gpu", Some(1234), None),
+        ] {
+            app.draft.cards.push(Card {
+                instrument: Some(Instrument {
+                    fan_role: Some(role),
+                    fan_id: Some(id.into()),
+                    ..Default::default()
+                }),
+                ..Card::metric(Metric::Fan)
+            });
+            app.state.as_mut().unwrap().reading.fans.push(FanReading {
+                id: id.into(),
+                rpm,
+                duty_pct,
+                ..Default::default()
+            });
+        }
+        click(&mut app, "パワー３１ W。");
+        frame(
+            &mut app,
+            vec![select_all(), egui::Event::Paste("RPM ".into())],
+        );
+        let append_fan = |app: &mut App, label: &str| {
+            click(app, "追加风扇指标");
+            click(app, label);
+        };
+        append_fan(&mut app, "CPU 风扇 (RPM)");
+        append_fan(&mut app, "GPU 风扇 (RPM)");
+        assert_eq!(
+            app.draft.cards[0].text_template,
+            "RPM #{cpu_fan_rpm}#{gpu_fan_rpm}"
+        );
+        assert!(locate(&mut app, "预览：RPM 01234").is_some());
+        append_fan(&mut app, "CPU 风扇 PWM (%)");
+        append_fan(&mut app, "GPU 风扇 PWM (%)");
+        assert!(locate(&mut app, "预览：RPM 012340--").is_some());
+        app.state.as_mut().unwrap().sample_stale = true;
+        assert!(locate(&mut app, "预览：RPM --------").is_some());
         assert!(app.draft.validate().is_ok());
         assert!(jobs.try_recv().is_err());
         app.draft.cards[0].locked = true;

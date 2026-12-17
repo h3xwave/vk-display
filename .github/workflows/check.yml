@@ -108,7 +108,7 @@ jobs:
 
       - name: Install virtual display and CJK fonts
         if: runner.os == 'Linux'
-        timeout-minutes: 5
+        timeout-minutes: 25
         run: |
           if ! command -v xvfb-run >/dev/null || ! command -v xauth >/dev/null || ! test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc || ! test -e /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0; then
             echo "Updating apt indexes for Studio CI"

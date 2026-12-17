@@ -1,6 +1,6 @@
 //! Single-pass substitution of numeric readings; never evaluates expressions.
-use super::{Reading, Renderer, Tile, bytes_to_gb, ratio};
-use crate::config::{Card, TextSum, is_template_char};
+use super::{FanReading, Reading, Renderer, Tile, bytes_to_gb, ratio};
+use crate::config::{Card, FanRole, TextSum, is_template_char};
 use std::fmt::Display;
 
 type Field = (&'static str, &'static str, fn(&Reading) -> Option<String>);
@@ -111,8 +111,69 @@ const FIELDS: &[Field] = &[
     ),
 ];
 
+const ROLE_FIELDS: &[(&str, &str, FanRole, bool)] = &[
+    ("cpu_fan_rpm", "CPU 风扇 (RPM)", FanRole::Cpu, false),
+    ("cpu_fan_pwm", "CPU 风扇 PWM (%)", FanRole::Cpu, true),
+    ("gpu_fan_rpm", "GPU 风扇 (RPM)", FanRole::Gpu, false),
+    ("gpu_fan_pwm", "GPU 风扇 PWM (%)", FanRole::Gpu, true),
+];
+
 pub fn fields() -> impl Iterator<Item = (&'static str, &'static str)> {
     FIELDS.iter().map(|&(key, label, _)| (key, label))
+}
+
+pub fn role_fan_fields() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ROLE_FIELDS.iter().map(|&(key, label, _, _)| (key, label))
+}
+
+/// Only existing, explicitly assigned display channels; never serialized.
+#[derive(Clone, Copy, Default)]
+pub struct RoleFans<'a> {
+    cpu: Option<&'a FanReading>,
+    gpu: Option<&'a FanReading>,
+}
+
+impl<'a> RoleFans<'a> {
+    pub fn from_page(cards: &[Card], reading: &'a Reading) -> Self {
+        if reading.fans.is_empty() {
+            return Self::default();
+        }
+        let cpu = reading.fan_for_role(cards, FanRole::Cpu);
+        let gpu = reading.fan_for_role(cards, FanRole::Gpu);
+        if cpu.zip(gpu).is_some_and(|(a, b)| a.id == b.id) {
+            return Self::default();
+        }
+        Self { cpu, gpu }
+    }
+
+    fn value(self, key: &str) -> Option<String> {
+        if self.cpu.is_none() && self.gpu.is_none() {
+            return None;
+        }
+        let &(_, _, role, pwm) = ROLE_FIELDS.iter().find(|&&(id, ..)| id == key)?;
+        let fan = match role {
+            FanRole::Cpu => self.cpu,
+            FanRole::Gpu => self.gpu,
+        }?;
+        if pwm {
+            number(fan.duty_percent())
+        } else {
+            number(fan.rpm)
+        }
+    }
+}
+
+fn may_use_role_fans(text: &str) -> bool {
+    text.contains("#{cpu_fan_") || text.contains("#{gpu_fan_")
+}
+
+pub fn is_role_fan_field(key: &str) -> bool {
+    ROLE_FIELDS.iter().any(|&(id, ..)| key == id)
+}
+
+pub fn uses_role_fans(mut text: &str) -> bool {
+    may_use_role_fans(text)
+        && std::iter::from_fn(|| next_token(&mut text)).any(|(_, key)| is_role_fan_field(key))
 }
 
 fn next_token<'a>(text: &mut &'a str) -> Option<(&'a str, &'a str)> {
@@ -170,14 +231,32 @@ fn strip_bindings(template: &mut String, strip: impl Fn(&str) -> bool) {
 /// Unknown keys and unavailable readings use the same placeholder as other cards.
 /// Leave an unfinished token visible while the user is still typing it.
 pub fn expand(text: &str, reading: &Reading) -> String {
-    expand_with_sum(text, reading, None)
+    expand_with_sum(text, reading, None, RoleFans::default())
 }
 
 pub fn expand_card(card: &Card, reading: &Reading) -> String {
-    expand_with_sum(&card.text_template, reading, card.text_sum)
+    expand_card_with_fans(card, reading, RoleFans::default())
 }
 
-fn expand_with_sum(mut text: &str, reading: &Reading, sum: Option<TextSum>) -> String {
+pub fn expand_card_with_fans(card: &Card, reading: &Reading, role_fans: RoleFans<'_>) -> String {
+    expand_with_sum(&card.text_template, reading, card.text_sum, role_fans)
+}
+
+pub(super) fn expand_page_card(card: &Card, cards: &[Card], reading: &Reading) -> String {
+    let fans = if may_use_role_fans(&card.text_template) {
+        RoleFans::from_page(cards, reading)
+    } else {
+        RoleFans::default()
+    };
+    expand_card_with_fans(card, reading, fans)
+}
+
+fn expand_with_sum(
+    mut text: &str,
+    reading: &Reading,
+    sum: Option<TextSum>,
+    role_fans: RoleFans<'_>,
+) -> String {
     let mut line = String::with_capacity(text.len());
     while let Some((literal, key)) = next_token(&mut text) {
         line.push_str(literal);
@@ -191,6 +270,7 @@ fn expand_with_sum(mut text: &str, reading: &Reading, sum: Option<TextSum>) -> S
                     .iter()
                     .find(|(id, _, _)| *id == key)
                     .and_then(|(_, _, read)| read(reading))
+                    .or_else(|| role_fans.value(key))
             };
             line.push_str(value.as_deref().unwrap_or("--"));
         }
@@ -206,11 +286,12 @@ impl Renderer {
         &mut self,
         tile: Tile,
         card: &Card,
+        cards: &[Card],
         reading: &Reading,
         ink: [u8; 4],
         theme: Option<crate::theme_package::ThemeFont>,
     ) {
-        let line = expand_card(card, reading);
+        let line = expand_page_card(card, cards, reading);
         let layout = super::text_numbers::NumberLayout::for_line(
             &line,
             card.text_tabular_digits,
@@ -1167,6 +1248,103 @@ mod tests {
         assert_eq!(card.metric, Metric::Disk);
         assert!(card.disk_letter.is_none());
         assert!(card.image.is_none() && card.text_template.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_fan_role_text_uses_only_current_bound_samples_and_shares_no_ids() {
+        use crate::config::Instrument;
+        let binding = |role, id: &str| Card {
+            visible: false,
+            instrument: Some(Instrument {
+                fan_role: Some(role),
+                fan_id: Some(id.into()),
+                ..Default::default()
+            }),
+            ..Card::metric(Metric::Fan)
+        };
+        let sample = |id: &str, rpm, duty_pct| FanReading {
+            id: id.into(),
+            rpm,
+            duty_pct,
+            ..Default::default()
+        };
+        let mut cfg = Config {
+            cards: vec![
+                Card {
+                    text_template: "#{cpu_fan_rpm}/#{cpu_fan_pwm} #{gpu_fan_rpm}/#{gpu_fan_pwm}"
+                        .into(),
+                    ..Card::metric(Metric::Text)
+                },
+                binding(FanRole::Cpu, "assigned-cpu"),
+                binding(FanRole::Gpu, "assigned-gpu"),
+            ],
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let live = Reading {
+            fans: vec![
+                sample("assigned-gpu", Some(1220), None),
+                sample("assigned-cpu", Some(0), Some(0)),
+                sample("other-source", Some(980), Some(70)),
+            ],
+            ..Default::default()
+        };
+        let line = |cards: &[Card], r: &Reading| expand_page_card(&cards[0], cards, r);
+        assert_eq!(line(&cfg.cards, &live), "0/0 1220/--");
+        assert_eq!(line(&cfg.cards, &Reading::default()), "--/-- --/--");
+        let mut r = live.clone();
+        r.fans[0].duty_pct = Some(101);
+        r.fans[2].rpm = Some(0);
+        assert!(!visible_reading_changed(&cfg, &live, &r));
+        r.fans.remove(1);
+        assert_eq!(line(&cfg.cards, &r), "--/-- 1220/--");
+        assert!(visible_reading_changed(&cfg, &live, &r));
+        r.fans.push(live.fans[0].clone());
+        assert_eq!(line(&cfg.cards, &r), "--/-- --/--");
+        cfg.cards.push(binding(FanRole::Cpu, "other-source"));
+        assert_eq!(line(&cfg.cards, &live), "--/-- 1220/--");
+        cfg.cards.pop();
+        cfg.cards[2] = binding(FanRole::Gpu, "assigned-cpu");
+        assert_eq!(line(&cfg.cards, &live), "--/-- --/--");
+        cfg.cards[2] = binding(FanRole::Gpu, "assigned-gpu");
+        let mut renderer = Renderer::new();
+        let pixels = renderer.render(&cfg, &live, Path::new(""), 0).to_vec();
+        let mut literal = cfg.clone();
+        literal.cards[0].text_template = "0/0 1220/--".into();
+        assert_eq!(
+            renderer.render(&literal, &Reading::default(), Path::new(""), 0),
+            pixels
+        );
+        assert_ne!(
+            renderer.render(&cfg, &Reading::default(), Path::new(""), 0),
+            pixels
+        );
+
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let package = root.join("fan-role.vktheme");
+        crate::theme_package::export(
+            &package,
+            &root,
+            Preset::capture("Fans".into(), &cfg),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let bytes = std::fs::read(&package).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("assigned-"));
+        let (preset, _) = crate::theme_package::import(&package)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert_eq!(preset.cards[0].text_template, cfg.cards[0].text_template);
+        assert!(
+            preset.cards[1..]
+                .iter()
+                .all(|c| c.fan_role().is_none() && c.instrument.as_ref().unwrap().fan_id.is_none())
+        );
+        assert_eq!(line(&preset.cards, &live), "--/-- --/--");
         std::fs::remove_dir_all(root).unwrap();
     }
 

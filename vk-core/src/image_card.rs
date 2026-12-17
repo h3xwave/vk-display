@@ -499,18 +499,8 @@ fn distance_to_edge(coord: u32, origin: u32, size: u32) -> usize {
     offset.min(size - 1 - offset) as usize
 }
 
-// A role can have repeated cards for the same channel, but we never guess
-// between different assignments, duplicate readings, or an absent RPM.
 fn role_rpm(role: FanRole, cards: &[Card], reading: &Reading) -> Option<u32> {
-    let mut ids = cards
-        .iter()
-        .filter(|card| card.fan_role() == Some(role))
-        .filter_map(|card| card.instrument.as_ref()?.fan_id.as_deref());
-    let id = ids.next()?;
-    if ids.any(|other| other != id) {
-        return None;
-    }
-    reading.selected_fan(Some(id))?.rpm
+    reading.fan_for_role(cards, role)?.rpm
 }
 
 #[derive(Default)]
