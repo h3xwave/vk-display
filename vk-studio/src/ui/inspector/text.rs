@@ -59,7 +59,7 @@ pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>
             "只对整行 ASCII 0–9（可带 +、- 和小数点）固定同位数的间距；带单位或其他文字保留原排版。",
         );
     ui.checkbox(&mut card.text_tabular_units, "带单位数值等宽")
-        .on_hover_text("对明确分隔的 ASCII 数值与常见单位（如 48°C、31 W、12.5 KiB/s）固定数字格宽。中日文短标签可紧贴一个无符号整数，如 温度48°C、パワー31 W。保留整行字形；不明确的单位和混合方向沿用普通排版。");
+        .on_hover_text("对明确分隔的 ASCII 数值与常见单位（如 48°C、31 W、12.5 KiB/s）固定数字格宽。中日文短标签可紧贴一个无符号半角或全角整数，如 温度48°C、パワー３１ W。保留整行字形；混用两种数字、缺字或混合方向时沿用普通排版。");
     ui.label("组合指标");
     egui::ComboBox::from_id_salt("text_sum")
         .selected_text(card.text_sum.map_or("不使用组合指标", TextSum::label))
@@ -242,6 +242,14 @@ mod tests {
         assert!(card.text_tabular_units);
         assert!(!card.text_tabular_digits);
         assert!(locate(&mut app, "预览：温度69°C，正常").is_some());
+        click(&mut app, template);
+        frame(
+            &mut app,
+            vec![select_all(), egui::Event::Paste("パワー３１ W。".into())],
+        );
+        assert_eq!(app.draft.cards[0].text_template, "パワー３１ W。");
+        assert!(app.draft.cards[0].text_tabular_units);
+        assert!(locate(&mut app, "预览：パワー３１ W。").is_some());
         assert!(app.draft.validate().is_ok());
         assert!(jobs.try_recv().is_err());
         app.draft.cards[0].locked = true;

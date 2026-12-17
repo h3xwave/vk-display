@@ -205,6 +205,10 @@ mod tests {
         let mut missing = cfg.clone();
         missing.cards[0].text_template = "缺字仍可显示".into();
         let fallback = renderer.render(&missing, &reading, root, 0).to_vec();
+        let mut fullwidth = missing.clone();
+        fullwidth.cards[0].text_template = "温度４８°C，正常".into();
+        let ordinary_fullwidth = renderer.render(&fullwidth, &reading, root, 0).to_vec();
+        fullwidth.cards[0].text_tabular_units = true;
         let font = TextFont::from_bytes(
             epaint_default_fonts::HACK_REGULAR.to_vec(),
             renderer.text_font_locale().to_owned(),
@@ -229,6 +233,7 @@ mod tests {
             }
         }
         assert_eq!(renderer.render(&missing, &reading, root, 0), fallback);
+        assert!(renderer.render(&fullwidth, &reading, root, 0) == ordinary_fullwidth);
         assert_eq!(cfg.to_toml().unwrap(), settings);
         assert!(renderer.set_text_font(None));
         assert!(!renderer.set_text_font(None));
@@ -435,6 +440,8 @@ mod tests {
             "العربية #{gpu_temp} W",
             "GPU #{gpu_temp}°C ／ １ W",
             "GPU #{gpu_temp}°C / .5 W",
+            "温度４8°C",
+            "GPU #{gpu_temp}°C，温度４８°C",
         ] {
             cfg.cards[0].text_template = line.into();
             cfg.cards[0].text_tabular_units = false;
@@ -485,11 +492,23 @@ mod tests {
             ..Config::default()
         };
         let tile = super::super::tiles(&cfg)[0];
-        for template in ["温度#{gpu_temp}°C，正常", "パワー#{gpu_temp} W。"] {
-            cfg.cards[0].text_template = template.into();
-            let samples = [11, 88].map(|value| {
+        for (template, values) in [
+            ("温度#{gpu_temp}°C，正常", ["11", "88"]),
+            ("パワー#{gpu_temp} W。", ["11", "88"]),
+            ("温度#{gpu_temp}°C，正常", ["１１", "８８"]),
+            ("パワー#{gpu_temp} W。", ["１１", "８８"]),
+        ] {
+            let fullwidth = !values[0].is_ascii();
+            let samples = values.map(|value| {
+                // Metrics still expand to ASCII. A fullwidth sample is ordinary
+                // text typed into the card, not a different sensor formatter.
+                cfg.cards[0].text_template = if fullwidth {
+                    template.replace("#{gpu_temp}", value)
+                } else {
+                    template.into()
+                };
                 let reading = Reading {
-                    gpu_temp: Some(value),
+                    gpu_temp: value.parse().ok(),
                     ..Default::default()
                 };
                 cfg.cards[0].text_tabular_units = false;
@@ -501,8 +520,8 @@ mod tests {
                     .render_live(&cfg, &reading, root, 0, 0, None)
                     .to_vec();
                 let line = crate::monitor::template::expand_card(&cfg.cards[0], &reading);
-                let start = line.find(|ch: char| ch.is_ascii_digit()).unwrap();
-                let span = start..start + 2;
+                let start = line.find(value).unwrap();
+                let span = start..start + value.len();
 
                 // Measure the original fully shaped line. Some CI hosts do
                 // not have a face for the label. On those hosts the product
@@ -531,6 +550,7 @@ mod tests {
                 let mut columns = (i32::MAX, i32::MIN);
                 let mut anchors = Vec::new();
                 let mut digit_positions = Vec::new();
+                let mut distinct_fullwidth = fullwidth;
                 assert_eq!(natural_glyphs.len(), glyphs.len());
                 for (natural, fixed) in natural_glyphs.iter().zip(glyphs) {
                     assert_eq!(
@@ -538,6 +558,16 @@ mod tests {
                         (natural.font_id, natural.glyph_id)
                     );
                     if span.contains(&natural.start) {
+                        if fullwidth {
+                            let ch = line[natural.start..natural.end].chars().next().unwrap();
+                            let counterpart =
+                                char::from_digit(u32::from(ch) - u32::from('０'), 10).unwrap();
+                            let face = font.get_font(natural.font_id).unwrap();
+                            let nominal = face.rustybuzz().glyph_index(ch);
+                            distinct_fullwidth &= nominal
+                                == Some(ttf_parser::GlyphId(natural.glyph_id))
+                                && nominal != face.rustybuzz().glyph_index(counterpart);
+                        }
                         digit_positions.push(fixed.x);
                         renderer.swash.with_pixels(
                             font,
@@ -559,12 +589,12 @@ mod tests {
                 assert!(digit_positions[0] < digit_positions[1]);
                 assert!(columns.0 < columns.1);
                 assert!(!anchors.is_empty());
-                Some((fixed, used, columns, anchors))
+                Some((fixed, used, columns, anchors, distinct_fullwidth))
             });
             match samples {
                 [
-                    Some((narrow, narrow_width, a, narrow_anchors)),
-                    Some((wide, wide_width, b, wide_anchors)),
+                    Some((narrow, narrow_width, a, narrow_anchors, first_fullwidth)),
+                    Some((wide, wide_width, b, wide_anchors, second_fullwidth)),
                 ] => {
                     assert!((narrow_width - wide_width).abs() < 0.01, "{template}");
                     assert_eq!(narrow_anchors, wide_anchors, "{template}");
@@ -586,9 +616,18 @@ mod tests {
                         }
                     }
                     assert!(changed > 0, "digits must actually update: {template}");
-                    println!("software digit and unit pixels verified: {template}");
+                    if fullwidth {
+                        println!(
+                            "software fullwidth pixel geometry verified: {template}; original fullwidth glyph IDs distinct from ASCII: {}",
+                            first_fullwidth && second_fullwidth
+                        );
+                    } else {
+                        println!("software digit and unit pixels verified: {template}");
+                    }
                 }
-                [None, None] => println!("software ordinary fallback verified: {template}"),
+                [None, None] => {
+                    println!("software ordinary fallback verified: {template}, {values:?}")
+                }
                 _ => panic!("label coverage changed with the digit: {template}"),
             }
         }
