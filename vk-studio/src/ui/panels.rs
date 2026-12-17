@@ -604,6 +604,42 @@ impl App {
                         u.close();
                     }
                 });
+                if package {
+                    u.collapsing("V1 兼容副本", |u| {
+                        u.set_max_width(330.);
+                        let name = self
+                            .selected_theme
+                            .clone()
+                            .unwrap_or_else(|| "分享主题".to_owned());
+                        let copy = vk_core::theme_package::CompatibleV1::new(Preset::capture(
+                            name, &self.draft,
+                        ));
+                        u.small("只导出布局，不读取或打包壁纸、组件素材，不更改当前画布或预设。无法让所有旧版读取新版组件。");
+                        if copy.omissions().is_empty() {
+                            u.small("此画布没有需移除的兼容项。");
+                        } else {
+                            u.small("此副本会省略或重置：");
+                            egui::ScrollArea::vertical().max_height(140.).show(u, |u| {
+                                for change in copy.omissions() {
+                                    u.label(*change);
+                                }
+                            });
+                        }
+                        if u
+                            .add_enabled(ready, egui::Button::new("导出 V1 兼容副本"))
+                            .clicked()
+                        {
+                            self.start_theme_file(
+                                super::theme_io::Action::ExportCompatibleV1(
+                                    self.theme_path.trim().into(),
+                                    Box::new(copy),
+                                ),
+                                u.ctx(),
+                            );
+                            u.close();
+                        }
+                    });
+                }
             });
         if !menu_open {
             self.theme_io.selected_images.clear();

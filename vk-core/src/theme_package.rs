@@ -1,5 +1,6 @@
 //! Versioned portable layouts with optional static graphics, never archive paths.
 mod assets;
+mod compatibility;
 mod portable;
 #[cfg(test)]
 mod portable_tests;
@@ -9,6 +10,7 @@ use crate::{
     theme_file::{local_theme_path, strip_local_bindings, strip_local_paths, verify_portable},
 };
 pub use assets::{Asset, SavedAsset};
+pub use compatibility::CompatibleV1;
 use image::{ImageEncoder, ImageFormat, ImageReader, codecs::png::PngEncoder};
 use std::{
     fs::{self, File, OpenOptions},

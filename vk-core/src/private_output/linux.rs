@@ -1,4 +1,4 @@
-//! Pin ordinary directory components and publish complete bundles without replacement.
+//! Pin ordinary directory components and publish complete local files without replacement.
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, Mode, OFlags, RenameFlags},
@@ -20,11 +20,12 @@ pub(super) fn publish_new(
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let filename = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut directory = fs::open("/", DIRECTORY, Mode::empty())?;
+    let anchor = if path.is_absolute() { "/" } else { "." };
+    let mut directory = fs::open(anchor, DIRECTORY, Mode::empty())?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     for component in parent.components() {
         match component {
-            Component::RootDir => {}
+            Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => {
                 directory = fs::openat(&directory, name, DIRECTORY, Mode::empty())?;
             }
@@ -50,7 +51,7 @@ struct Stage<'a> {
 
 impl<'a> Stage<'a> {
     fn create(directory: &'a OwnedFd) -> io::Result<Self> {
-        let name = format!(".vk-diagnostic-{}.tmp", crate::config::random_id()?);
+        let name = format!(".vk-private-output-{}.tmp", crate::config::random_id()?);
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = fs::openat(directory, name.as_str(), flags, Mode::RUSR | Mode::WUSR)?;
@@ -74,7 +75,7 @@ impl<'a> Stage<'a> {
 
     fn publish(&mut self, destination: &std::ffi::OsStr) -> io::Result<()> {
         if !self.still_ours()? {
-            return Err(io::Error::other("diagnostic staging file changed"));
+            return Err(io::Error::other("private output staging file changed"));
         }
         match fs::renameat_with(
             self.directory,

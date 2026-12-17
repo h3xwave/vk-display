@@ -489,6 +489,79 @@ mod tests {
     }
 
     #[test]
+    fn compatible_v1_menu_lists_changes_and_writes_without_reading_assets_or_editing_draft() {
+        use vk_core::{config::WallpaperFit, image_card::ImageCard};
+        let (mut app, ctx, jobs) = studio();
+        let root = app.path.parent().unwrap().to_owned();
+        std::fs::create_dir(&root).unwrap();
+        let mut initial = state("compatible-copy", 12);
+        initial.config.background.path = "wallpaper-does-not-exist.png".into();
+        initial.config.background.wallpaper_fit = WallpaperFit::Contain;
+        initial.config.cards = vec![Card {
+            image: Some(ImageCard {
+                path: "component-does-not-exist.png".into(),
+                tint: Some([71, 90, 109]),
+                rounded_clip: true,
+                ..Default::default()
+            }),
+            ..Card::metric(Metric::Image)
+        }];
+        app.apply_status(initial);
+        let before = app.draft.clone();
+        let out = root.join("compatible.vktheme");
+        app.theme_path = out.to_str().unwrap().into();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "V1 兼容副本");
+        let start = Instant::now();
+        loop {
+            let frame = draw(&mut app, &ctx, DESKTOP, vec![]);
+            let labels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            if labels.contains(&"壁纸素材")
+                && labels.contains(&"图片单色着色")
+                && labels.contains(&"导出 V1 兼容副本")
+            {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3), "{labels:?}");
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert!(!out.exists(), "preview must not write a file");
+
+        click(&mut app, &ctx, DESKTOP, "导出 V1 兼容副本");
+        let start = Instant::now();
+        while app.theme_io.busy() {
+            draw(&mut app, &ctx, DESKTOP, vec![]);
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+        assert_eq!(app.draft, before);
+        assert!(!jobs.try_iter().any(|j| matches!(j, Job::DraftUpdate(_))));
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[..8], b"VKTHEME1");
+        let (theme, asset) = vk_core::theme_package::import(&out)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(asset.is_none());
+        assert_eq!(
+            theme.visual.unwrap().background.wallpaper_fit,
+            WallpaperFit::Cover
+        );
+        let image = theme.cards[0].image.as_ref().unwrap();
+        assert!(image.path.is_empty() && image.tint.is_none() && !image.rounded_clip);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn theme_file_menu_packs_background_and_imports_it_next_to_receiver_config() {
         let (mut app, ctx, _) = studio();
         let root = app.path.parent().unwrap().to_owned();

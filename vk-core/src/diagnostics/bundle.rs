@@ -1,7 +1,6 @@
 //! A bounded, two-entry, uncompressed ZIP; no input files are opened.
 use super::DiagnosticSnapshot;
-#[cfg(not(target_os = "linux"))]
-use std::fs::File;
+use crate::private_output::publish_new;
 use std::{
     io::{self, Write},
     path::Path,
@@ -21,9 +20,6 @@ The application saves this bundle locally; there is no upload.\n"
     .as_bytes();
 const MAX_JSON_BYTES: usize = 8 * 1024;
 const MAX_BUNDLE_BYTES: usize = 16 * 1024;
-
-#[cfg(target_os = "linux")]
-mod linux;
 
 pub(super) fn save(snapshot: &DiagnosticSnapshot, destination: &Path) -> io::Result<()> {
     validate_path(destination)?;
@@ -64,19 +60,6 @@ fn validate_path(path: &Path) -> io::Result<()> {
         return Err(invalid());
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn publish_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    crate::local_file::AnchoredFile::attach(path)?.publish_new(write)
-}
-
-#[cfg(target_os = "linux")]
-use linux::publish_new;
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn publish_new(_: &Path, _: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn encode(json: &[u8]) -> io::Result<Vec<u8>> {

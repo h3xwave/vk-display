@@ -15,6 +15,7 @@ pub mod monitor;
 pub mod page_rotation;
 pub mod panel;
 pub mod preview;
+mod private_output;
 mod protocol;
 pub mod recovery;
 pub mod spectrum;

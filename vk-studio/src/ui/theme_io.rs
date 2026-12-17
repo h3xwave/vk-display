@@ -11,6 +11,7 @@ use vk_core::{theme_file, theme_package};
 pub(super) enum Action {
     Import(PathBuf),
     Export(PathBuf, Box<Preset>, Vec<usize>),
+    ExportCompatibleV1(PathBuf, Box<theme_package::CompatibleV1>),
 }
 
 enum Finished {
@@ -98,6 +99,9 @@ impl App {
                         theme_file::export(&path, *theme).map(|()| Finished::Exported)
                     }
                     Action::Export(..) => Err(io::Error::other("图片素材只可打包到 .vktheme")),
+                    Action::ExportCompatibleV1(path, copy) => {
+                        copy.export(&path).map(|()| Finished::Exported)
+                    }
                 })
                 .map(|()| "正在处理主题文件…".into())
                 .unwrap_or_else(|e| format!("无法处理主题文件：{e}")),
