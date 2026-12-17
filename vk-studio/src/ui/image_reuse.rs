@@ -52,9 +52,9 @@ fn saved_choices(cards: &[Card], target: usize, root: &Path, temp: &Path) -> Vec
     if Reference::new(root.to_owned()).is_none() {
         return Vec::new();
     }
-    let Some(temp) = Reference::new(temp.to_owned()) else {
-        return Vec::new();
-    };
+    // An incomparable temp path (for example a DOS short alias in %TEMP%)
+    // must not hide every saved picture; it only costs the temp exclusion.
+    let temp = Reference::new(temp.to_owned());
     let target_image = cards[target].image.as_ref();
     let mut seen = Vec::with_capacity(MAX_CHOICES + 1);
     if let Some(current) = target_image
@@ -96,7 +96,11 @@ fn saved_choices(cards: &[Card], target: usize, root: &Path, temp: &Path) -> Vec
             let asset_type = picture_kind(image)?;
             let path = image.source(ImageSlot::Main)?;
             let lexical = reference(root, path)?;
-            if lexical.is_under(&temp) != Some(false)
+            let under_temp = match &temp {
+                Some(temp) => lexical.is_under(temp) != Some(false),
+                None => false,
+            };
+            if under_temp
                 || alternate
                     .as_ref()
                     .is_some_and(|path| lexical.equals(path) != Some(false))
@@ -300,6 +304,16 @@ mod tests {
             }),
             ..Card::metric(Metric::Image)
         }
+    }
+
+    #[test]
+    fn image_reuse_keeps_choices_when_the_temp_path_cannot_be_compared() {
+        let cards = vec![picture("existing.png"), picture("approved/main.png")];
+        let items = saved_choices(&cards, 0, synthetic_root(), Path::new("RUNNER~1"));
+        assert_eq!(
+            items.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            ["approved/main.png"]
+        );
     }
 
     #[test]
