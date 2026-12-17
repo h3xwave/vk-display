@@ -39,6 +39,9 @@ pub struct ImageCard {
     /// Clip the four corners of the component, without changing its source.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rounded_clip: bool,
+    /// Clip ordinary pictures to the ellipse inscribed in the card.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ellipse_clip: bool,
     /// Use an explicitly assigned local fan role for GIF playback only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gif_speed_role: Option<FanRole>,
@@ -57,6 +60,7 @@ impl Default for ImageCard {
             opacity: 100,
             tint: None,
             rounded_clip: false,
+            ellipse_clip: false,
             gif_speed_role: None,
             gif_speed_bands: None,
             temperature_swap: None,
@@ -68,6 +72,7 @@ impl ImageCard {
     pub(crate) fn valid(&self) -> bool {
         (10..=200).contains(&self.scale)
             && self.opacity <= 100
+            && !(self.rounded_clip && self.ellipse_clip)
             && (self.path.is_empty()
                 || local_format(&self.path).is_some()
                 || cfg!(windows) && self.video_clip())
@@ -465,6 +470,14 @@ fn rounded_corner(tile: Tile) -> Option<&'static Mask> {
     }))
 }
 
+fn ellipse_corner(w: u32, h: u32) -> Option<Mask> {
+    // Store only the upper-left quadrant; coverage mirrors across both axes.
+    let mut mask = Mask::new(w.div_ceil(2), h.div_ceil(2))?;
+    let oval = PathBuilder::from_oval(tiny_skia::Rect::from_xywh(0., 0., w as f32, h as f32)?)?;
+    mask.fill_path(&oval, FillRule::Winding, true, Transform::identity());
+    Some(mask)
+}
+
 // The paint loop visits only pixels in the original card rectangle, even
 // when drawn against an edge of the frame.
 fn distance_to_edge(coord: u32, origin: u32, size: u32) -> usize {
@@ -492,11 +505,15 @@ pub(crate) struct Cache {
     // pass the alternate's fixed-volume check on Windows.
     items: HashMap<(PathBuf, ImageSlot), Option<Asset>>,
     gif_rates: HashMap<PathBuf, Rate>,
+    ellipses: HashMap<(u32, u32), (Option<Mask>, bool)>,
     elapsed: Duration,
 }
 
 impl Cache {
     pub fn retain<'a>(&mut self, root: &Path, names: impl Iterator<Item = (ImageSlot, &'a str)>) {
+        // Keep only dimensions used in the preceding render. Moving a card
+        // does not invalidate coverage; resizing never builds an unbounded cache.
+        self.ellipses.retain(|_, (_, used)| std::mem::take(used));
         if !self.items.is_empty() || !self.gif_rates.is_empty() {
             let active: Vec<_> = names.map(|(slot, name)| (root.join(name), slot)).collect();
             self.items.retain(|key, _| active.contains(key));
@@ -634,12 +651,47 @@ impl Cache {
             }
             None => return false,
         };
-        paint_picture(frame, tile, card, source);
+        let mask = if card.ellipse_clip {
+            let (mask, used) = self
+                .ellipses
+                .entry((tile.w, tile.h))
+                .or_insert_with(|| (ellipse_corner(tile.w, tile.h), false));
+            *used = true;
+            mask.as_ref()
+        } else {
+            picture_rounded_corner(tile, card)
+        };
+        paint_with_mask(frame, tile, card, source, mask);
         true
     }
 }
 
+fn picture_rounded_corner(tile: Tile, card: &ImageCard) -> Option<&'static Mask> {
+    if card.rounded_clip {
+        rounded_corner(tile)
+    } else {
+        None
+    }
+}
+
+// Short video stays on its existing path and does not opt into ellipse clipping.
 pub(crate) fn paint_picture(frame: &mut Pixmap, tile: Tile, card: &ImageCard, source: &RgbaImage) {
+    paint_with_mask(
+        frame,
+        tile,
+        card,
+        source,
+        picture_rounded_corner(tile, card),
+    );
+}
+
+fn paint_with_mask(
+    frame: &mut Pixmap,
+    tile: Tile,
+    card: &ImageCard,
+    source: &RgbaImage,
+    corner: Option<&Mask>,
+) {
     // Preserve aspect ratio; over 100% zoom crops symmetrically to the card.
     let (iw, ih) = (f64::from(source.width()), f64::from(source.height()));
     let fit = (f64::from(tile.w) / iw).min(f64::from(tile.h) / ih);
@@ -652,11 +704,6 @@ pub(crate) fn paint_picture(frame: &mut Pixmap, tile: Tile, card: &ImageCard, so
     let bottom = (tile.y + tile.h).min(HEIGHT as u32);
     let dst = frame.data_mut().as_chunks_mut::<4>().0;
     let tint = card.tint;
-    let corner = if card.rounded_clip {
-        rounded_corner(tile)
-    } else {
-        None
-    };
     for y in tile.y..bottom {
         let sy = (f64::from(y) + 0.5 - cy) / scale + ih / 2.;
         if !(0. ..ih).contains(&sy) {
@@ -701,6 +748,24 @@ mod tests {
         monitor::{Reading, Renderer},
         theme_package,
     };
+
+    #[test]
+    fn ellipse_does_not_apply_to_the_existing_video_pixel_entry() {
+        let pixels = RgbaImage::from_pixel(16, 10, image::Rgba([150, 20, 40, 255]));
+        let mut frame = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
+        let tile = Tile {
+            x: 50,
+            y: 60,
+            w: 160,
+            h: 100,
+        };
+        let card = ImageCard {
+            ellipse_clip: true,
+            ..Default::default()
+        };
+        paint_picture(&mut frame, tile, &card, &pixels);
+        assert_eq!(frame.data().as_chunks::<4>().0[60 * WIDTH + 50][0], 150);
+    }
 
     #[test]
     fn rounded_clip_softens_corners_at_existing_alpha_only() {
@@ -1122,6 +1187,19 @@ mod tests {
             None,
             "clip does not restart GIF"
         );
+        let image = cfg.cards[0].image.as_mut().unwrap();
+        image.rounded_clip = false;
+        image.ellipse_clip = true;
+        assert_eq!(edge(&mut renderer, &cfg), backdrop);
+        assert_eq!(
+            check(&mut renderer, &cfg, time(1000)),
+            [[1, 53, 105, 255], backdrop]
+        );
+        assert_eq!(
+            renderer.next_image_frame(),
+            None,
+            "ellipse does not restart GIF"
+        );
         cfg.cards[0].visible = false;
         assert_eq!(check(&mut renderer, &cfg, time(1000)), [backdrop; 2]);
         assert_eq!(renderer.next_image_frame(), None);
@@ -1193,6 +1271,11 @@ mod tests {
         };
         assert_eq!(corner(&mut renderer, &cfg), red);
         cfg.cards[0].image.as_mut().unwrap().rounded_clip = true;
+        assert_eq!(corner(&mut renderer, &cfg), background);
+        assert_eq!(pixels(&mut renderer, &cfg), [red, background]);
+        let picture = cfg.cards[0].image.as_mut().unwrap();
+        picture.rounded_clip = false;
+        picture.ellipse_clip = true;
         assert_eq!(corner(&mut renderer, &cfg), background);
         assert_eq!(pixels(&mut renderer, &cfg), [red, background]);
         cfg.cards[0].image = Some(image.clone());

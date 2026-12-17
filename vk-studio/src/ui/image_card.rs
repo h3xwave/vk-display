@@ -176,8 +176,27 @@ impl App {
                         .on_hover_text("图片着色颜色");
                 }
             });
-            ui.checkbox(&mut image.rounded_clip, "圆角裁切")
-                .on_hover_text("沿组件外框裁出圆角，露出下层画面。只影响实时显示，不改原素材。");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut image.rounded_clip, "圆角裁切")
+                    .on_hover_text("沿组件外框裁出圆角，露出下层画面。只影响实时显示，不改原素材。")
+                    .changed()
+                    && image.rounded_clip
+                {
+                    image.ellipse_clip = false;
+                }
+                // A dormant ellipse preference remains clearable after replacing
+                // the image with a video, but cannot be enabled on a video.
+                if (!image.video_clip() || image.ellipse_clip)
+                    && ui
+                        .checkbox(&mut image.ellipse_clip, "椭圆裁切")
+                        .on_hover_text("裁成外框内的椭圆；方形外框裁成圆。只改变画面，不改原素材。")
+                        .changed()
+                    && image.ellipse_clip
+                {
+                    image.rounded_clip = false;
+                }
+            });
             if image.supports_gif_speed() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("GIF 随风扇转速");
@@ -566,7 +585,19 @@ mod tests {
         assert_eq!(app.draft.cards[0], card);
         click(&mut app, "重做");
         assert!(rounded(&app));
+        let ellipse = |app: &App| app.draft.cards[0].image.as_ref().unwrap().ellipse_clip;
+        click(&mut app, "椭圆裁切");
+        assert!(ellipse(&app) && !rounded(&app));
+        click(&mut app, "撤销");
+        assert!(!ellipse(&app) && rounded(&app));
+        click(&mut app, "重做");
+        assert!(ellipse(&app) && !rounded(&app));
         click(&mut app, "圆角裁切");
+        assert!(!ellipse(&app) && rounded(&app));
+        click(&mut app, "圆角裁切");
+        assert_eq!(app.draft.cards[0], card);
+        click(&mut app, "椭圆裁切");
+        click(&mut app, "椭圆裁切");
         assert_eq!(app.draft.cards[0], card);
         assert!(find_text(&mut app, "GIF 随风扇转速").is_none());
         app.draft.cards[0].image.as_mut().unwrap().path = "ordinary.gif".into();

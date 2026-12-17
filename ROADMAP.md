@@ -1,6 +1,6 @@
 # vk-display 路线图与交付状态
 
-状态快照：核验基线为公开 `master` 的 [`d70673d`](https://github.com/h3xwave/vk-display/commit/d70673d12937eb2e909a21a69535ec866a59458f2cd6fd1bc968a0b046a71ece)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
+状态快照：核验基线为公开 `master` 的 [`5ebad06`](https://github.com/h3xwave/vk-display/commit/5ebad06fedb87c677eeb6dcef57c4a7e1d3a5f3473a1518737d861fcd0979735)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
 
 产品化旧批次表头的参考基线仍为 [`22d7eb4`](https://github.com/h3xwave/vk-display/commit/22d7eb4b0e3df299a64a5a27b3119a42dfce1c1b93b3c38889204c9526dac936)，包含第四、第五批；第六批 ZIP 已交付，但不计入该旧批次基线，其前置和待验范围见[产品化清单](PRODUCTIZATION.md)。
 
@@ -28,7 +28,7 @@
 | P0：[Windows 锁屏 opt-in 真机验收](evidence/ACCEPTANCE.md)（分别记录可选关闭行为、锁屏清黑、可靠解锁和手动暂停／清黑；软件状态快照不作实体屏回读） | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | 未确认 | 未确认 | 已完成 |
 | P1：实时网络双向波形（现有主线可从 Studio 组件栏「自定义异形」添加网络仪表，卡高至少 94 像素；上传／下载共用量程、保留各 32 个样本，缺测断线、真零留在底线。不改变采样／推流节拍。普通「网络流量」默认只显示数字，旧普通趋势只画下载。仅核对软件，未验真实网卡或 VK03M） | — | — | 已完成 |
-| P1：双向网络波形方向图例（候选，仅有足够留白的网络「自定义异形」卡显示原色短线与 `Down`（下载）／`Up`（上传）文字；窄、矮或需整宽显示读数的卡不变，不改画线、采样或帧率。本地双预审通过；正式双审、原生 CI 和合入待定；未验实屏） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：双向网络波形方向图例（仅有足够留白的网络「自定义异形」卡显示原色短线与 `Down`（下载）／`Up`（上传）文字；窄、矮或需整宽显示读数的卡不变，不改画线、采样或帧率。[PR #18](https://github.com/h3xwave/vk-display/pull/18) 的[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50079642941)及[PR CI](https://github.com/h3xwave/vk-display/actions/runs/50079715932)各 4/4，已合入 `5ebad06`；[主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50083506031)另验。未验实屏） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：[单文件主题包：布局＋静态壁纸](evidence/VK_THEME_PACKAGE.md)（[修订 `4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49763799495) 已通过，已合入 `master`；保留壁纸通道和位深） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：主题包跨机恢复一期（只打包显式勾选 PNG／SVG 的主图净化副本，不带温度备用。[`f769f19`](https://github.com/h3xwave/vk-display/commit/f769f192ce1e48e753ff32606bb9f1a4137ab326d5268b2f65b59d43e3b366ca) 双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49817515065) 通过，含 Windows 干净配置恢复回归，已合入；实屏未验） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：主题包跨机恢复后续（主线现有 [`9f8d5c1`](https://github.com/h3xwave/vk-display/commit/9f8d5c1290603b9bc7fd2ce7df141e5cf5f78243ec33103cd0df2e978e924dc7) 可显式打包 GIF 主图，[`35cc82b`](https://github.com/h3xwave/vk-display/commit/35cc82bea98e4f4a95337163e249910d05544300760e4ab739fdd65541c84a3e) 可分别选择静态主备及 CPU/GPU 温度规则。字体可在明确授权后随主题恢复，未验实体） | — | — | 进行中 |
@@ -48,6 +48,7 @@
 | P1：内置表盘／环形仪表图标（只选自带图标或恢复默认，不导入素材。[`c020db1`](https://github.com/h3xwave/vk-display/commit/c020db11ed4ecab9e1e3f7ab5cf323136e90a5b633a1d9df1868e6fab6386372) 已通过独立双审与 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49820328599)，验证真实 Studio 选择、软件像素及 主题包往返；已合入，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：图片组件可选单色着色（默认原色；共享 PNG／GIF／SVG 合成的透明度与原帧节奏，主备图一致；主题保留视觉属性但不带源路径；[`c9ecd3e`](https://github.com/h3xwave/vk-display/commit/c9ecd3e079a79a4d15a063becd125d862023f2838981be9e368f77f6c91bfdc4) 已通过独立双审与 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49825779853)，已合入；验证覆盖 Studio 与原生软件模拟，未验实体 VK03M） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：图片组件贴合轮廓一期（可选圆角裁切，仅图片外框；保留已有缩放／着色／透明度与帧节奏，不含自定义裁切路径。[`a6c277f`](https://github.com/h3xwave/vk-display/commit/a6c277fc7203827a05d160b43c92ca92956831111bc8fc76c9907bc0ef3dfeed) 已过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49831650175) 并合入；验证覆盖原生软件模拟，未验实体 VK03M） | GPT‑6.3 Astra | persistent | 已完成 |
+| P1：图片组件可选椭圆裁切（PNG、GIF、Windows 静态 SVG 与静态主备图；圆角和椭圆互斥，默认保持旧版。不扩展视频或主题素材权限。软件候选已过双预审，待正式双审与原生 CI；未验实体） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：文字卡本地 TTF 一期（显式导入一个固定本地盘的普通 TTF，仅当前 Windows 后台运行、全体文字卡；缺字整行回默认，失败保留旧字体，不改系统字体或跨机分享。[已合入的提交](https://github.com/h3xwave/vk-display/commit/41dd0f6e415896456dd1d590d7d401d6ee8a004ab88e309fd3114b05f118f558)通过独立双审与[Linux／Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49881323890)，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：字体形态匹配修正（整行及省略号沿用同一所选字体的形态；不改路径授权。[已合入的提交](https://github.com/h3xwave/vk-display/commit/480efc08c486d0defe347dc148f70207bd4e0e65084cb57b4f4567a40b234623)通过双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49887218638)，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：文字卡纯数值等宽一期（可选、默认关闭；只适用于整行 ASCII 数字及正负号、小数点，固定同位数间距并沿用原字形；混排保持原样，自选字体缺字仍走普通系统排版。[已合入的提交](https://github.com/h3xwave/vk-display/commit/daa26623465150b9b57aaccef65bf45df9fc8eae8a2af227821d072d1919041c)通过独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49892729335)，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
