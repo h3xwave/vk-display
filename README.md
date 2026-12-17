@@ -1,6 +1,6 @@
 # vk-display · VK03M 监控工具
 
-[路线图与交付状态](ROADMAP.md)
+[路线图与交付状态](ROADMAP.md) · [产品化任务清单](PRODUCTIZATION.md)
 
 面向 Windows 10 / 11 x64 的 VK03 6.2 寸副屏协议原型。已实现协议原型、常驻监控和原生 Studio 编辑器；实体屏与 Windows 实际桌面体验留待统一验收。无需 Web、账号、HTTP 服务或遥测。
 
