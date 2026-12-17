@@ -1,10 +1,11 @@
 //! First steps for missing CPU/GPU temperatures. Read only the information
 //! the local daemon already publishes, not the sensors or their configuration.
 use super::{Paint, egui};
+use std::collections::HashSet;
 use vk_core::{
-    config::{SensorSource, Sensors},
+    config::{SensorSource, Sensors, nvml_uuid_valid},
     ipc::State,
-    monitor::{HwinfoIssue, LhmIssue},
+    monitor::{HwinfoIssue, LhmIssue, NvmlAdapter},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +23,7 @@ enum Hint {
     HwinfoStale,
     HwinfoTimestampAhead,
     NvmlSelect,
+    NvmlInventoryUnconfirmed,
     AdlxSelect,
     UnknownCause,
 }
@@ -54,6 +56,9 @@ impl Hint {
                 "HWiNFO 上报的采样时间晚于当前时间。请稍候刷新；暂不能判断温度缺值的原因。"
             }
             Self::NvmlSelect => "NVML 需要确认目标显卡。请从上方 NVIDIA 下拉列表选择要监控的显卡。",
+            Self::NvmlInventoryUnconfirmed => {
+                "暂不能确认是否需要选择 NVIDIA 显卡。请先刷新传感器状态，不必改动当前选择。"
+            }
             Self::AdlxSelect => {
                 "ADLX 需要确认目标显卡。请按上方状态列出的 ID，填入想监控的 AMD 显卡。"
             }
@@ -62,6 +67,31 @@ impl Hint {
             }
         }
     }
+}
+
+// Old daemons use the same display string for multiple and incomplete lists.
+// It may be rewritten in the UI, but never counts as adapter evidence.
+pub(super) const LEGACY_NVML_AMBIGUITY: &str = "检测到多张显卡或设备列表不完整；请选择 NVIDIA 显卡";
+
+pub(super) fn nvml_summary(state: &State) -> &str {
+    if state.reading.nvml != LEGACY_NVML_AMBIGUITY {
+        &state.reading.nvml
+    } else if !state.demo
+        && !state.sample_stale
+        && nvml_choices_verified(&state.reading.nvml_adapters)
+    {
+        "NVML 列表已报告多张可区分的 NVIDIA 显卡"
+    } else {
+        "NVML 暂不能确认可用的 NVIDIA 显卡列表"
+    }
+}
+
+fn nvml_choices_verified(cards: &[NvmlAdapter]) -> bool {
+    let mut ids = HashSet::new();
+    cards.len() >= 2
+        && cards
+            .iter()
+            .all(|card| nvml_uuid_valid(&card.uuid) && ids.insert(card.uuid.to_ascii_lowercase()))
 }
 
 fn evaluate(state: &State, draft: &Sensors, windows: bool) -> Option<Hint> {
@@ -88,8 +118,10 @@ fn evaluate(state: &State, draft: &Sensors, windows: bool) -> Option<Hint> {
         return Some(Hint::OtherPlatform);
     }
 
-    // HWiNFO and LHM use explicit evidence. GPU adapter choices retain
-    // their narrow legacy predicates until those paths are updated.
+    let nvml_unselected =
+        gpu_missing && sensor.source == SensorSource::Nvml && sensor.nvml_gpu_uuid.is_empty();
+    // HWiNFO and LHM use explicit evidence. NVML uses its existing
+    // adapter list, not the shared wording for multiple or incomplete lists.
     match sensor.source {
         SensorSource::Basic => return Some(Hint::BasicSource),
         SensorSource::Auto if sensor.lhm_port != 0 => match state.lhm_issue {
@@ -98,12 +130,7 @@ fn evaluate(state: &State, draft: &Sensors, windows: bool) -> Option<Hint> {
             Some(LhmIssue::NoUsableTemperature) => return Some(Hint::LhmTemperatureMissing),
             _ => {}
         },
-        SensorSource::Nvml
-            if gpu_missing
-                && sensor.nvml_gpu_uuid.is_empty()
-                && !reading.nvml_adapters.is_empty()
-                && reading.nvml == "检测到多张显卡或设备列表不完整；请选择 NVIDIA 显卡" =>
-        {
+        SensorSource::Nvml if nvml_unselected && nvml_choices_verified(&reading.nvml_adapters) => {
             return Some(Hint::NvmlSelect);
         }
         SensorSource::Adlx
@@ -126,7 +153,11 @@ fn evaluate(state: &State, draft: &Sensors, windows: bool) -> Option<Hint> {
             _ => {}
         }
     }
-    Some(Hint::UnknownCause)
+    Some(if nvml_unselected {
+        Hint::NvmlInventoryUnconfirmed
+    } else {
+        Hint::UnknownCause
+    })
 }
 
 pub(super) fn show(ui: &mut egui::Ui, paint: Paint, state: &State, draft: &Sensors) {

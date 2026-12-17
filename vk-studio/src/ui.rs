@@ -1658,7 +1658,7 @@ impl App {
                     ui.label(&s.reading.lhm);
                 }
                 if !s.reading.nvml.is_empty() {
-                    ui.label(&s.reading.nvml);
+                    ui.label(sensor_guidance::nvml_summary(s));
                 }
                 if !s.reading.adlx.is_empty() {
                     ui.label(&s.reading.adlx);

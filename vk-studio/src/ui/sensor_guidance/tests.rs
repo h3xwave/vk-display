@@ -11,7 +11,6 @@ use vk_core::{
 };
 
 const SHARED_FAILED: &str = "HWiNFO 未开启共享内存或不可读取";
-const NVML_SELECT: &str = "检测到多张显卡或设备列表不完整；请选择 NVIDIA 显卡";
 
 fn fresh() -> State {
     let mut s = state("sensors", 1);
@@ -130,21 +129,159 @@ fn lhm_connection_response_and_no_reading_do_not_prompt_the_same_action() {
     assert_eq!(windows_hint(&s), None);
 }
 
+const NVML_FIRST: &str = "GPU-00112233-4455-6677-8899-AABBCCDDEEFF";
+const NVML_SECOND: &str = "GPU-10112233-4455-6677-8899-aabbccddeeff";
+
+fn nvml_card(uuid: &str) -> NvmlAdapter {
+    NvmlAdapter {
+        uuid: uuid.into(),
+        name: "同名合成显卡".into(),
+    }
+}
+
 #[test]
-fn adapter_guidance_requires_the_selected_source_and_real_ambiguity() {
+fn nvml_only_prompts_for_two_distinct_usable_choices_not_legacy_vendor_copy() {
     let mut s = fresh();
     s.config.sensor.source = SensorSource::Nvml;
-    s.reading.nvml = NVML_SELECT.into();
-    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
-    let uuid = "GPU-00000000-0000-0000-0000-000000000000".to_owned();
-    s.reading.nvml_adapters.push(NvmlAdapter {
-        uuid: uuid.clone(),
-        name: "合成显卡".into(),
-    });
+    s.reading.nvml = LEGACY_NVML_AMBIGUITY.into();
+    for cards in [
+        vec![],
+        vec![nvml_card(NVML_FIRST)],
+        vec![nvml_card(NVML_FIRST), nvml_card("not-a-valid-id")],
+        vec![
+            nvml_card(NVML_FIRST),
+            nvml_card("GPU-00112233-4455-6677-8899-aabbccddeeff"),
+        ],
+        vec![
+            nvml_card(NVML_FIRST),
+            nvml_card(NVML_SECOND),
+            nvml_card(NVML_SECOND),
+        ],
+    ] {
+        s.reading.nvml_adapters = cards;
+        assert_eq!(windows_hint(&s), Some(Hint::NvmlInventoryUnconfirmed));
+        assert_eq!(nvml_summary(&s), "NVML 暂不能确认可用的 NVIDIA 显卡列表");
+    }
+    // Insufficient GPU evidence should not hide an independent, positive CPU hint.
+    s.hwinfo_issue = Some(HwinfoIssue::SampleExpired);
+    assert_eq!(windows_hint(&s), Some(Hint::HwinfoStale));
+    s.hwinfo_issue = None;
+    s.reading.nvml = "reworded and unrelated display copy".into();
+    s.reading.nvml_adapters = vec![nvml_card(NVML_FIRST), nvml_card(NVML_SECOND)];
     assert_eq!(windows_hint(&s), Some(Hint::NvmlSelect));
-    s.config.sensor.nvml_gpu_uuid = uuid;
-    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    assert_eq!(nvml_summary(&s), "reworded and unrelated display copy");
+    s.reading.nvml = LEGACY_NVML_AMBIGUITY.into();
+    assert_eq!(nvml_summary(&s), "NVML 列表已报告多张可区分的 NVIDIA 显卡");
 
+    s.config.sensor.nvml_gpu_uuid = NVML_FIRST.into();
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    s.config.sensor.nvml_gpu_uuid.clear();
+    s.reading.cpu_temp = Some(50);
+    s.reading.gpu_temp = Some(0);
+    assert_eq!(windows_hint(&s), None);
+    s.reading.gpu_temp = Some(54);
+    assert_eq!(windows_hint(&s), None);
+    s.reading.gpu_temp = None;
+    s.sample_age_ms = None;
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownAge));
+    s.sample_age_ms = Some(500);
+    s.demo = true;
+    assert_eq!(windows_hint(&s), Some(Hint::Demo));
+}
+
+#[test]
+fn real_guidance_drawing_neither_exposes_ids_nor_changes_selection() {
+    let ctx = egui::Context::default();
+    let paint = Paint::from(true, 0);
+    let mut s = fresh();
+    s.config.sensor.source = SensorSource::Nvml;
+    s.reading.nvml = LEGACY_NVML_AMBIGUITY.into();
+    let original = s.config.clone();
+    for (cards, expected, other) in [
+        (
+            vec![nvml_card(NVML_FIRST)],
+            Hint::NvmlInventoryUnconfirmed,
+            Hint::NvmlSelect,
+        ),
+        (
+            vec![nvml_card(NVML_FIRST), nvml_card(NVML_SECOND)],
+            Hint::NvmlSelect,
+            Hint::NvmlInventoryUnconfirmed,
+        ),
+    ] {
+        s.reading.nvml_adapters = cards;
+        let out = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(30., 24.))],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_for_platform(ui, paint, &s, &s.config.sensor, true);
+                });
+            },
+        );
+        let shows = |target: &str| {
+            out.shapes.iter().any(|shape|
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains(target)))
+        };
+        assert!(shows(expected.text()));
+        assert!(!shows(other.text()));
+        assert!(!shows(NVML_FIRST));
+        assert!(!shows(NVML_SECOND));
+        assert!(!shows(LEGACY_NVML_AMBIGUITY));
+        assert_eq!(s.config, original);
+    }
+}
+
+#[test]
+fn device_panel_does_not_repeat_the_legacy_unproven_choose_prompt() {
+    let (tx, jobs) = mpsc::sync_channel(8);
+    let (_backend, rx) = mpsc::sync_channel(4);
+    let mut app = App::new(tx, rx, Arc::default(), PathBuf::new(), None);
+    app.view = View::Device;
+    let mut s = fresh();
+    s.config.sensor.source = SensorSource::Nvml;
+    s.reading.nvml = LEGACY_NVML_AMBIGUITY.into();
+    s.reading.nvml_adapters = vec![nvml_card(NVML_FIRST)];
+    app.apply_status(s);
+    let draft = app.draft.clone();
+    let ctx = egui::Context::default();
+    Paint::from(true, 0).apply(&ctx, true);
+    let draw = |app: &mut App| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 2200.),
+                )),
+                focused: true,
+                events: vec![egui::Event::PointerMoved(egui::pos2(30., 24.))],
+                ..Default::default()
+            },
+            |ctx| app.draw_workspace(ctx),
+        )
+    };
+    draw(&mut app);
+    let out = draw(&mut app);
+    let shows = |target: &str| {
+        out.shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == target))
+    };
+    assert!(shows("NVML 暂不能确认可用的 NVIDIA 显卡列表"));
+    assert!(!shows(LEGACY_NVML_AMBIGUITY));
+    assert!(!shows(Hint::NvmlSelect.text()));
+    assert_eq!(app.draft, draft);
+    assert!(jobs.try_iter().all(|job| matches!(
+        job,
+        Job::WakePreview | Job::Request(Request::SensorPage { .. })
+    )));
+}
+
+#[test]
+fn adlx_guidance_requires_the_selected_source_and_real_ambiguity() {
+    let mut s = fresh();
     s.config.sensor.source = SensorSource::Adlx;
     s.reading.adlx = "ADLX 检测到多张 AMD 显卡；请选择 ID：[1, 2]".into();
     assert_eq!(windows_hint(&s), Some(Hint::AdlxSelect));
