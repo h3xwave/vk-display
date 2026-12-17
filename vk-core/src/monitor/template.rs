@@ -1,6 +1,8 @@
 //! Single-pass substitution of numeric readings; never evaluates expressions.
 use super::{FanReading, Reading, Renderer, Tile, bytes_to_gb, ratio};
-use crate::config::{Card, FanRole, TextSum, is_template_char};
+use crate::config::{
+    Card, FanRole, TemperatureInput, TemperaturePairOperation, TextSum, is_template_char,
+};
 use std::fmt::Display;
 
 type Field = (&'static str, &'static str, fn(&Reading) -> Option<String>);
@@ -43,6 +45,21 @@ fn sum_value(sum: TextSum, r: &Reading) -> Option<String> {
             Some(format!("{}.{}", tenths / 10, tenths % 10))
         }
         TextSum::DiskThroughput => kib_s(Some(rate(r.disk_read_bps)? + rate(r.disk_write_bps)?)),
+        TextSum::Temperature(pair) => {
+            // The same calibrated, display-rounded values as #{cpu_temp} and #{gpu_temp}.
+            let (cpu, gpu) = (i32::from(r.cpu_temp?), i32::from(r.gpu_temp?));
+            let (first, second) = match pair.first {
+                TemperatureInput::Cpu => (cpu, gpu),
+                TemperatureInput::Gpu => (gpu, cpu),
+            };
+            Some(
+                match pair.operation {
+                    TemperaturePairOperation::Difference => first - second,
+                    TemperaturePairOperation::Lower => first.min(second),
+                }
+                .to_string(),
+            )
+        }
     }
 }
 
@@ -1056,6 +1073,140 @@ mod tests {
         cfg.cards[0].visible = true;
         cfg.cards[0].text_template = "没有绑定的模板".into();
         assert!(!visible_reading_changed(&cfg, &valid, &zero));
+    }
+
+    #[test]
+    fn temperature_pair_matches_display_pixels_and_invalidates_only_changed_output() {
+        use crate::config::TemperaturePair;
+
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "#{sum} °C".into(),
+                text_sum: Some(TextSum::Temperature(TemperaturePair::default())),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let reading = |cpu_temp, gpu_temp| Reading {
+            cpu_temp,
+            gpu_temp,
+            ..Reading::default()
+        };
+        let first = reading(Some(40), Some(61));
+        let same = reading(Some(41), Some(62));
+        let zero = reading(Some(0), Some(0));
+        let missing = reading(Some(0), None);
+        let missing_cpu = reading(None, Some(0));
+        assert!(!visible_reading_changed(&cfg, &first, &same));
+        assert!(visible_reading_changed(&cfg, &first, &zero));
+        assert!(visible_reading_changed(&cfg, &zero, &missing));
+        assert!(!visible_reading_changed(&cfg, &missing, &missing_cpu));
+        let mut renderer = Renderer::new();
+        let mut literal = cfg.clone();
+        let root = Path::new(".");
+        for (sample, shown) in [
+            (&first, "-21"),
+            (&same, "-21"),
+            (&zero, "0"),
+            (&missing, "--"),
+            (&missing_cpu, "--"),
+        ] {
+            let pixels = renderer
+                .render_live(&cfg, sample, root, 0, 0, None)
+                .to_vec();
+            literal.cards[0].text_template = format!("{shown} °C");
+            assert_eq!(
+                renderer.render(&literal, &Reading::default(), root, 0),
+                pixels
+            );
+        }
+        cfg.cards[0].text_sum = Some(TextSum::Temperature(TemperaturePair {
+            first: TemperatureInput::Gpu,
+            operation: TemperaturePairOperation::Difference,
+        }));
+        assert_eq!(expand_card(&cfg.cards[0], &first), "21 °C");
+        assert_eq!(
+            expand_card(&cfg.cards[0], &reading(Some(i16::MIN), Some(i16::MAX))),
+            "65535 °C"
+        );
+        cfg.cards[0].text_sum = Some(TextSum::Temperature(TemperaturePair {
+            first: TemperatureInput::Gpu,
+            operation: TemperaturePairOperation::Lower,
+        }));
+        assert_eq!(expand_card(&cfg.cards[0], &first), "40 °C");
+        assert_eq!(expand_card(&cfg.cards[0], &missing), "-- °C");
+        assert_eq!(expand_card(&cfg.cards[0], &zero), "0 °C");
+        assert_eq!(
+            expand_card(&cfg.cards[0], &reading(Some(0), Some(3))),
+            "0 °C"
+        );
+    }
+
+    #[test]
+    fn temperature_pair_roundtrips_and_old_sum_layout_bytes_do_not_change() {
+        use crate::config::TemperaturePair;
+
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "#{sum} °C / #{ext.local}".into(),
+                text_sum: Some(TextSum::NetworkTraffic),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let export = |name, cfg: &Config| {
+            let path = root.join(name);
+            let preset = Preset::capture("Combined".into(), cfg);
+            crate::theme_package::export(&path, &root, preset, &[], &[]).unwrap();
+            path
+        };
+        let old = cfg.to_toml().unwrap();
+        assert!(old.contains("text_sum = \"network_traffic\""));
+        assert_eq!(
+            serde_json::to_string(&cfg.cards[0].text_sum.unwrap()).unwrap(),
+            "\"network_traffic\""
+        );
+        let old_package = export("legacy.vktheme", &cfg);
+        let choice = TextSum::Temperature(TemperaturePair {
+            first: TemperatureInput::Gpu,
+            operation: TemperaturePairOperation::Lower,
+        });
+        cfg.cards[0].text_sum = Some(choice);
+        cfg.presets.push(Preset::capture("Thermal".into(), &cfg));
+        assert_eq!(
+            toml::from_str::<Config>(&cfg.to_toml().unwrap()).unwrap(),
+            cfg
+        );
+        assert_eq!(
+            serde_json::from_str::<Config>(&serde_json::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+        cfg.presets.pop();
+        let selected = export("thermal.vktheme", &cfg);
+        let (from_theme, assets) = crate::theme_package::import(&selected)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(assets.is_none());
+        assert_eq!(from_theme.cards[0].text_sum, Some(choice));
+        assert_eq!(from_theme.cards[0].text_template, "#{sum} °C / --");
+        assert!(
+            toml::from_str::<Config>(
+                &cfg.to_toml()
+                    .unwrap()
+                    .replace("first = \"gpu\"", "first = \"ram_pct\"")
+            )
+            .is_err()
+        );
+        cfg.cards[0].text_sum = Some(TextSum::NetworkTraffic);
+        assert_eq!(cfg.to_toml().unwrap(), old);
+        assert_eq!(
+            std::fs::read(old_package).unwrap(),
+            std::fs::read(export("after.vktheme", &cfg)).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
