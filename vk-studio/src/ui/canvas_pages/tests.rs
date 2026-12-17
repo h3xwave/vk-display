@@ -215,6 +215,7 @@ fn saved_canvas_picker_uses_real_ui_update_render_and_reload_without_touching_ot
                 brightness_pct: 38,
                 ..NightDimming::default()
             },
+            volume_banner: true,
         },
         ..Default::default()
     };
@@ -230,6 +231,7 @@ fn saved_canvas_picker_uses_real_ui_update_render_and_reload_without_touching_ot
     config.display.blank_on_sleep = false;
     config.display.color = DisplayColor::default();
     config.display.night_dimming = NightDimming::default();
+    config.display.volume_banner = false;
     config
         .presets
         .insert(0, Preset::capture("红色内存".into(), &config));

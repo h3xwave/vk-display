@@ -42,6 +42,39 @@ fn single_slot_replaces_without_a_queue_and_expires_once() {
 }
 
 #[test]
+fn automatic_volume_uses_the_live_pixels_but_never_replaces_a_manual_banner() {
+    let cfg = Config::default();
+    let root = Path::new("");
+    let mut renderer = Renderer::new();
+    let mut banner = LiveBanner::default();
+    let now = Instant::now();
+    let at = |ms| now + std::time::Duration::from_millis(ms);
+    let volume = |text: &str| BannerText::new(text.into()).unwrap();
+    let plain = render(&mut renderer, &cfg, root);
+    assert!(banner.show_volume(&mut renderer, volume("系统音量 42%"), now));
+    assert_ne!(render(&mut renderer, &cfg, root), plain);
+    assert!(banner.dismiss_volume(&mut renderer));
+    assert_eq!(render(&mut renderer, &cfg, root), plain);
+    assert!(banner.show(&mut renderer, volume("Manual notice"), now));
+    let manual = render(&mut renderer, &cfg, root);
+    assert!(!banner.show_volume(&mut renderer, volume("系统静音 42%"), at(1000)));
+    assert!(
+        !banner.dismiss_volume(&mut renderer),
+        "endpoint reset leaves the user's notice alone"
+    );
+    assert_eq!(render(&mut renderer, &cfg, root), manual);
+    assert!(banner.maintain(&mut renderer, at(3000), false));
+    assert_eq!(
+        render(&mut renderer, &cfg, root),
+        plain,
+        "suppressed auto event was not queued"
+    );
+    assert!(banner.show_volume(&mut renderer, volume("系统音量 44%"), at(3300)));
+    assert!(banner.maintain(&mut renderer, at(3350), true));
+    assert_eq!(render(&mut renderer, &cfg, root), plain);
+}
+
+#[test]
 fn stale_or_stopped_cannot_queue_text_and_blocking_clears_existing_live_state() {
     let now = Instant::now();
     let current = ("daemon-new", 7);

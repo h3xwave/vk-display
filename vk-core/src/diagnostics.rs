@@ -262,6 +262,7 @@ mod tests {
             page_rotation: None,
             app_pages_ready: None,
             banner_supported: false,
+            volume_banner_supported: false,
             paused: false,
             black: false,
             session_lock: None,
@@ -303,6 +304,26 @@ mod tests {
 
     fn read(snapshot: DiagnosticSnapshot) -> Value {
         serde_json::from_str(&snapshot.to_pretty_json().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn volume_banner_capability_is_optional_and_does_not_change_the_diagnostic_export() {
+        let mut status = state();
+        let without = serde_json::to_value(&status).unwrap();
+        assert!(without.get("volume_banner_supported").is_none());
+        assert!(
+            !serde_json::from_value::<State>(without)
+                .unwrap()
+                .volume_banner_supported
+        );
+        let diagnostic = read(DiagnosticSnapshot::capture(true, Some(&status)));
+        status.volume_banner_supported = true;
+        let with = serde_json::to_value(&status).unwrap();
+        assert_eq!(with["volume_banner_supported"], Value::Bool(true));
+        assert_eq!(
+            read(DiagnosticSnapshot::capture(true, Some(&status))),
+            diagnostic
+        );
     }
 
     #[test]

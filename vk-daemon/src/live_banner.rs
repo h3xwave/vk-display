@@ -8,6 +8,7 @@ use vk_core::{
 #[derive(Default)]
 pub(crate) struct LiveBanner {
     until: Option<Instant>,
+    from_volume: bool,
 }
 
 pub(crate) fn authorized_text(
@@ -27,11 +28,34 @@ pub(crate) fn authorized_text(
 
 impl LiveBanner {
     pub(crate) fn show(&mut self, renderer: &mut Renderer, text: BannerText, now: Instant) -> bool {
+        self.from_volume = false;
+        self.paint(renderer, text, now)
+    }
+
+    pub(crate) fn show_volume(
+        &mut self,
+        renderer: &mut Renderer,
+        text: BannerText,
+        now: Instant,
+    ) -> bool {
+        if !self.from_volume && self.until.is_some_and(|end| now < end) {
+            return false;
+        }
+        self.from_volume = true;
+        self.paint(renderer, text, now)
+    }
+
+    fn paint(&mut self, renderer: &mut Renderer, text: BannerText, now: Instant) -> bool {
         self.until = Some(now + DISPLAY_TIME);
         renderer.set_live_banner(Some(text))
     }
 
+    pub(crate) fn dismiss_volume(&mut self, renderer: &mut Renderer) -> bool {
+        self.from_volume && self.dismiss(renderer)
+    }
+
     pub(crate) fn dismiss(&mut self, renderer: &mut Renderer) -> bool {
+        self.from_volume = false;
         self.until.take().is_some() && renderer.set_live_banner(None)
     }
 

@@ -10,6 +10,7 @@ use crate::{
     sensors::{Basic, DisplaySmoothing, HealthSampler, set_demo_media},
     session_blank::SessionBlank,
     sink::Sink,
+    system_volume,
 };
 use interprocess::local_socket::prelude::*;
 use std::{
@@ -48,6 +49,35 @@ impl AutomaticBlank {
 
     fn active(&self) -> bool {
         self.0
+    }
+}
+
+#[derive(Default)]
+struct SystemSleep {
+    asleep: bool,
+    entered: bool,
+    blank_entered: bool,
+}
+
+impl SystemSleep {
+    fn observe(&mut self, suspended: bool, blank_enabled: bool) {
+        let entered = suspended && !self.asleep;
+        self.asleep = suspended;
+        self.entered |= entered;
+        self.blank_entered |= entered && blank_enabled;
+    }
+
+    fn stop_volume_on_entry(
+        &mut self,
+        source: &mut system_volume::Source,
+        banner: &mut LiveBanner,
+        renderer: &mut Renderer,
+    ) -> bool {
+        if !std::mem::take(&mut self.entered) {
+            return false;
+        }
+        source.stop();
+        banner.dismiss_volume(renderer)
     }
 }
 
@@ -639,6 +669,8 @@ pub fn run(
     let mut spectrum =
         crate::output_spectrum::Session::new(cfg!(windows) && !opts.demo && !opts.boot_profile);
     let mut banner = LiveBanner::default();
+    let volume_banner_supported = cfg!(windows) && !opts.demo && !opts.boot_profile;
+    let mut volume_notice = system_volume::Source::default();
     let mut output_color = crate::output_color::OutputColor::default();
     let mut frame = vec![0; RGBA_BYTES];
     let mut previous = vec![0; RGBA_BYTES];
@@ -656,8 +688,7 @@ pub fn run(
     let sleep_supported =
         sleep_supported || (!opts.demo && !opts.boot_profile && desktop.has_window());
     let sleep_enabled = |config: &Config| sleep_supported && config.display.blank_on_sleep;
-    let mut sleeping = false;
-    let mut sleep_edge = false;
+    let mut sleep = SystemSleep::default();
     let mut automatic_blank = AutomaticBlank::default();
     let output_stopped = |config: &Config, lock: &SessionBlank, sleeping, paused, black| {
         paused
@@ -717,6 +748,8 @@ pub fn run(
                     if !opts.demo {
                         session_blank.disconnected();
                         spectrum.suspend();
+                        volume_notice.stop();
+                        controls_changed |= banner.dismiss_volume(&mut renderer);
                     }
                     break;
                 }
@@ -726,6 +759,8 @@ pub fn run(
                     session_blank.observed(locked);
                     if !session_blank.status().confirmed_unlocked() {
                         spectrum.suspend();
+                        volume_notice.stop();
+                        controls_changed |= banner.dismiss_volume(&mut renderer);
                     }
                     if session_blank.masks_output(lock_enabled(&cfg)) {
                         // Revoke now, even if another queued message (including
@@ -739,8 +774,7 @@ pub fn run(
                     }
                 }
                 Event::SystemSleep(suspended) => {
-                    sleep_edge |= suspended && !sleeping && sleep_enabled(&cfg);
-                    sleeping = suspended;
+                    sleep.observe(suspended, sleep_enabled(&cfg));
                 }
                 Event::Quit => {
                     crate::managed_exit::disarm(exit_report.as_ref());
@@ -777,6 +811,7 @@ pub fn run(
                     paused = !paused && !black;
                     if paused {
                         spectrum.suspend();
+                        volume_notice.stop();
                         image_clock.stop(Instant::now());
                         banner.dismiss(&mut renderer);
                     }
@@ -789,7 +824,7 @@ pub fn run(
                     }
                     updated |= local_json.bind_output(
                         rotation.output(&cfg),
-                        output_stopped(&cfg, &session_blank, sleeping, paused, black),
+                        output_stopped(&cfg, &session_blank, sleep.asleep, paused, black),
                         &mut reading,
                     );
                     if let Err(e) = sink.set_masks(paused, black, automatic_blank.active()) {
@@ -820,7 +855,13 @@ pub fn run(
                             Ok(()) => {
                                 local_json.bind_output(
                                     rotation.output(&cfg),
-                                    output_stopped(&cfg, &session_blank, sleeping, paused, black),
+                                    output_stopped(
+                                        &cfg,
+                                        &session_blank,
+                                        sleep.asleep,
+                                        paused,
+                                        black,
+                                    ),
                                     &mut reading,
                                 );
                                 updated = true;
@@ -838,7 +879,11 @@ pub fn run(
         if quit.load(Ordering::Relaxed) {
             break;
         }
-        let sleep_started = std::mem::take(&mut sleep_edge);
+        // Reset the volume subscription even with display sleep blanking off,
+        // including a suspend and resume received in the same drain.
+        controls_changed |=
+            sleep.stop_volume_on_entry(&mut volume_notice, &mut banner, &mut renderer);
+        let sleep_started = std::mem::take(&mut sleep.blank_entered);
         if sleep_started {
             // Even a queued suspend/resume pair must not replay a banner or
             // keep a previously authorized capture active through sleep.
@@ -849,7 +894,7 @@ pub fn run(
         }
         session_blank.refresh(lock_enabled(&cfg));
         let session_status = session_blank.status();
-        let sleep_blanked = sleep_enabled(&cfg) && sleeping;
+        let sleep_blanked = sleep_enabled(&cfg) && sleep.asleep;
         let automatic_changed = automatic_blank.update(session_status.blanked, sleep_blanked);
         let auto_blank = automatic_blank.active();
         let output_black = black || auto_blank;
@@ -866,6 +911,19 @@ pub fn run(
             controls_changed = true;
         }
         controls_changed |= banner.maintain(&mut renderer, now, paused || output_black);
+        let volume_wanted = system_volume::allowed(
+            volume_banner_supported && cfg.display.volume_banner,
+            paused || output_black,
+            sleep.asleep,
+            session_status,
+        );
+        let volume = volume_notice.update(volume_wanted);
+        if !volume_wanted || volume.new_endpoint {
+            controls_changed |= banner.dismiss_volume(&mut renderer);
+        }
+        if let Some(level) = volume.level {
+            controls_changed |= banner.show_volume(&mut renderer, level.text(), now);
+        }
         // Only visible output can read a foreground app or admit JSON values.
         // Timed rotation below treats sleep like a manual display pause
         // without changing the existing lock-screen dwell behavior.
@@ -1257,7 +1315,7 @@ pub fn run(
                         (&req, base),
                         (&instance, version.number),
                         output_black
-                            || output_stopped(&cfg, &session_blank, sleeping, paused, black)
+                            || output_stopped(&cfg, &session_blank, sleep.asleep, paused, black)
                             || quit.load(Ordering::Relaxed),
                         text,
                     ) {
@@ -1312,7 +1370,7 @@ pub fn run(
                     if req != instance || base != version.number {
                         response = Response::err("后台或配置已变更，请刷新后重试");
                     } else if output_black
-                        || output_stopped(&cfg, &session_blank, sleeping, paused, black)
+                        || output_stopped(&cfg, &session_blank, sleep.asleep, paused, black)
                     {
                         response = Response::err("输出已暂停或清黑，未接受本机数值");
                     } else {
@@ -1353,7 +1411,7 @@ pub fn run(
                     if req != instance || base != version.number {
                         response = Response::err("后台或配置已变更，请刷新后重试");
                     } else if output_black
-                        || output_stopped(&cfg, &session_blank, sleeping, paused, black)
+                        || output_stopped(&cfg, &session_blank, sleep.asleep, paused, black)
                     {
                         response = Response::err("输出已暂停或清黑，未接受本机数值");
                     } else {
@@ -1392,7 +1450,7 @@ pub fn run(
                                     && !output_stopped(
                                         &cfg,
                                         &session_blank,
-                                        sleeping,
+                                        sleep.asleep,
                                         paused,
                                         black,
                                     )
@@ -1412,7 +1470,7 @@ pub fn run(
                         controls_changed = true;
                         let cards = crate::local_json::output_cards(
                             rotation.output(&cfg),
-                            output_stopped(&cfg, &session_blank, sleeping, paused, black),
+                            output_stopped(&cfg, &session_blank, sleep.asleep, paused, black),
                         );
                         if let Err(error) = local_json.configure(settings, cards, &mut reading) {
                             response = Response::err(error);
@@ -1505,8 +1563,7 @@ pub fn run(
                 }
                 Request::SimulateSystemSleep { suspended } => {
                     if opts.demo && !opts.usb {
-                        sleep_edge |= suspended && !sleeping && sleep_enabled(&cfg);
-                        sleeping = suspended;
+                        sleep.observe(suspended, sleep_enabled(&cfg));
                     } else {
                         response = Response::err("系统睡眠演练只允许在模拟模式中使用");
                         state = false;
@@ -1570,9 +1627,14 @@ pub fn run(
                     ) {
                         response = Response::err(e);
                     } else {
-                        let stopped = output_stopped(&cfg, &session_blank, sleeping, paused, black);
+                        let stopped =
+                            output_stopped(&cfg, &session_blank, sleep.asleep, paused, black);
                         if stopped {
                             banner.dismiss(&mut renderer);
+                        }
+                        if stopped || !cfg.display.volume_banner {
+                            volume_notice.stop();
+                            banner.dismiss_volume(&mut renderer);
                         }
                         local_json.bind_output(rotation.output(&cfg), stopped, &mut reading);
                         #[cfg(windows)]
@@ -1605,7 +1667,7 @@ pub fn run(
                         controls_changed = true;
                         local_json.bind_output(
                             rotation.output(&cfg),
-                            output_stopped(&cfg, &session_blank, sleeping, paused, black),
+                            output_stopped(&cfg, &session_blank, sleep.asleep, paused, black),
                             &mut reading,
                         );
                     }
@@ -1624,6 +1686,7 @@ pub fn run(
                     }
                     paused = true;
                     spectrum.suspend();
+                    volume_notice.stop();
                     updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                     // Preserve the frozen frame; Pause does not force an
                     // extra redraw solely to remove an already painted notice.
@@ -1647,7 +1710,7 @@ pub fn run(
                         black = false;
                         local_json.bind_output(
                             rotation.output(&cfg),
-                            output_stopped(&cfg, &session_blank, sleeping, paused, black),
+                            output_stopped(&cfg, &session_blank, sleep.asleep, paused, black),
                             &mut reading,
                         );
                         if let Err(e) = sink.set_masks(paused, black, auto_blank) {
@@ -1660,6 +1723,7 @@ pub fn run(
                     black_resume.cancel();
                     black = true;
                     spectrum.suspend();
+                    volume_notice.stop();
                     local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                     banner.dismiss(&mut renderer);
                     image_clock.stop(Instant::now());
@@ -1758,7 +1822,7 @@ pub fn run(
                     });
                 }
                 let visible_page = if output_black
-                    || output_stopped(&cfg, &session_blank, sleeping, paused, black)
+                    || output_stopped(&cfg, &session_blank, sleep.asleep, paused, black)
                 {
                     None
                 } else {
@@ -1777,6 +1841,7 @@ pub fn run(
                     page_rotation: Some(rotation.presented_status(visible_page)),
                     app_pages_ready: app_pages_supported.then(|| rotation.has_app_rules()),
                     banner_supported: !opts.boot_profile,
+                    volume_banner_supported,
                     paused,
                     black,
                     session_lock: session_lock_supported.then(|| session_blank.status()),
@@ -1870,6 +1935,7 @@ pub fn run(
         thread::sleep(Duration::from_millis(if fast_poll { 10 } else { 25 }));
     }
     spectrum.suspend();
+    volume_notice.stop();
     #[cfg(windows)]
     startup.cancel();
     #[cfg(windows)]
@@ -2790,6 +2856,73 @@ mod tests {
             assert_eq!(tick(60, false, false, true), second);
             assert_eq!(tick(64, false, false, false), second);
             assert_eq!(tick(65, false, false, false), (true, Some("First".into())));
+        }
+    }
+
+    #[test]
+    fn system_sleep_clears_volume_with_or_without_blackout_and_even_in_one_drain() {
+        use vk_core::live_banner::BannerText;
+
+        let mut lock = SessionBlank::new(true);
+        lock.observed(SessionLockState::Unlocked);
+        let session = lock.status();
+        assert!(session.confirmed_unlocked());
+        let now = Instant::now();
+        for blank_enabled in [false, true] {
+            for coalesced in [false, true] {
+                let mut cfg = Config::default();
+                cfg.display.blank_on_sleep = blank_enabled;
+                let mut sleep = SystemSleep::default();
+                let mut source = system_volume::Source::default();
+                let mut banner = LiveBanner::default();
+                let mut renderer = Renderer::new();
+                let render = |renderer: &mut Renderer| {
+                    renderer
+                        .render_live(&cfg, &Reading::default(), Path::new("."), 0, 0, None)
+                        .to_vec()
+                };
+                let before = render(&mut renderer);
+                assert!(banner.show_volume(
+                    &mut renderer,
+                    BannerText::new("系统音量 44%".into()).unwrap(),
+                    now,
+                ));
+                assert_ne!(render(&mut renderer), before);
+
+                sleep.observe(true, cfg.display.blank_on_sleep);
+                assert!(!system_volume::allowed(
+                    true,
+                    blank_enabled,
+                    sleep.asleep,
+                    session
+                ));
+                if coalesced {
+                    sleep.observe(false, cfg.display.blank_on_sleep);
+                }
+                assert!(sleep.stop_volume_on_entry(&mut source, &mut banner, &mut renderer));
+                assert_eq!(std::mem::take(&mut sleep.blank_entered), blank_enabled);
+                assert_eq!(render(&mut renderer), before);
+                if !coalesced {
+                    sleep.observe(false, cfg.display.blank_on_sleep);
+                }
+                assert!(system_volume::allowed(true, false, sleep.asleep, session));
+                assert!(!sleep.stop_volume_on_entry(&mut source, &mut banner, &mut renderer));
+                assert!(!sleep.blank_entered);
+                assert_eq!(render(&mut renderer), before);
+
+                if !blank_enabled {
+                    assert!(banner.show(
+                        &mut renderer,
+                        BannerText::new("Manual notice".into()).unwrap(),
+                        now,
+                    ));
+                    let manual = render(&mut renderer);
+                    sleep.observe(true, cfg.display.blank_on_sleep);
+                    assert!(!sleep.stop_volume_on_entry(&mut source, &mut banner, &mut renderer));
+                    assert!(!sleep.blank_entered);
+                    assert_eq!(render(&mut renderer), manual);
+                }
+            }
         }
     }
 
