@@ -94,7 +94,7 @@ fn verify_wire(bmp: &[u8], rotation: Rotation, wire: &[u8]) -> io::Result<()> {
         )));
     }
     let data = &wire[PREFIX.len()..WIRE_LEN - SUFFIX.len()];
-    for (i, actual) in data.chunks_exact(4).enumerate() {
+    for (i, actual) in data.as_chunks::<4>().0.iter().copied().enumerate() {
         let (x, y) = (i % (HEIGHT / 2) * 2, i / (HEIGHT / 2));
         let expected = yuv_pair(pixel(bmp, rotation, x, y), pixel(bmp, rotation, x + 1, y));
         if actual != expected {

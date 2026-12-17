@@ -1,5 +1,5 @@
 [workspace]
-members = ["vk-core", "vk-daemon", "vk-studio", "tools/vk-packaging"]
+members = ["vk-core", "vk-daemon", "vk-studio", "tools/vk-packaging", "tools/vk-evidence"]
 default-members = ["vk-core", "vk-daemon", "vk-studio"]
 resolver = "3"
 
