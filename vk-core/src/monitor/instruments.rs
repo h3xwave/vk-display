@@ -939,6 +939,16 @@ pub(super) fn draw(
                 Some(super::ChartHistory::NetworkBoth)
             ) {
                 let start = if b.h >= 104 { 90 } else { 70 };
+                // Only the asymmetric card has a dedicated right-hand space
+                // beside the numeric readouts. Preserve the short/narrow
+                // layout, including a full-width compact download readout.
+                if shape == InstrumentShape::Asymmetric
+                    && b.h >= 104
+                    && b.w >= 244
+                    && number_x + number_width <= b.w - NETWORK_LEGEND_INSET
+                {
+                    network_legend(renderer, b, accent, subtitle);
+                }
                 render_network(
                     &mut renderer.frame,
                     Tile {
@@ -1006,11 +1016,23 @@ fn wave_path(b: Tile, values: &Series, max: f32) -> Option<Path> {
     if segments == 0 { None } else { p.finish() }
 }
 
+const NETWORK_LEGEND_INSET: u32 = 120;
+const NETWORK_UPLOAD_INK: Ink = [87, 221, 190, 236];
+
+fn network_legend(renderer: &mut Renderer, b: Tile, accent: Ink, text: Ink) {
+    let y = b.y + 67;
+    let x = b.x + b.w - NETWORK_LEGEND_INSET;
+    for (x, label, color) in [(x, "Down", accent), (x + 54, "Up", NETWORK_UPLOAD_INK)] {
+        super::rect(&mut renderer.frame, x, y + 8, 9, 2, color);
+        renderer.txt(x + 12, y, 0, label, 42, text);
+    }
+}
+
 fn render_network(frame: &mut Pixmap, b: Tile, r: &Reading, accent: Ink) {
     let max = network_scale(&r.trends[3], &r.network_up_trend);
     for (samples, color) in [
         (&r.trends[3], accent),
-        (&r.network_up_trend, [87, 221, 190, 236]),
+        (&r.network_up_trend, NETWORK_UPLOAD_INK),
     ] {
         if let Some(path) = wave_path(b, samples, max) {
             stroke(frame, &path, color, 1.9);
@@ -1690,6 +1712,87 @@ mod tests {
         new.up = Some(151);
         append_trends(&mut new, &old);
         assert!(visible_reading_changed(&cfg, &old, &new));
+    }
+
+    #[test]
+    fn asymmetric_network_legend_matches_wave_colors_only_when_it_fits() {
+        use crate::config::{CardPlacement, Config, Effect};
+        use std::path::Path;
+
+        let accent = [243, 5, 19, 255];
+        let mut card = Card::instrument(Metric::Network, InstrumentShape::Asymmetric);
+        card.accent = accent;
+        let mut renderer = Renderer::new();
+        let reading = Reading {
+            down: Some(125 * 1024),
+            up: Some(0),
+            ..Reading::default()
+        };
+        for (width, height, shape, expected) in [
+            (300, 118, InstrumentShape::Asymmetric, true),
+            (220, 118, InstrumentShape::Asymmetric, false),
+            (300, 103, InstrumentShape::Asymmetric, false),
+            (300, 118, InstrumentShape::Capsule, false),
+        ] {
+            card.instrument.as_mut().unwrap().shape = shape;
+            card.placement = Some(CardPlacement {
+                x: 30,
+                y: 45,
+                width,
+                height,
+            });
+            let mut cfg = Config {
+                cards: vec![card.clone()],
+                ..Config::default()
+            };
+            cfg.background.effect = Effect::Off;
+            cfg.background.path.clear();
+            cfg.background.solid = Some([16, 28, 30]);
+            renderer.render(&cfg, &reading, Path::new("."), 0);
+            let x = 30 + u32::from(width) - NETWORK_LEGEND_INSET;
+            let down = renderer.frame.pixel(x + 3, 45 + 75).unwrap();
+            let up = renderer.frame.pixel(x + 57, 45 + 75).unwrap();
+            if expected {
+                assert_eq!(
+                    [down.red(), down.green(), down.blue(), down.alpha()],
+                    accent
+                );
+                assert!(up.green() > 190 && up.blue() > 160 && up.red() < 110);
+            } else {
+                assert_ne!(
+                    [down.red(), down.green(), down.blue(), down.alpha()],
+                    accent
+                );
+                assert!(up.green() < 190 || up.blue() <= 160 || up.red() >= 110);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_trace_uses_the_bottom_and_a_missing_sample_leaves_a_pixel_gap() {
+        let bounds = Tile {
+            x: 10,
+            y: 10,
+            w: 80,
+            h: 24,
+        };
+        let mut frame = Pixmap::new(112, 48).unwrap();
+        let r = Reading {
+            network_up_trend: [Some(0.), Some(0.), None, Some(0.), Some(0.)].into(),
+            trends: std::array::from_fn(|slot| {
+                if slot == 3 {
+                    [Some(100.); 5].into()
+                } else {
+                    Series::default()
+                }
+            }),
+            ..Reading::default()
+        };
+        render_network(&mut frame, bounds, &r, [243, 5, 19, 255]);
+        assert!(frame.pixel(50, 10).unwrap().red() > 150);
+        assert!(frame.pixel(18, 34).unwrap().green() > 100);
+        assert_eq!(frame.pixel(50, 34).unwrap().alpha(), 0);
+        assert!(frame.pixel(81, 34).unwrap().green() > 100);
     }
 
     #[test]
