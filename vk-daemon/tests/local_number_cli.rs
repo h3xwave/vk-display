@@ -224,10 +224,16 @@ fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
         state
     };
     assert!(first.number_pair_input.is_none());
-    assert!(!push_pair("0", "48152.375").status.success());
+    let denied = |reason: &str| {
+        let result = push_pair("0", "48152.375");
+        assert!(!result.status.success() && result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(reason) && !error.contains("48152.375"));
+    };
+    denied("local number input is disabled in Studio");
     let single_only = enable(&ep, first, true);
     assert_eq!(single_only.number_pair_input, Some(false));
-    assert!(!push_pair("0", "48152.375").status.success());
+    denied("local pair input is disabled in Studio");
 
     let pair_allowed = set_pair(single_only, true);
     let applied = push_pair("0", "48152.375");
@@ -260,7 +266,7 @@ fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
     let revoked = set_pair(pair_allowed, false);
     assert!(revoked.number_input.unwrap().enabled);
     assert_eq!(wait(|| pixels(&ep).filter(|p| *p == missing)), missing);
-    assert!(!push_pair("0", "48152.375").status.success());
+    denied("local pair input is disabled in Studio");
     assert!(push(&path, "0").status.success());
     mock.retire(&ep, revoked);
 }

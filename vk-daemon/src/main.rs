@@ -117,37 +117,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 Some("push-number") => {
                     let value = ctl_number(&mut args)?;
-                    let current = Endpoint::client(&config)?.send(Request::State)?;
-                    let status = current
-                        .state
-                        .filter(|_| current.ok)
-                        .ok_or("unable to verify the current daemon")?;
-                    let input = status
-                        .number_input
-                        .ok_or("the connected daemon does not support local numbers")?;
-                    if !input.enabled {
-                        return Err("local number input is disabled in Studio".into());
-                    }
+                    let (status, generation) = ctl_number_target(&config)?;
                     Request::PushNumber {
                         instance: status.instance,
                         base: status.revision,
-                        generation: input.generation,
+                        generation,
                         value,
                     }
                 }
                 Some("push-pair") => {
                     let values = ctl_number_pair(&mut args)?;
-                    let current = Endpoint::client(&config)?.send(Request::State)?;
-                    let status = current
-                        .state
-                        .filter(|_| current.ok)
-                        .ok_or("unable to verify the current daemon")?;
-                    let input = status
-                        .number_input
-                        .ok_or("the connected daemon does not support local numbers")?;
-                    if !input.enabled {
-                        return Err("local number input is disabled in Studio".into());
-                    }
+                    let (status, generation) = ctl_number_target(&config)?;
                     match status.number_pair_input {
                         None => {
                             return Err(
@@ -160,7 +140,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     Request::PushNumberPair {
                         instance: status.instance,
                         base: status.revision,
-                        generation: input.generation,
+                        generation,
                         values,
                     }
                 }
@@ -456,6 +436,22 @@ fn ctl_banner_is_one_bounded_argument_not_a_script_or_command_list() {
     assert!(parse(&["build", "done"]).is_err());
     assert!(parse(&[]).is_err());
     assert!(parse(&["build\ndone"]).is_err());
+}
+
+fn ctl_number_target(config: &Path) -> Result<(vk_core::ipc::State, u64), Box<dyn Error>> {
+    use vk_core::ipc::{Endpoint, Request};
+    let current = Endpoint::client(config)?.send(Request::State)?;
+    let status = current
+        .state
+        .filter(|_| current.ok)
+        .ok_or("unable to verify the current daemon")?;
+    let input = status
+        .number_input
+        .ok_or("the connected daemon does not support local numbers")?;
+    if !input.enabled {
+        return Err("local number input is disabled in Studio".into());
+    }
+    Ok((status, input.generation))
 }
 
 fn ctl_number(

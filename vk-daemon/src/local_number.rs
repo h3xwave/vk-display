@@ -177,6 +177,16 @@ mod tests {
         assert_eq!(reading.local_number, None);
 
         let refresh = now + Duration::from_secs(1);
+        assert!(
+            source
+                .push(single_generation, value(1.), refresh, &mut reading)
+                .is_err()
+        );
+        assert!(
+            source
+                .push_pair(single_generation, pair, refresh, &mut reading)
+                .is_err()
+        );
         let invalid = format!(
             r#"{{"op":"push_number_pair","instance":"fixture","base":0,"generation":{accepted},"values":{{"a":17,"b":"not numeric"}}}}"#
         );
