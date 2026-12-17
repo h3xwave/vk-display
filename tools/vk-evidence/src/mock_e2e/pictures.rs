@@ -116,14 +116,31 @@ impl Trial<'_> {
 
         let tint: Rgb = [33, 137, 206];
         conditional["cards"][0]["image"]["tint"] = json!(tint);
-        self.apply(&conditional)?;
-        ensure!(self.snap()?.pixel(130, 110) == tint);
-        let colored = self.state()?;
+        self.apply(&conditional)
+            .context("mock picture tint: apply or wait for a frame")?;
+        ensure!(
+            self.snap()
+                .context("mock picture tint: read preview")?
+                .pixel(130, 110)
+                == tint
+        );
+        let colored = self
+            .state()
+            .context("mock picture tint: read current state")?;
         conditional["cards"][0]["image"]["temperature_swap"] = cpu;
-        self.ctl.edit(&colored, &conditional)?;
-        self.wait(|s| s["persisted"] == true)?;
-        self.unchanged(&colored, 1150)?;
-        ensure!(self.snap()?.pixel(130, 110) == tint);
+        self.ctl
+            .edit(&colored, &conditional)
+            .context("mock picture tint: switch alternate")?;
+        self.wait(|s| s["persisted"] == true)
+            .context("mock picture tint: wait for saved switch")?;
+        self.unchanged(&colored, 1150)
+            .context("mock picture tint: verify unchanged frame")?;
+        ensure!(
+            self.snap()
+                .context("mock picture tint: read final preview")?
+                .pixel(130, 110)
+                == tint
+        );
         println!(
             "single-color pictures preserve the same pixels and frame ID across the alternate switch: PASS"
         );
