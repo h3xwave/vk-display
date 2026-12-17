@@ -25,6 +25,7 @@ REQUIRED = ROOT_FILES | {
 DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9]")
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_ENTRIES = 2048
+MAX_OWNED_FILE = 64 * 1024 * 1024
 NOTICES = "SOURCE-AND-NOTICES.zip"
 NOTES = "INSTALLATION.txt"
 
@@ -131,9 +132,31 @@ def stage_payload(portable, expected_revision, payload):
     return version
 
 
+def write_ownership_include(work):
+    """Bind the uninstaller's fixed file list to the exact staged build bytes."""
+    hashes = {}
+    rows = [f'!define OWNED_MAX_FILE_BYTES {MAX_OWNED_FILE}']
+    for key, name in (
+        ("DAEMON", EXES[0]), ("STUDIO", EXES[1]), ("LICENSE", "LICENSE"),
+        ("NOTICES", NOTICES), ("NOTES", NOTES),
+    ):
+        member = work / "payload" / name
+        if not 1 <= member.stat().st_size <= MAX_OWNED_FILE:
+            raise ValueError(f"installed member is empty or exceeds the ownership limit: {name}")
+        with member.open("rb") as stream:
+            hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        rows.append(f'!define OWNED_{key} "{hashes[name]}"')
+    line = "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
+    footprint = hashlib.sha256(line.encode("ascii")).hexdigest()
+    rows.append(f'!define OWNED_FOOTPRINT "{footprint}"')
+    (work / "owned-build.nsh").write_bytes(("\n".join(rows) + "\n").encode("ascii"))
+
+
 def compile_setup(work, version, nsis):
     script = "install_per_user.nsi"
     shutil.copyfile(Path(__file__).with_name(script), work / script)
+    shutil.copyfile(Path(__file__).with_name("owned_windows_files.nsh"), work / "owned_windows_files.nsh")
+    write_ownership_include(work)
     subprocess.run([nsis, "-V3", "-WX", f"-DINSTALLER_VERSION={version}", script],
                    cwd=work, check=True)
     setup = work / "vk-display-setup.exe"

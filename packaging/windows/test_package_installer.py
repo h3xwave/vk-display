@@ -132,6 +132,40 @@ class InstallerPayloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Windows x64"):
             self.stage_payload()
 
+    def test_ownership_include_uses_the_five_staged_file_digests_only(self):
+        self.create_portable()
+        self.stage_payload()
+        payload = self.root / "payload"
+        self.stage.rename(payload)
+        (payload / "personal.txt").write_bytes(b"not owned")
+        installer.write_ownership_include(self.root)
+        before = (self.root / "owned-build.nsh").read_text()
+        self.assertEqual(len(before.splitlines()), 7)
+        self.assertIn(f"!define OWNED_MAX_FILE_BYTES {installer.MAX_OWNED_FILE}", before)
+        self.assertNotIn("personal.txt", before)
+        exe = payload / "vk-studio.exe"
+        old_hash = hashlib.sha256(exe.read_bytes()).hexdigest()
+        self.assertIn(f'!define OWNED_STUDIO "{old_hash}"', before)
+        original = exe.read_bytes()
+        exe.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        installer.write_ownership_include(self.root)
+        after = (self.root / "owned-build.nsh").read_text()
+        changed = [(a, b) for a, b in zip(before.splitlines(), after.splitlines()) if a != b]
+        self.assertEqual([a.split()[1] for a, _ in changed], ["OWNED_STUDIO", "OWNED_FOOTPRINT"])
+
+    def test_owned_hash_bound_is_shared_with_the_uninstaller(self):
+        self.create_portable()
+        self.stage_payload()
+        payload = self.root / "payload"
+        self.stage.rename(payload)
+        with patch.object(installer, "MAX_OWNED_FILE", 1):
+            with self.assertRaisesRegex(ValueError, "ownership limit"):
+                installer.write_ownership_include(self.root)
+        self.assertFalse((self.root / "owned-build.nsh").exists())
+        (payload / "LICENSE").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "empty or exceeds"):
+            installer.write_ownership_include(self.root)
+
     def test_build_output_publication_never_replaces_existing_artifacts(self):
         setup = self.root / "built.exe"
         setup.write_bytes(b"local fixture")

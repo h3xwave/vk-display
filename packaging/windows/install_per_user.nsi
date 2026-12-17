@@ -7,10 +7,12 @@ SetCompressor /SOLID lzma
 !include LogicLib.nsh
 !include WinVer.nsh
 !include x64.nsh
+!include owned_windows_files.nsh
 
 !ifndef INSTALLER_VERSION
   !error "Build the checked payload with package_installer.py"
 !endif
+!include owned-build.nsh
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VK Display per-user"
 Name "VK Display ${INSTALLER_VERSION} (per-user first install)"
 OutFile "vk-display-setup.exe"
@@ -152,6 +154,8 @@ FunctionEnd
 
 !insertmacro CommonPathChecks ""
 !insertmacro CommonPathChecks "un."
+!insertmacro OwnedFileOperations ""
+!insertmacro OwnedFileOperations "un."
 
 Function .onInit
   ${IfNot} ${AtLeastWin10}
@@ -234,12 +238,19 @@ Section "VK Display first installation"
   IfErrors incomplete
   WriteUninstaller "$INSTDIR\vk-display-uninstall.exe"
   IfErrors incomplete
+  StrCpy $OwnedPath "$INSTDIR\vk-display-uninstall.exe"
+  StrCpy $OwnedAction "capture"
+  Call CheckOwnedFile
+  StrCmp $OwnedResult "matched" 0 incomplete
+  ClearErrors
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "VK Display (per-user)"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${INSTALLER_VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\vk-display-uninstall.exe$\"'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "OwnedFootprintSha256" "${OWNED_FOOTPRINT}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallerSha256" "$OwnedActual"
   IfErrors incomplete
   SetErrorLevel 0
   DetailPrint "Installed. Run vk-studio.exe manually after closing any other copy."
@@ -263,6 +274,38 @@ interactive:
   !insertmacro GuardOneSetup
 FunctionEnd
 
+Function un.CheckOwnedInstall
+  Call un.CheckAppDirectory
+  StrCmp $Issue "" 0 done
+  StrCpy $Issue "This is not the verified per-user installation folder. No files were removed."
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  StrCmp $0 "$INSTDIR" 0 done
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "OwnedFootprintSha256"
+  StrCmp $0 "${OWNED_FOOTPRINT}" 0 done
+  ReadRegStr $InstalledUninstallerSha HKCU "${UNINSTALL_KEY}" "UninstallerSha256"
+  StrLen $0 $InstalledUninstallerSha
+  StrCmp $0 "64" 0 done
+  StrCpy $CheckedPath "$INSTDIR"
+  Call un.ReadAttributes
+  IntOp $3 $Attributes & 0x00441410
+  IntCmp $3 16 +1 done done
+  StrCpy $CheckedPath "$INSTDIR\portable.flag"
+  Call un.ReadAttributes
+  StrCmp $Attributes "-1" 0 done
+  StrCmp $WinError "2" 0 done
+  StrCpy $Issue ""
+done:
+FunctionEnd
+
+Function un.ProcessOwnedFiles
+  StrCpy $Issue ""
+  !insertmacro ProcessOwnedFile "vk-daemon.exe" "${OWNED_DAEMON}"
+  !insertmacro ProcessOwnedFile "vk-studio.exe" "${OWNED_STUDIO}"
+  !insertmacro ProcessOwnedFile "LICENSE" "${OWNED_LICENSE}"
+  !insertmacro ProcessOwnedFile "SOURCE-AND-NOTICES.zip" "${OWNED_NOTICES}"
+  !insertmacro ProcessOwnedFile "INSTALLATION.txt" "${OWNED_NOTES}"
+FunctionEnd
+
 Function un.RemoveRegistration
   ; Use a nonrecursive delete so a failed removal does not partly blank the
   ; original entry. It must still be available to retry with this EXE intact.
@@ -279,62 +322,58 @@ Function un.RemoveRegistration
 done:
 FunctionEnd
 
+Function un.VerifyUninstaller
+  !insertmacro ProcessOwnedFile "vk-display-uninstall.exe" "$InstalledUninstallerSha"
+FunctionEnd
+
 Function un.FinalizeRegistration
+  ; Recheck the uninstaller before touching the registration. The original
+  ; entry is left available if the file is no longer verified.
+  StrCpy $OwnedAction "verify"
+  Call un.VerifyUninstaller
+  StrCmp $Issue "" 0 done
   Call un.RemoveRegistration
   StrCmp $Issue "" 0 done
-  ClearErrors
-  Delete "$INSTDIR\vk-display-uninstall.exe"
-  IfErrors retained
-  IfFileExists "$INSTDIR\vk-display-uninstall.exe" retained
-  RMDir "$INSTDIR" ; Nonrecursive: never remove user-created files.
+  StrCpy $OwnedPath "$INSTDIR\vk-display-uninstall.exe"
+  StrCpy $OwnedExpected "$InstalledUninstallerSha"
+  StrCpy $OwnedAction "remove"
+  Call un.CheckOwnedFile
+  StrCmp $OwnedResult "matched" empty_dir
+  StrCmp $OwnedResult "missing" empty_dir
+  StrCpy $Issue "The registration was removed, but the remaining uninstaller could not be verified or removed. It was not registered again."
   Goto done
-retained:
-  StrCpy $Issue "The registration was removed, but the uninstaller file could not be removed. It was not registered again. Verify any remaining files before manual cleanup."
+empty_dir:
+  RMDir "$INSTDIR" ; Nonrecursive: never remove user-created files.
 done:
 FunctionEnd
 
 Section "Uninstall"
-  Call un.CheckAppDirectory
-  ${If} $Issue != ""
-    Goto invalid
-  ${EndIf}
-  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
-  StrCmp $0 "$INSTDIR" 0 invalid
-  StrCpy $CheckedPath "$INSTDIR"
-  Call un.ReadAttributes
-  IntOp $3 $Attributes & 0x00441410
-  IntCmp $3 16 +1 invalid invalid
-  StrCpy $CheckedPath "$INSTDIR\portable.flag"
-  Call un.ReadAttributes
-  StrCmp $Attributes "-1" 0 invalid
-  StrCmp $WinError "2" 0 invalid
-  MessageBox MB_OKCANCEL|MB_ICONINFORMATION "Close Studio and exit its tray daemon. Uninstall removes only the installed program files; your settings and extra files will remain." IDOK remove
+  Call un.CheckOwnedInstall
+  StrCmp $Issue "" 0 stopped
+  ; Check the whole fixed ownership list before any authorized removal.
+  StrCpy $OwnedAction "verify"
+  Call un.ProcessOwnedFiles
+  StrCmp $Issue "" 0 stopped
+  Call un.VerifyUninstaller
+  StrCmp $Issue "" 0 stopped
+  MessageBox MB_OKCANCEL|MB_ICONINFORMATION "Close Studio and exit its tray daemon yourself. Remove only verified VK Display files from this registered install? Your settings and extra files are not removed." IDOK confirmed
   Abort
 
-remove:
-  ClearErrors
-  Delete "$INSTDIR\vk-daemon.exe"
-  Delete "$INSTDIR\vk-studio.exe"
-  Delete "$INSTDIR\LICENSE"
-  Delete "$INSTDIR\SOURCE-AND-NOTICES.zip"
-  Delete "$INSTDIR\INSTALLATION.txt"
-  IfFileExists "$INSTDIR\vk-daemon.exe" incomplete
-  IfFileExists "$INSTDIR\vk-studio.exe" incomplete
-  IfFileExists "$INSTDIR\LICENSE" incomplete
-  IfFileExists "$INSTDIR\SOURCE-AND-NOTICES.zip" incomplete
-  IfFileExists "$INSTDIR\INSTALLATION.txt" incomplete
+confirmed:
+  Call un.CheckOwnedInstall
+  StrCmp $Issue "" 0 stopped
+  StrCpy $OwnedAction "verify"
+  Call un.VerifyUninstaller
+  StrCmp $Issue "" 0 stopped
+  StrCpy $OwnedAction "remove"
+  Call un.ProcessOwnedFiles
+  StrCmp $Issue "" 0 stopped
   Call un.FinalizeRegistration
-  StrCmp $Issue "" finished
+  StrCmp $Issue "" done
+
+stopped:
   MessageBox MB_OK|MB_ICONSTOP "$Issue"
   SetErrorLevel 1
   Abort
-invalid:
-  MessageBox MB_OK|MB_ICONSTOP "This is not a verified per-user installation folder. Nothing was removed."
-  SetErrorLevel 1
-  Abort
-incomplete:
-  MessageBox MB_OK|MB_ICONSTOP "Some installed files remain. Close Studio and its tray daemon and run Uninstall again. Your user data was not removed."
-  SetErrorLevel 1
-  Abort
-finished:
+done:
 SectionEnd
