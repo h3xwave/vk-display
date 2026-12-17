@@ -142,12 +142,22 @@ def registry_sources(files, repo, target, offline):
 
 
 def verify_zip(path, files):
+    invalid = "portable ZIP listing or CRC check failed"
+    digests = {}
     with zipfile.ZipFile(path) as archive:
-        if archive.namelist() != sorted(files) or archive.testzip() is not None:
-            raise ValueError("portable ZIP listing or CRC check failed")
-        for name, data in files.items():
-            if sha256(archive.read(name)) != sha256(data):
-                raise ValueError(f"portable ZIP changed {name}")
+        members = archive.namelist()
+        if members != sorted(files):
+            raise ValueError(invalid)
+        # Streaming to EOF checks CRC too. Report CRC errors before content changes.
+        try:
+            for name in members:
+                with archive.open(name) as stream:
+                    digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        except zipfile.BadZipFile as err:
+            raise ValueError(invalid) from err
+    for name, data in files.items():
+        if digests[name] != sha256(data):
+            raise ValueError(f"portable ZIP changed {name}")
 
 
 def package(args):
