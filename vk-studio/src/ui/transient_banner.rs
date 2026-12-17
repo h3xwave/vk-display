@@ -476,6 +476,7 @@ mod tests {
     fn output_route_banner_appears_in_the_real_device_scroll_only_when_supported() {
         use std::cell::Cell;
         let (mut app, jobs) = app();
+        app.power_plan = Some(crate::ui::power_plan::test_panel());
         let ctx = egui::Context::default();
         Paint::from(true, 0).apply(&ctx, true);
         let mut status = state("route-instance", 8);

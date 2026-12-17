@@ -6,7 +6,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    ptr::{addr_of, null, null_mut},
+    ptr::{null, null_mut},
     sync::{Arc, mpsc},
     thread,
 };
@@ -17,12 +17,11 @@ use windows_sys::Win32::{
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
         RemoteDesktop::{
-            NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS,
-            WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
-            WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
-            WTSSessionInfoEx, WTSUnRegisterSessionNotification,
+            NOTIFY_FOR_THIS_SESSION, WTS_CONNECTSTATE_CLASS, WTS_SESSIONSTATE_LOCK,
+            WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSRegisterSessionNotification,
+            WTSUnRegisterSessionNotification,
         },
-        Threading::{CREATE_NO_WINDOW, GetCurrentProcessId},
+        Threading::CREATE_NO_WINDOW,
     },
     UI::{
         HiDpi::{
@@ -142,9 +141,8 @@ struct SessionWatch {
 }
 impl SessionWatch {
     fn for_process(out: mpsc::Sender<Event>) -> Option<Self> {
-        let mut session = 0;
-        (unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } != 0).then(|| Self {
-            session,
+        Some(Self {
+            session: vk_core::windows_session::process_session()?,
             registered: Cell::new(false),
             out,
         })
@@ -214,39 +212,12 @@ impl SessionWatch {
     }
 
     fn query(&self) -> SessionSnapshot {
-        let mut buf = null_mut();
-        let mut bytes = 0;
-        let ok = unsafe {
-            WTSQuerySessionInformationW(
-                WTS_CURRENT_SERVER_HANDLE,
-                self.session,
-                WTSSessionInfoEx,
-                &mut buf,
-                &mut bytes,
-            )
-        };
-        let mut snapshot = SessionSnapshot {
-            lock: SessionLockState::Unknown,
-            active: false,
-        };
-        if ok == 0 || buf.is_null() {
-            return snapshot;
-        }
-        let info = buf.cast::<WTSINFOEXW>();
-        // Read only level, identity, activity and flags; no name/domain data.
-        if bytes as usize >= size_of::<WTSINFOEXW>()
-            && unsafe { addr_of!((*info).Level).read_unaligned() } == 1
-            && unsafe { addr_of!((*info).Data.WTSInfoExLevel1.SessionId).read_unaligned() }
-                == self.session
-        {
-            let flags =
-                unsafe { addr_of!((*info).Data.WTSInfoExLevel1.SessionFlags).read_unaligned() };
-            let state =
-                unsafe { addr_of!((*info).Data.WTSInfoExLevel1.SessionState).read_unaligned() };
-            snapshot = SessionSnapshot::from_fields(state, flags);
-        }
-        unsafe { WTSFreeMemory(buf.cast()) };
-        snapshot
+        vk_core::windows_session::query(self.session)
+            .map(|(state, flags)| SessionSnapshot::from_fields(state, flags))
+            .unwrap_or(SessionSnapshot {
+                lock: SessionLockState::Unknown,
+                active: false,
+            })
     }
 }
 

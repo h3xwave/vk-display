@@ -26,6 +26,8 @@ pub mod theme_file;
 pub mod theme_package;
 pub mod usb_onboarding;
 pub mod video_wallpaper;
+#[cfg(windows)]
+pub mod windows_session;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_commit() -> Option<&'static str> {
