@@ -212,7 +212,13 @@ impl Handoff for LocalHandoff<'_> {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Fault::EndpointUnknown),
         };
-        match ep.send(Request::State) {
+        // A busy Windows pipe is not proof a backend has stopped, and must
+        // not leave the guide's software fallback waiting without a deadline.
+        #[cfg(windows)]
+        let status = ep.try_state();
+        #[cfg(not(windows))]
+        let status = ep.send(Request::State);
+        match status {
             Ok(response) if response.ok => response
                 .state
                 .map(Box::new)

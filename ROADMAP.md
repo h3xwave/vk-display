@@ -49,6 +49,7 @@
 | P1：其余图层操作、MP4、自定义字体后续与通用素材库（[`97dd0a6`](https://github.com/h3xwave/vk-display/commit/97dd0a6ab5d1a9d521aa0bda477bbc119a3e122a11050157c582ea11083619a4) 已合入不移动卡片坐标的纯置底（自动布局将变时拒绝）；之后已加入独立素材书签、短视频壁纸及明确授权的嵌入字体；全局扫描、跨机全库分享与其它图层操作不在本轮） | — | — | 进行中 |
 | P1：[本地素材库](evidence/LOCAL_MEDIA.md#素材库)（显式登记命名引用、跨画布复用。移除记录不删除文件；不做全局扫描或跨机素材仓库） | GPT‑6.3 Astra | persistent | 已实现 |
 | P1：[Windows 本地 MP4／WebM 动态壁纸](evidence/LOCAL_MEDIA.md#mp4webm-动态壁纸windows)（显式指定本机解码工具导入受限无声短片；无需解码器播放缓存，不进主题） | GPT‑6.3 Astra | persistent | 已实现软件路径，真机待验 |
+| P1：[首次连接向导](evidence/FIRST_USB_CONNECTION.md)（只读核对设备、驱动与已知占用，通过后用户确认启动真实 USB；没设备或有阻塞可进入无 USB 演练。不会自动改驱动或替用户停止已有后台） | GPT‑6.3 Astra | persistent | 软件流程已实现，Windows／实屏待验 |
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警） | GPT‑6.3 Astra | persistent | 已完成 |
