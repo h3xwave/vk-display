@@ -500,6 +500,9 @@ pub struct State {
     /// Capability only; no level, mute state, notification text, or endpoint identity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub volume_banner_supported: bool,
+    /// Missing on older daemons; this never exposes the current route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_route_banner_supported: bool,
     pub paused: bool,
     #[serde(default)]
     pub black: bool,

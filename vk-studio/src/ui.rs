@@ -2259,6 +2259,7 @@ impl App {
                                         }
                                         // Keep the optional reference below the existing operating controls.
                                         panels::orientation_reference::show(ui);
+                                        self.output_route_banner_setting(ui, paint);
                                     }
                                     _ => unreachable!(),
                                 });
@@ -2994,6 +2995,7 @@ mod tests {
             app_pages_ready: None,
             banner_supported: false,
             volume_banner_supported: false,
+            output_route_banner_supported: false,
             paused: false,
             black: false,
             session_lock: None,

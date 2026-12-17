@@ -8,7 +8,15 @@ use vk_core::{
 #[derive(Default)]
 pub(crate) struct LiveBanner {
     until: Option<Instant>,
-    from_volume: bool,
+    origin: Origin,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Origin {
+    #[default]
+    Manual,
+    Volume,
+    Route,
 }
 
 pub(crate) fn authorized_text(
@@ -28,7 +36,7 @@ pub(crate) fn authorized_text(
 
 impl LiveBanner {
     pub(crate) fn show(&mut self, renderer: &mut Renderer, text: BannerText, now: Instant) -> bool {
-        self.from_volume = false;
+        self.origin = Origin::Manual;
         self.paint(renderer, text, now)
     }
 
@@ -38,11 +46,23 @@ impl LiveBanner {
         text: BannerText,
         now: Instant,
     ) -> bool {
-        if !self.from_volume && self.until.is_some_and(|end| now < end) {
+        if self.origin != Origin::Volume && self.until.is_some_and(|end| now < end) {
             return false;
         }
-        self.from_volume = true;
+        self.origin = Origin::Volume;
         self.paint(renderer, text, now)
+    }
+
+    pub(crate) fn show_route(&mut self, renderer: &mut Renderer, now: Instant) -> bool {
+        if self.origin == Origin::Manual && self.until.is_some_and(|end| now < end) {
+            return false;
+        }
+        self.origin = Origin::Route;
+        self.paint(
+            renderer,
+            BannerText::new("默认播放输出已切换".into()).expect("fixed route text"),
+            now,
+        )
     }
 
     fn paint(&mut self, renderer: &mut Renderer, text: BannerText, now: Instant) -> bool {
@@ -51,11 +71,19 @@ impl LiveBanner {
     }
 
     pub(crate) fn dismiss_volume(&mut self, renderer: &mut Renderer) -> bool {
-        self.from_volume && self.dismiss(renderer)
+        self.origin == Origin::Volume && self.dismiss(renderer)
+    }
+
+    pub(crate) fn dismiss_route(&mut self, renderer: &mut Renderer) -> bool {
+        self.origin == Origin::Route && self.dismiss(renderer)
+    }
+
+    pub(crate) fn dismiss_system_audio(&mut self, renderer: &mut Renderer) -> bool {
+        self.origin != Origin::Manual && self.dismiss(renderer)
     }
 
     pub(crate) fn dismiss(&mut self, renderer: &mut Renderer) -> bool {
-        self.from_volume = false;
+        self.origin = Origin::Manual;
         self.until.take().is_some() && renderer.set_live_banner(None)
     }
 

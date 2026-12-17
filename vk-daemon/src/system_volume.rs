@@ -45,7 +45,18 @@ impl Level {
 pub(crate) struct Update {
     pub(crate) new_endpoint: bool,
     pub(crate) level: Option<Level>,
+    pub(crate) route_changed: bool,
 }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Notices {
+    pub(crate) volume: bool,
+    pub(crate) route: bool,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct RouteIdentity(Option<Vec<u16>>);
 
 pub(crate) fn allowed(
     enabled: bool,
@@ -68,7 +79,14 @@ impl Source {
         self.endpoint.stop();
     }
 
-    pub(crate) fn update(&mut self, wanted: bool) -> Update {
+    pub(crate) fn configure(&mut self, wanted: Notices) {
+        #[cfg(windows)]
+        self.endpoint.configure(wanted);
+        #[cfg(not(windows))]
+        let _ = wanted;
+    }
+
+    pub(crate) fn update(&mut self, wanted: Notices) -> Update {
         #[cfg(windows)]
         return self.endpoint.update(wanted);
         #[cfg(not(windows))]
@@ -83,18 +101,20 @@ impl Source {
 /// nonblocking callback operations; COM ownership lives on the worker.
 #[cfg(any(windows, test))]
 mod feed {
-    use super::{Level, Update};
+    use super::{Level, RouteIdentity, Update};
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     };
 
-    // One coherent word: endpoint era | pending bit | last encoded value.
+    // One coherent word: endpoint era | route flags | level pending | last level.
     // Consuming clears only pending, so repeats stay deduplicated; a
     // concurrent writer cannot be dropped or reorder dedup and publication.
     const VALUE: u64 = 0xff;
     const PENDING: u64 = 1 << 8;
-    const ERA_STEP: u64 = 1 << 9;
+    const ROUTE_PENDING: u64 = 1 << 9;
+    const ROUTE_RESET: u64 = 1 << 10;
+    const ERA_STEP: u64 = 1 << 11;
     const ERA: u64 = !(ERA_STEP - 1);
 
     #[derive(Default)]
@@ -103,8 +123,11 @@ mod feed {
     }
 
     impl Feed {
-        fn update_slot(&self, next: impl Fn(u64) -> Option<u64>) {
-            let mut word = self.slot.load(Ordering::Acquire);
+        fn update_slot(&self, next: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+            self.update_from(self.slot.load(Ordering::Acquire), next)
+        }
+
+        fn update_from(&self, mut word: u64, next: impl Fn(u64) -> Option<u64>) -> Option<u64> {
             while let Some(value) = next(word) {
                 match self.slot.compare_exchange_weak(
                     word,
@@ -112,14 +135,58 @@ mod feed {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return,
+                    Ok(previous) => return Some(previous),
                     Err(current) => word = current,
                 }
             }
+            None
         }
 
-        pub(super) fn replace_endpoint(&self) {
-            self.update_slot(|word| Some((word & ERA).wrapping_add(ERA_STEP)));
+        pub(super) fn replace_endpoint(&self, no_route: bool) {
+            let _ = self.update_slot(|word| {
+                let route = if no_route {
+                    ROUTE_RESET
+                } else {
+                    word & (ROUTE_RESET | ROUTE_PENDING)
+                };
+                Some((word & ERA).wrapping_add(ERA_STEP) | route)
+            });
+        }
+
+        pub(super) fn observe_route(
+            &self,
+            era: u64,
+            route: &mut RouteIdentity,
+            id: Option<Vec<u16>>,
+        ) {
+            self.commit_route(self.slot.load(Ordering::Acquire), era, route, id);
+        }
+
+        fn commit_route(
+            &self,
+            snapshot: u64,
+            era: u64,
+            route: &mut RouteIdentity,
+            id: Option<Vec<u16>>,
+        ) {
+            // Consuming loss and publishing the edge are one transaction. If a
+            // newer callback wins, retain the worker's last committed identity.
+            let committed = self.update_from(snapshot, |word| {
+                if word & ERA != era {
+                    return None;
+                }
+                let next = word & !ROUTE_RESET;
+                Some(match (route.0.as_deref(), id.as_deref()) {
+                    (_, None) => next & !ROUTE_PENDING,
+                    (Some(old), Some(now)) if word & ROUTE_RESET == 0 && old != now => {
+                        next | ROUTE_PENDING
+                    }
+                    _ => next, // Same identity or a new silent baseline.
+                })
+            });
+            if committed.is_some() {
+                route.0 = id;
+            }
         }
 
         pub(super) fn era(&self) -> u64 {
@@ -127,14 +194,9 @@ mod feed {
         }
 
         pub(super) fn bind(self: &Arc<Self>, era: u64, baseline: Level) -> Option<Input> {
-            self.slot
-                .compare_exchange(
-                    era,
-                    era | baseline.encoded(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .ok()?;
+            self.update_slot(|word| {
+                (word & (ERA | VALUE) == era).then_some(word | baseline.encoded())
+            })?;
             Some(Input {
                 owner: Arc::clone(self),
                 era,
@@ -143,8 +205,9 @@ mod feed {
 
         pub(super) fn take(&self, seen: &mut u64) -> Update {
             let word = self.slot.load(Ordering::Acquire);
-            let word = if word & PENDING != 0 {
-                self.slot.fetch_and(!PENDING, Ordering::AcqRel)
+            let pending = PENDING | ROUTE_PENDING;
+            let word = if word & pending != 0 {
+                self.slot.fetch_and(!pending, Ordering::AcqRel)
             } else {
                 word
             };
@@ -152,6 +215,7 @@ mod feed {
             Update {
                 new_endpoint: std::mem::replace(seen, era) != era,
                 level: (word & PENDING != 0).then(|| Level::decode(word & VALUE)),
+                route_changed: word & ROUTE_PENDING != 0,
             }
         }
     }
@@ -164,10 +228,57 @@ mod feed {
     impl Input {
         pub(super) fn notify(&self, level: Level) {
             let value = level.encoded();
-            self.owner.update_slot(|word| {
+            let _ = self.owner.update_slot(|word| {
                 (word & ERA == self.era && word & VALUE != value)
-                    .then_some(self.era | PENDING | value)
+                    .then_some((word & !VALUE) | PENDING | value)
             });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn duplicate_between_snapshot_and_commit_does_not_lose_the_route_edge() {
+            let feed = Feed::default();
+            let mut route = RouteIdentity::default();
+            let mut seen = 0;
+            feed.observe_route(feed.era(), &mut route, Some(vec![1]));
+            assert!(!feed.take(&mut seen).route_changed);
+
+            feed.replace_endpoint(false);
+            let first_b = feed.slot.load(Ordering::Acquire);
+            // The first B sample has already loaded the word it would publish.
+            // Windows repeats the same callback before that write is attempted.
+            feed.replace_endpoint(false);
+            feed.commit_route(first_b, first_b & ERA, &mut route, Some(vec![2]));
+            assert_eq!(
+                route.0.as_deref(),
+                Some(&[1][..]),
+                "stale era cannot change the baseline"
+            );
+            assert!(!feed.take(&mut seen).route_changed);
+
+            feed.observe_route(feed.era(), &mut route, Some(vec![2]));
+            assert!(feed.take(&mut seen).route_changed);
+            feed.replace_endpoint(false);
+            feed.observe_route(feed.era(), &mut route, Some(vec![2]));
+            assert!(
+                !feed.take(&mut seen).route_changed,
+                "the duplicate never produces a second notice"
+            );
+
+            feed.replace_endpoint(true);
+            let lost = feed.slot.load(Ordering::Acquire);
+            feed.replace_endpoint(false);
+            feed.commit_route(lost, lost & ERA, &mut route, None);
+            assert_ne!(feed.slot.load(Ordering::Acquire) & ROUTE_RESET, 0);
+            feed.observe_route(feed.era(), &mut route, Some(vec![3]));
+            assert!(
+                !feed.take(&mut seen).route_changed,
+                "loss plus return is still a silent baseline"
+            );
         }
     }
 }
@@ -181,6 +292,66 @@ mod tests {
 
     fn level(percent: u8, muted: bool) -> Level {
         Level { percent, muted }
+    }
+
+    #[test]
+    fn route_is_an_edge_between_known_ids_and_never_replays_an_unknown_transition() {
+        let feed = Arc::new(Feed::default());
+        let mut route = RouteIdentity::default();
+        let id = |n| Some(vec![n]);
+        let mut seen = 0;
+        feed.observe_route(feed.era(), &mut route, id(1));
+        assert!(
+            !feed.take(&mut seen).route_changed,
+            "first device is a baseline"
+        );
+        feed.replace_endpoint(false);
+        feed.observe_route(feed.era(), &mut route, id(1));
+        assert!(!feed.take(&mut seen).route_changed, "duplicate device");
+
+        feed.replace_endpoint(false);
+        feed.observe_route(feed.era(), &mut route, id(2));
+        feed.replace_endpoint(false);
+        feed.observe_route(feed.era(), &mut route, id(2));
+        let level_input = feed.bind(feed.era(), level(44, false)).unwrap();
+        level_input.notify(level(45, false));
+        let next = feed.take(&mut seen);
+        assert!(next.route_changed);
+        assert_eq!(next.level, Some(level(45, false)));
+        assert!(!feed.take(&mut seen).route_changed, "one visible edge");
+
+        let stale = feed.era();
+        feed.replace_endpoint(true);
+        feed.replace_endpoint(false);
+        feed.observe_route(stale, &mut route, id(3));
+        feed.observe_route(feed.era(), &mut route, id(3));
+        assert!(
+            !feed.take(&mut seen).route_changed,
+            "the loss was coalesced before the new baseline"
+        );
+
+        feed.replace_endpoint(false);
+        feed.observe_route(feed.era(), &mut route, id(4));
+        feed.replace_endpoint(true);
+        assert!(
+            !feed.take(&mut seen).route_changed,
+            "loss discards an unpainted notice"
+        );
+        feed.observe_route(feed.era(), &mut route, None);
+        feed.replace_endpoint(false);
+        feed.observe_route(feed.era(), &mut route, id(4));
+        assert!(
+            !feed.take(&mut seen).route_changed,
+            "recovery quietly sets a baseline"
+        );
+
+        let ready = Arc::new(Feed::default());
+        let mut after_unlock = RouteIdentity::default();
+        ready.observe_route(ready.era(), &mut after_unlock, id(5));
+        assert!(
+            !ready.take(&mut 0).route_changed,
+            "a fresh worker never replays the previous session"
+        );
     }
 
     #[test]
@@ -206,7 +377,7 @@ mod tests {
         let old_era = feed.era();
         let old = feed.bind(old_era, level(38, false)).unwrap();
         old.notify(level(55, false));
-        feed.replace_endpoint();
+        feed.replace_endpoint(false);
         assert!(feed.bind(old_era, level(99, false)).is_none());
         let new = feed.bind(feed.era(), level(21, false)).unwrap();
         new.notify(level(21, false));

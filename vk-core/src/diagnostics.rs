@@ -263,6 +263,7 @@ mod tests {
             app_pages_ready: None,
             banner_supported: false,
             volume_banner_supported: false,
+            output_route_banner_supported: false,
             paused: false,
             black: false,
             session_lock: None,
@@ -311,6 +312,7 @@ mod tests {
         let mut status = state();
         let without = serde_json::to_value(&status).unwrap();
         assert!(without.get("volume_banner_supported").is_none());
+        assert!(without.get("output_route_banner_supported").is_none());
         assert!(
             !serde_json::from_value::<State>(without)
                 .unwrap()
@@ -318,8 +320,10 @@ mod tests {
         );
         let diagnostic = read(DiagnosticSnapshot::capture(true, Some(&status)));
         status.volume_banner_supported = true;
+        status.output_route_banner_supported = true;
         let with = serde_json::to_value(&status).unwrap();
         assert_eq!(with["volume_banner_supported"], Value::Bool(true));
+        assert_eq!(with["output_route_banner_supported"], Value::Bool(true));
         assert_eq!(
             read(DiagnosticSnapshot::capture(true, Some(&status))),
             diagnostic

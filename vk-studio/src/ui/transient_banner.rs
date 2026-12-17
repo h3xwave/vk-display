@@ -9,6 +9,7 @@ const SHOW: &str = "模拟提示条";
 const NOTICE: &str = "模拟：构建完成";
 const DISMISS: &str = "关闭";
 const LIVE_TEST: &str = "测试：构建完成";
+const OUTPUT_ROUTE_BANNER: &str = "默认播放输出切换时提示";
 const VOLUME_BANNER: &str = "主输出音量变化时显示横幅";
 
 #[derive(Default)]
@@ -178,6 +179,24 @@ impl App {
         let setting = ui
             .checkbox(&mut self.draft.display.volume_banner, VOLUME_BANNER)
             .on_hover_text("只读默认播放输出的主音量与静音变化；不录音，也不修改 Windows 音量。");
+        workspace::focus_ring(ui, &setting, paint, 7);
+    }
+
+    pub(super) fn output_route_banner_setting(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        if !self.online
+            || !self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.output_route_banner_supported)
+        {
+            return;
+        }
+        let setting = ui
+            .checkbox(
+                &mut self.draft.display.output_route_banner,
+                OUTPUT_ROUTE_BANNER,
+            )
+            .on_hover_text("只提示 Windows 默认播放输出切换，不显示设备名，不监听所有蓝牙设备。");
         workspace::focus_ring(ui, &setting, paint, 7);
     }
 
@@ -451,6 +470,75 @@ mod tests {
             job,
             Job::WakePreview | Job::Request(Request::SensorPage { .. })
         )));
+    }
+
+    #[test]
+    fn output_route_banner_appears_in_the_real_device_scroll_only_when_supported() {
+        use std::cell::Cell;
+        let (mut app, jobs) = app();
+        let ctx = egui::Context::default();
+        Paint::from(true, 0).apply(&ctx, true);
+        let mut status = state("route-instance", 8);
+        status.volume_banner_supported = true;
+        app.apply_status(status.clone());
+        app.view = super::super::View::Device;
+        let time = Cell::new(0.);
+        let draw = |app: &mut App, events| {
+            time.set(time.get() + 0.1);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 600.))),
+                    time: Some(time.get()),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let seek = |app: &mut App| {
+            for _ in 0..16 {
+                let view = draw(app, vec![]);
+                if let Some(pos) = label(&view, OUTPUT_ROUTE_BANNER) {
+                    return Some(pos);
+                }
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos2(570., 380.)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0., -185.),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                for _ in 0..3 {
+                    draw(app, vec![]);
+                }
+            }
+            None
+        };
+        assert!(
+            seek(&mut app).is_none(),
+            "old daemon volume support does not enable this option"
+        );
+        let before = app.draft.clone();
+        status.output_route_banner_supported = true;
+        app.apply_status(status);
+        let pos = seek(&mut app).expect("the Device page scroll reaches the output route toggle");
+        draw(&mut app, click(pos));
+        let mut expected = before;
+        expected.display.output_route_banner = true;
+        assert_eq!(app.draft, expected);
+        assert!(!app.draft.display.volume_banner);
+        assert!(
+            jobs.try_iter().all(|job| matches!(
+                job,
+                Job::WakePreview
+                    | Job::Request(Request::SensorPage { .. } | Request::Update { .. })
+            )),
+            "no action request is sent by a local preference"
+        );
     }
 
     #[test]
