@@ -1355,6 +1355,73 @@ fn layer_position(c: &mut Canvas, metric: Metric) -> Pos2 {
     rows[0]
 }
 
+fn adjacent_layer_editor() -> (Canvas, Config) {
+    let mut c = rail_reorder_editor(false);
+    let cards = [Metric::Cpu, Metric::Memory, Metric::Gpu, Metric::Disk]
+        .into_iter()
+        .map(|metric| Card {
+            placement: Some(ORIGINAL),
+            locked: metric == Metric::Gpu,
+            ..Card::metric(metric)
+        })
+        .collect();
+    let cfg = fixture_layers(&mut c, cards);
+    (c, cfg)
+}
+
+#[test]
+fn layer_menu_adjacent_commands_move_one_slot_and_undo_once() {
+    for (context_menu, from, to, label) in [(false, 1, 2, "上移一层"), (true, 3, 2, "下移一层")]
+    {
+        let (mut c, original) = adjacent_layer_editor();
+        let row = layer_position(&mut c, original.cards[from].metric);
+        if context_menu {
+            assert_ne!(c.app.active, from);
+            click_layer_position(&mut c, row, egui::PointerButton::Secondary);
+        } else {
+            click_layer_position(&mut c, row, egui::PointerButton::Primary);
+            assert_eq!(c.app.active, from);
+            click_layer_menu(&mut c, "图层选项");
+        }
+        click_layer_menu(&mut c, label);
+
+        let mut expected = original.clone();
+        expected.cards.swap(from, to);
+        assert_eq!(c.app.draft, expected);
+        assert_eq!(c.app.active, to);
+        assert_eq!(c.app.draft.cards[to], original.cards[from]);
+        assert!(c.app.history.available(false));
+        c.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(c.app.draft, original);
+        assert!(
+            !c.app.history.available(false),
+            "one click is one undo step"
+        );
+        c.frame(vec![key(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(c.app.draft, expected);
+    }
+}
+
+#[test]
+fn layer_menu_adjacent_commands_respect_edges_and_locked_source() {
+    for (metric, label) in [
+        (Metric::Cpu, "下移一层"),
+        (Metric::Disk, "上移一层"),
+        (Metric::Gpu, "上移一层"),
+        (Metric::Gpu, "下移一层"),
+    ] {
+        let (mut c, original) = adjacent_layer_editor();
+        let row = layer_position(&mut c, metric);
+        click_layer_position(&mut c, row, egui::PointerButton::Primary);
+        assert_eq!(c.app.draft.cards[c.app.active].metric, metric);
+        click_layer_menu(&mut c, "图层选项");
+        click_layer_menu(&mut c, label);
+        assert_eq!(c.app.draft, original);
+        assert!(!c.app.history.available(false));
+        assert!(c.app.pending_since.is_none());
+    }
+}
+
 #[test]
 fn send_to_bottom_preserves_the_selected_layer_through_revisioned_commit_and_undo() {
     let mut c = rail_reorder_editor(false);
