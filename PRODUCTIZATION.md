@@ -235,7 +235,7 @@
 
 | ID | 任务 | 说明 | 估算 |
 |---|---|---|---|
-| QA-1 | 真机验收 | 每个里程碑按 `evidence/REAL_MACHINE_GUIDE.md` + `windows_acceptance.py` 走一遍 VK03M/驱动/长稳 | 2–3 人日/里程碑 |
+| QA-1 | 真机验收 | 每个里程碑按 `evidence/REAL_MACHINE_GUIDE.md` + `windows_acceptance.py` 走一遍 VK03M/驱动/长稳；QA-1a 候选补实体锁屏与连续七天的匿名手工记录检查，不替代实测 | 2–3 人日/里程碑 |
 | CI-1 | 安装/升级/卸载自动化 smoke | Windows runner 上安装→启动→升级→卸载→校验残留；签名校验 | 3–5 人日 |
 
 ---

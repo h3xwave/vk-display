@@ -6,6 +6,7 @@ import json
 import ntpath
 from pathlib import Path, PureWindowsPath
 import re
+import stat
 import sys
 
 import status_snapshot as ss
@@ -185,6 +186,124 @@ def summarize(record):
     return 0
 
 
+# Add only the follow-up scenarios missing from the existing v1 worksheet.
+# This anonymous companion is never filled from snapshot or soak data.
+FOLLOWUP_SCHEMA = "vk-display/windows-acceptance-followup/1"
+FOLLOWUP_WINDOWS = ("Windows 10 x64", "Windows 11 x64")
+FOLLOWUP_SOURCES = ("", "模拟", "只读预检", MANUAL)
+FOLLOWUP_LIMIT = 8 * 1024
+SEVEN_DAYS_SECONDS = 7 * 24 * 60 * 60
+
+FOLLOWUP_BOOLEANS = {
+    "session_lock": (
+        "opt_out_preserves_behavior", "physical_screen_blanks", "unlock_restores_output",
+        "manual_pause_preserved", "manual_black_preserved",
+    ),
+    "seven_day_soak": (
+        "same_device_build_and_process", "uninterrupted_observation",
+        "no_unexpected_exit_or_hang", "working_set_stable",
+        "handles_stable", "no_unresolved_write_error",
+    ),
+}
+FOLLOWUP_COUNTS = ("elapsed_seconds", "write_errors", "sleep_wake_events", "hotplug_events")
+
+
+def followup_template():
+    record = dict(schema=FOLLOWUP_SCHEMA, windows=None, physical_vk03m=None)
+    for name, booleans in FOLLOWUP_BOOLEANS.items():
+        row = dict(status=UNTESTED, source="")
+        row.update(dict.fromkeys(booleans))
+        if name == "seven_day_soak":
+            row.update(dict.fromkeys(FOLLOWUP_COUNTS))
+        record[name] = row
+    return record
+
+
+def validate_followup(record):
+    require_fields(record, followup_template(), "follow-up")
+    if record["schema"] != FOLLOWUP_SCHEMA:
+        raise ValueError("unrecognized follow-up schema")
+    if record["windows"] not in (None, *FOLLOWUP_WINDOWS, "其他"):
+        raise ValueError("windows: choose Windows 10 x64, Windows 11 x64, 其他, or null")
+    if record["physical_vk03m"] is not None and type(record["physical_vk03m"]) is not bool:
+        raise ValueError("physical_vk03m: use true, false, or null")
+    for name, booleans in FOLLOWUP_BOOLEANS.items():
+        row = record[name]
+        counts = FOLLOWUP_COUNTS if name == "seven_day_soak" else ()
+        require_fields(row, ("status", "source", *booleans, *counts), name)
+        if row["status"] not in (UNTESTED, PASSED, FAILED) or row["source"] not in FOLLOWUP_SOURCES:
+            raise ValueError(f"{name}: use a listed status and source")
+        for key in booleans:
+            if row[key] is not None and type(row[key]) is not bool:
+                raise ValueError(f"{name}.{key}: use true, false, or null")
+        for key in counts:
+            value = row[key]
+            if value is not None and (type(value) is not int or not 0 <= value <= 2**32 - 1):
+                raise ValueError(f"{name}.{key}: use a nonnegative integer or null")
+
+
+def followup_result(record, name):
+    row = record[name]
+    if row["status"] == UNTESTED:
+        return UNTESTED, "no manual outcome claimed"
+    if record["windows"] not in FOLLOWUP_WINDOWS or record["physical_vk03m"] is not True:
+        return UNTESTED, "supported Windows and a physical VK03M must be confirmed"
+    if row["source"] != MANUAL:
+        return UNTESTED, "software, simulated, or absent evidence is not a physical observation"
+    booleans = FOLLOWUP_BOOLEANS[name]
+    # Broken continuity or a changed setup blocks a pass, but is not by itself
+    # a product failure. Actual negative observations may be recorded earlier.
+    observed_checks = booleans[2:] if name == "seven_day_soak" else booleans
+    negatives = [key for key in observed_checks if row[key] is False]
+    if row["status"] == FAILED:
+        if negatives:
+            return FAILED, "operator reported a negative observation: " + ", ".join(negatives)
+        return UNTESTED, "a reported failure needs at least one negative physical observation"
+    if name == "seven_day_soak":
+        if row["elapsed_seconds"] is None or row["elapsed_seconds"] < SEVEN_DAYS_SECONDS:
+            return UNTESTED, "continuous window must be at least 604800 seconds"
+        if any(row[key] is None for key in FOLLOWUP_COUNTS):
+            return UNTESTED, "all observation counts must be recorded, including real zeroes"
+        if row["sleep_wake_events"] != 0:
+            return UNTESTED, "sleep/wake interrupts the continuous window; record it separately"
+    gaps = [key for key in booleans if row[key] is not True]
+    if gaps:
+        return UNTESTED, "confirmation missing or negative: " + ", ".join(gaps)
+    return PASSED, "operator's physical observation declaration is complete"
+
+
+def summarize_followup(record):
+    validate_followup(record)
+    print("Manual self-reports only. No hardware, physical screen or release decision verified.")
+    # Keep console output portable even when a Windows pipe uses an ANSI
+    # code page without Chinese. The worksheet itself stays UTF-8.
+    label = {UNTESTED: "PENDING", PASSED: "REPORTED PASS", FAILED: "REPORTED FAILURE"}
+    all_passed = True
+    for name in FOLLOWUP_BOOLEANS:
+        outcome, reason = followup_result(record, name)
+        print(f"{name}: {label[outcome]}. {reason}.")
+        all_passed &= outcome == PASSED
+    return 0 if all_passed else 1
+
+
+def read_followup(path):
+    listing = path.lstat()
+    # Reject final symlinks and Windows cloud/link reparse objects. The
+    # operator chooses a trusted local directory; never search for evidence.
+    if not stat.S_ISREG(listing.st_mode) or (
+        getattr(listing, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError("check-followup requires an ordinary local .json file")
+    with path.open("rb") as source:
+        raw = source.read(FOLLOWUP_LIMIT + 1)
+    if len(raw) > FOLLOWUP_LIMIT:
+        raise ValueError("follow-up record exceeds 8 KiB")
+    try:
+        return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+    except UnicodeError:
+        raise ValueError("follow-up record must be UTF-8") from None
+
+
 def local_path(path):
     # Windows can interpret ordinary names as devices/streams or nonlocal shares.
     win = PureWindowsPath(path)
@@ -234,6 +353,7 @@ def sample_status(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "No probing or device actions. Check exits: 0 all reported passed, 1 incomplete or failed. "
+        "Follow-up exits: 0 both manual declarations complete, 1 pending or failed. "
         "Sample exits: 0 all replies usable, 1 partial or unavailable. Input/output errors: 2. "
         "See evidence/REAL_MACHINE_GUIDE.md."))
     commands = parser.add_subparsers(dest="command", required=True)
@@ -243,6 +363,12 @@ def main():
     init.add_argument("--build", required=True, help="candidate revision or build ID")
     check = commands.add_parser("check", help="read one hand-filled worksheet without modifying it")
     check.add_argument("file", type=Path)
+    followup = commands.add_parser(
+        "init-followup", help="create a new anonymous lock/soak worksheet (no overwrite)")
+    followup.add_argument("file", type=Path)
+    followup_check = commands.add_parser(
+        "check-followup", help="validate only the manual lock/soak follow-up, offline")
+    followup_check.add_argument("file", type=Path)
     sample = commands.add_parser("sample", help="write a new sanitized software status report")
     sample.add_argument("file", type=Path, help="new local report .json; no overwrite")
     source = sample.add_mutually_exclusive_group(required=True)
@@ -259,6 +385,14 @@ def main():
     try:
         if args.command == "sample":
             return sample_status(args)
+        if args.command == "check-followup":
+            return summarize_followup(read_followup(path))
+        if args.command == "init-followup":
+            with path.open("x", encoding="utf-8") as out:
+                json.dump(followup_template(), out, ensure_ascii=False, indent=2)
+                out.write("\n")
+            print("Created two untested manual follow-up cases. No device or status was read.")
+            return 0
         if args.command == "init":
             record = template(args.bench, args.build)
             inspect(record)
