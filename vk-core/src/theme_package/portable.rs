@@ -140,18 +140,38 @@ fn ordinary_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(windows)]
+/// Publish a synced V2 package without overwriting the destination.
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn commit_export(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let path = crate::local_file::AnchoredFile::attach(&std::path::absolute(path)?)?;
-    path.publish_new(write)
+    let leaf = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .rsplit(|&byte| byte == b'/' || (cfg!(windows) && byte == b'\\'))
+        .next()
+        .unwrap_or_default();
+    if leaf.is_empty() || matches!(leaf, b"." | b"..") {
+        return Err(invalid("主题包需要普通本机文件名"));
+    }
+    #[cfg(target_os = "linux")]
+    let resolved = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .zip(path.file_name())
+        .map(|(parent, filename)| parent.join(filename));
+    // Preserve ordinary alternate spellings of a chosen Linux directory.
+    // If resolving the full path is unavailable (e.g. a very deep cwd),
+    // the publisher can still walk its ordinary components by handle.
+    #[cfg(target_os = "linux")]
+    let path = resolved.as_deref().unwrap_or(path);
+    crate::private_output::publish_new(path, write)
 }
 
-/// Linux simulation publishes only a complete file. A private same-directory
-/// staging name avoids claiming the user's destination before data is synced.
-#[cfg(not(windows))]
+/// Preserve the existing portable fallback on other Unix targets.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn commit_export(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,

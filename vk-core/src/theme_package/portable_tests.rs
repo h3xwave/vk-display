@@ -389,3 +389,106 @@ fn windows_clean_profile_restores_the_selected_vector_as_a_real_svg() {
     assert_eq!(pixels(&cfg, &clean, &Reading::default()), expected);
     fs::remove_dir_all(parent).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+mod local_v2_output {
+    use super::*;
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::CommandExt};
+    use std::process::Command;
+
+    fn snapshot() -> Preset {
+        Preset::capture(
+            "Synthetic V2".into(),
+            &template(vec![picture("primary.png", 50)]),
+        )
+    }
+
+    #[test]
+    fn v2_export_keeps_umask_without_creating_a_staging_subdirectory() {
+        const SOURCE: &str = "VK_TEST_SYNTHETIC_V2_SOURCE";
+        const TEST: &str = "theme_package::portable_tests::local_v2_output::v2_export_keeps_umask_without_creating_a_staging_subdirectory";
+        if let Some(source) = std::env::var_os(SOURCE) {
+            export_with_components(
+                Path::new("copy.vktheme"),
+                Path::new(&source),
+                snapshot(),
+                &[0],
+            )
+            .unwrap();
+            return;
+        }
+        let (parent, source, clean) = profile_pair();
+        png(&source.join("primary.png"), MAIN);
+        for (mask, mode) in [(0o177, 0o600), (0o277, 0o400), (0o777, 0)] {
+            let directory = clean.join(format!("mode-{mask:o}"));
+            fs::create_dir(&directory).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST])
+                .current_dir(&directory)
+                .env(SOURCE, &source);
+            // SAFETY: the pre-exec hook makes only the child umask syscall.
+            unsafe {
+                command.pre_exec(move || {
+                    rustix::process::umask(rustix::fs::Mode::from_raw_mode(mask));
+                    Ok(())
+                });
+            }
+            let result = command.output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+            let destination = directory.join("copy.vktheme");
+            let metadata = fs::metadata(&destination).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, mode);
+            assert!(metadata.len() > 32);
+            if mode != 0 {
+                assert_eq!(&fs::read(destination).unwrap()[..8], &portable::MAGIC);
+            }
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn v2_export_uses_a_short_staging_name_in_a_deep_writable_directory() {
+        let (parent, source, clean) = profile_pair();
+        png(&source.join("primary.png"), MAIN);
+        let mut directory = fs::canonicalize(&clean).unwrap();
+        while directory.as_os_str().as_bytes().len() < 4070 {
+            let count = (4069 - directory.as_os_str().as_bytes().len()).min(180);
+            if count == 0 {
+                break;
+            }
+            directory.push("p".repeat(count));
+            fs::create_dir(&directory).unwrap();
+        }
+        let output = directory.join("copy.vktheme");
+        // A regular write-and-search directory needs no listing permission.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o300)).unwrap();
+        let written = export_with_components(&output, &source, snapshot(), &[0]);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        written.unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(&fs::read(&output).unwrap()[..8], &portable::MAGIC);
+        assert!(import(&output).is_ok());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn v2_export_still_accepts_ordinary_alternate_destination_spellings() {
+        use std::os::unix::fs::symlink;
+        let (parent, source, clean) = profile_pair();
+        png(&source.join("primary.png"), MAIN);
+        let alias = parent.join("chosen-folder-link");
+        symlink(&clean, &alias).unwrap();
+        let linked = alias.join("linked.vktheme");
+        export_with_components(&linked, &source, snapshot(), &[0]).unwrap();
+        let through_parent = source
+            .join("..")
+            .join("clean-config")
+            .join("parent.vktheme");
+        export_with_components(&through_parent, &source, snapshot(), &[0]).unwrap();
+        assert_eq!(fs::read_dir(&clean).unwrap().count(), 2);
+        assert_eq!(fs::read(linked).unwrap(), fs::read(through_parent).unwrap());
+        fs::remove_dir_all(parent).unwrap();
+    }
+}

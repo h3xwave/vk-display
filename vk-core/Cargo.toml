@@ -20,10 +20,7 @@ crc32fast = "1.5"
 siphasher = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1.1", features = ["process"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 resvg = { version = "0.50", default-features = false }

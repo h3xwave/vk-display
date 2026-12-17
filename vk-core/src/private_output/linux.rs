@@ -36,10 +36,19 @@ pub(super) fn publish_new(
     // A new private file is writable through its original handle even when
     // the umask removes all resulting mode bits. A staging directory would
     // instead need search permission and fail under a restrictive umask.
-    let mut stage = Stage::create(&directory)?;
-    write(&mut stage.file)?;
-    stage.file.sync_all()?;
-    stage.publish(filename)
+    Stage::create(&directory)?.write_and_publish(filename, write)
+}
+
+fn require_private_mode(stat: &fs::Stat) -> io::Result<()> {
+    // Check what this filesystem actually reports for the same open object,
+    // rather than assuming that the requested creation mode was honored.
+    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private output requires a staging file owned by the current user with no group or other permissions",
+        ));
+    }
+    Ok(())
 }
 
 struct Stage<'a> {
@@ -61,6 +70,19 @@ impl<'a> Stage<'a> {
             file: File::from(fd),
             moved: false,
         })
+    }
+
+    fn write_and_publish(
+        mut self,
+        destination: &std::ffi::OsStr,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Do not chmod a surprising file, call the writer, or touch the
+        // destination on failure. Drop only examines this empty staging entry.
+        require_private_mode(&fs::fstat(&self.file)?)?;
+        write(&mut self.file)?;
+        self.file.sync_all()?;
+        self.publish(destination)
     }
 
     fn still_ours(&self) -> rustix::io::Result<bool> {
@@ -111,5 +133,76 @@ impl Drop for Stage<'_> {
         if !self.moved && self.still_ours().unwrap_or(false) {
             let _ = fs::unlinkat(self.directory, self.name.as_str(), AtFlags::empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vk-private-mode-{}",
+                crate::config::random_id().unwrap()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn rejects_reported_group_or_other_access_before_any_body_write() {
+        let root = Fixture::new();
+        let fd = fs::open(&root.0, DIRECTORY, Mode::empty()).unwrap();
+        let target = root.0.join("existing.out");
+        std::fs::write(&target, b"previous complete output").unwrap();
+        for (mode, destination) in [(0o640, "existing.out"), (0o602, "new.out")] {
+            let stage = Stage::create(&fd).unwrap();
+            let staging_name = root.0.join(&stage.name);
+            // Fixture-only: emulate the mode a local filesystem might
+            // report without mounting anything or changing production logic.
+            stage
+                .file
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            assert_eq!(stage.file.metadata().unwrap().len(), 0);
+            let error = stage
+                .write_and_publish(OsStr::new(destination), |_| {
+                    panic!("writer called before checking staging permissions")
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!staging_name.exists());
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous complete output");
+        assert!(!root.0.join("new.out").exists());
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn reported_owner_must_match_without_requiring_owner_mode_bits() {
+        let root = Fixture::new();
+        let fd = fs::open(&root.0, DIRECTORY, Mode::empty()).unwrap();
+        let stage = Stage::create(&fd).unwrap();
+        let mut snapshot = fs::fstat(&stage.file).unwrap();
+        for mode in [0o600, 0o400, 0o000] {
+            snapshot.st_mode = (snapshot.st_mode & !0o777) | mode;
+            require_private_mode(&snapshot).unwrap();
+        }
+        snapshot.st_uid = snapshot.st_uid.wrapping_add(1);
+        assert_eq!(
+            require_private_mode(&snapshot).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }
