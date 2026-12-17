@@ -26,7 +26,9 @@ fn action(target: Target) -> &'static str {
 
 fn path_prompt(target: Target) -> &'static str {
     match target {
-        Target::Card(ImageSlot::Main) if cfg!(windows) => "本地 PNG、GIF 或静态 SVG",
+        Target::Card(ImageSlot::Main) if cfg!(windows) => {
+            "本地 PNG、GIF、静态 SVG 或本配置已导入的短片缓存"
+        }
         Target::Card(ImageSlot::Main) => "本地 PNG 或 GIF",
         Target::Card(ImageSlot::Alternate) if cfg!(windows) => "本地 PNG 或静态 SVG",
         Target::Card(ImageSlot::Alternate) => "本地静态 PNG",
@@ -193,10 +195,14 @@ impl Dialog {
                     any = true;
                     let compatible =
                         Kind::of(&bookmark.path).is_some_and(|k| self.target.permits(k));
-                    let kind = Path::new(&bookmark.path)
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default();
+                    let kind = if Kind::of(&bookmark.path) == Some(Kind::Clip) {
+                        "短视频"
+                    } else {
+                        Path::new(&bookmark.path)
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                    };
                     let suffix = if compatible { "" } else { " · 仅管理" };
                     u.push_id(i, |u| {
                         u.selectable_value(
@@ -262,7 +268,14 @@ impl Dialog {
                 if u.button(PREVIEW).clicked() {
                     self.check(u.ctx(), root, Action::Preview, path.clone());
                 }
-                if u.button(action(self.target)).clicked() {
+                let label = if self.target == Target::Card(ImageSlot::Main)
+                    && Kind::of(&path) == Some(Kind::Clip)
+                {
+                    "用作短视频"
+                } else {
+                    action(self.target)
+                };
+                if u.button(label).clicked() {
                     self.check(u.ctx(), root, Action::Apply, path);
                 }
             });
@@ -364,6 +377,12 @@ impl App {
                 .image
                 .as_ref()
                 .and_then(|i| i.source(slot))
+                .or_else(|| {
+                    (cfg!(windows)
+                        && slot == ImageSlot::Main
+                        && Kind::of(&self.draft.background.path) == Some(Kind::Clip))
+                    .then_some(self.draft.background.path.as_str())
+                })
                 .unwrap_or_default(),
             Target::Wallpaper => &self.draft.background.path,
             Target::Font => &self.text_font_path,
@@ -405,6 +424,11 @@ impl App {
                     return Err("主图和备用图不能相同。");
                 }
                 if slot == ImageSlot::Main {
+                    if Kind::of(&path) == Some(Kind::Clip)
+                        && (picture.temperature_swap.is_some() || picture.gif_speed_role.is_some())
+                    {
+                        return Err("请先关闭读数切图或 GIF 随风扇转速，再绑定短视频。");
+                    }
                     // Each displayed GIF path has one shared timeline. A new
                     // binding must not silently disable another layer's speed.
                     let rate = |p: &ImageCard| {

@@ -71,6 +71,35 @@ fn expected_private(bytes: &[u8], words: &[&str]) {
 }
 
 #[test]
+fn short_video_reference_stays_in_local_layout_not_theme() {
+    const CLIP: &str = "vk-clip-1a23456789abcdef0123456789abcdef.vkwall";
+    let (parent, source, clean) = profile_pair();
+    let mut config = template(vec![picture(CLIP, 50)]);
+    config.cards[0].image.as_mut().unwrap().tint = Some([40, 50, 60]);
+    assert_eq!(config.validate().is_ok(), cfg!(windows));
+    assert!(
+        !config.cards[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .can_pack_main_image()
+    );
+    let local = Preset::capture("Video component".into(), &config);
+    let dest = parent.join("layout.vktheme");
+    export(&dest, &source, local.clone(), &[], &[]).unwrap();
+    expected_private(&fs::read(&dest).unwrap(), &[CLIP, ".vkwall"]);
+    let (restored, assets) = import(&dest).unwrap().prepare(&clean).unwrap();
+    assert!(assets.is_none());
+    let image = restored.cards[0].image.as_ref().unwrap();
+    assert!(image.path.is_empty());
+    assert_eq!(image.tint, Some([40, 50, 60]));
+    let forbidden = parent.join("attachment.vktheme");
+    assert!(export(&forbidden, &source, local, &[0], &[]).is_err());
+    assert!(!forbidden.exists());
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn only_marked_primary_png_roundtrips_on_clean_profile_not_spare_or_rule() {
     let (parent, source, clean) = profile_pair();
     let source_main = source.join("source-primary-name.png");

@@ -229,6 +229,81 @@ fn missing_changed_locked_or_cancelled_bookmark_does_not_apply() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn actual_gallery_applies_only_a_valid_cached_short_video_without_overwriting_a_rule() {
+    const CLIP: &str = "vk-clip-1a23456789abcdef0123456789abcdef.vkwall";
+    let root = directory();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::from_pixel(
+            48,
+            24,
+            image::Rgb([212, 0, 0]),
+        ))
+        .unwrap();
+    let mut cache = b"--ffmpeg\r\n".to_vec();
+    for _ in 0..2 {
+        cache.extend(
+            format!(
+                "Content-type: image/jpeg\r\nContent-length: {}\r\n\r\n",
+                jpeg.len()
+            )
+            .bytes(),
+        );
+        cache.extend(&jpeg);
+        cache.extend(b"\r\n--ffmpeg\r\n");
+    }
+    fs::write(root.join(CLIP), &cache).unwrap();
+    let mut s = Session::start(&root, "sample.png");
+    let before = s.app.draft.clone();
+    s.press("主图素材库");
+    assert!(s.dialog().input.ends_with("sample.png"));
+    s.dialog().input = CLIP.into();
+    s.press(ADD);
+    s.wait();
+    assert!(s.dialog().preview.is_some());
+    s.press("用作短视频");
+    s.wait();
+    assert!(s.dialog().notice.contains("请先关闭读数切图"));
+    s.assert_unchanged(&before);
+    s.press(CANCEL);
+
+    // Start with the same saved canvas after the user chose not to use
+    // conditional pictures. Then use the real modal, not the apply helper.
+    s.app.draft.cards[0]
+        .image
+        .as_mut()
+        .unwrap()
+        .temperature_swap = None;
+    s.app.state.as_mut().unwrap().config = s.app.draft.clone();
+    let before = s.app.draft.clone();
+    s.press("主图素材库");
+    let label = format!("{} · 短视频", s.dialog().catalog.entries()[0].name);
+    s.press(&label);
+    fs::write(root.join(CLIP), &cache[..cache.len() - 1]).unwrap();
+    s.press("用作短视频");
+    s.wait();
+    assert!(s.dialog().notice.contains("保留原选择"));
+    s.assert_unchanged(&before);
+
+    fs::write(root.join(CLIP), &cache).unwrap();
+    s.press("用作短视频");
+    s.wait();
+    assert!(!s.app.library.is_open());
+    let mut expected = before;
+    expected.cards[0].image.as_mut().unwrap().path = CLIP.into();
+    assert_eq!(s.app.draft, expected);
+    s.app.pending_since = Some(Instant::now() - Duration::from_millis(100));
+    s.frame(Vec::new());
+    assert!(s.jobs.try_iter().any(|job| matches!(job,
+        Job::DraftUpdate(Request::Update {base: 11, config, ..}) if *config == expected)));
+
+    assert_eq!(fs::read(root.join(CLIP)).unwrap(), cache);
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn incompatible_pictures_do_not_erase_existing_gif_or_swap_options() {
     let root = directory();
