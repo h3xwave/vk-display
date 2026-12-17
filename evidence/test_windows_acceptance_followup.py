@@ -1,6 +1,5 @@
 """Synthetic fixtures only: no hardware, daemon, logs, or other records."""
 import contextlib
-import copy
 import io
 import json
 from pathlib import Path
@@ -158,7 +157,6 @@ class FollowupCLI(unittest.TestCase):
             self.assertIn("No hardware", complete.stdout)
             self.assertEqual(path.read_bytes(), before)
 
-            fixture = copy.deepcopy(fixture)
             fixture["seven_day_soak"]["elapsed_seconds"] = 604799
             path.write_text(json.dumps(fixture), encoding="utf-8")
             partial = self.call("check-followup", path)
