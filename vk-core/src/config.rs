@@ -848,6 +848,88 @@ impl Preset {
         }
     }
 
+    fn amber_clock() -> Self {
+        let clock = Card {
+            style: CardStyle::Glass,
+            placement: Some(CardPlacement {
+                x: 368,
+                y: 125,
+                width: 224,
+                height: 110,
+            }),
+            show_bar: false,
+            border: Some([119, 87, 53, 255]),
+            highlight: Some([255, 221, 170, 255]),
+            ..Card::metric(Metric::Clock)
+        };
+        Self {
+            name: "暖金桌钟".into(),
+            cards: vec![clock],
+            visual: Some(PresetVisual {
+                background: Background {
+                    gradient: Some(BackgroundGradient::Radial {
+                        colors: [[62, 40, 25], [16, 15, 16]],
+                        center: [500, 500],
+                        radius: 850,
+                    }),
+                    dim: 0,
+                    ..Background::default()
+                },
+                flip: false,
+            }),
+        }
+    }
+
+    fn jade_stack() -> Self {
+        let mut cpu = Card::instrument(Metric::Cpu, InstrumentShape::Ring);
+        cpu.placement = Some(CardPlacement {
+            x: 20,
+            y: 39,
+            width: 312,
+            height: 302,
+        });
+        cpu.progress = Some([109, 231, 196, 255]);
+        let accent = [
+            (Metric::Gpu, [151, 218, 255, 255]),
+            (Metric::Memory, [125, 232, 189, 255]),
+            (Metric::Network, [211, 234, 155, 255]),
+        ];
+        let mut cards = vec![cpu];
+        cards.extend(
+            accent
+                .into_iter()
+                .zip([39, 143, 247])
+                .map(|((metric, accent), y)| Card {
+                    style: CardStyle::Glass,
+                    placement: Some(CardPlacement {
+                        x: 344,
+                        y,
+                        width: 596,
+                        height: 94,
+                    }),
+                    accent,
+                    highlight: Some(accent),
+                    ..Card::metric(metric)
+                }),
+        );
+        Self {
+            name: "青岚纵列".into(),
+            cards,
+            visual: Some(PresetVisual {
+                background: Background {
+                    gradient: Some(BackgroundGradient::Linear {
+                        colors: [[11, 26, 42], [18, 57, 51]],
+                        start: [0, 0],
+                        end: [1000, 1000],
+                    }),
+                    dim: 0,
+                    ..Background::default()
+                },
+                flip: false,
+            }),
+        }
+    }
+
     pub fn reference_themes() -> Vec<Self> {
         use {CardStyle::*, Effect::*, Metric::*};
         let make = |name: &str,
@@ -937,6 +1019,8 @@ impl Preset {
                     (Cpu, 1, Glass, [0, 122, 255]),
                 ],
             ),
+            Self::amber_clock(),
+            Self::jade_stack(),
         ]
     }
     pub fn capture(name: String, config: &Config) -> Self {
