@@ -29,3 +29,5 @@ py -3 -B -m unittest discover -s packaging/windows -p test_package_installer.py 
 ```
 
 可在隔离 Windows 虚拟机用标准用户手动验收：选择新目录可安装；选择旧版／空目录／便携目录或二次安装应拒绝；设置、启动任务与运行中的其他程序不变；卸载保留配置及额外文件。Linux 的编译、静态检查和载荷夹具不能代替 Windows 运行验收，也不验证设备、原生升级或签名。
+
+开发者可参阅[初装包离线烟测与 Windows 隔离方案](INSTALLER_SMOKE.md)，先审查载荷再打开隔离环境。
