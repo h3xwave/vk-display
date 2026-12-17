@@ -68,7 +68,37 @@ fn share_a_font_and_bookmarked_picture_but_never_the_local_video_or_library() {
             .unwrap()
             .is_some()
     );
-    assert!(Target::Card(ImageSlot::Main).check(clip, &sender).is_err());
+    // A single imported cache can serve both local roles on Windows.
+    // Elsewhere only the existing wallpaper role is supported.
+    let video_main = Target::Card(ImageSlot::Main).check(video_bookmark, &sender);
+    #[cfg(windows)]
+    {
+        let thumbnail: image::RgbaImage = video_main
+            .expect("the existing cache is usable as the Windows main picture")
+            .expect("the main picture offers a thumbnail");
+        assert_eq!(thumbnail.dimensions(), (211, 132));
+        let [r, g, b, a] = thumbnail.get_pixel(105, 66).0;
+        assert!(
+            r > 210 && g < 40 && b < 40 && a == 255,
+            "first frame must be red: {r},{g},{b},{a}"
+        );
+    }
+    #[cfg(not(windows))]
+    assert_eq!(
+        video_main.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(
+        Target::Card(ImageSlot::Alternate)
+            .check(video_bookmark, &sender)
+            .is_err()
+    );
+    assert!(
+        Target::Card(ImageSlot::Main)
+            .check(video_bookmark, &clean)
+            .is_err(),
+        "the same basename must not resolve outside the configured cache root"
+    );
 
     let mut label = Card::metric(Metric::Text);
     label.text_template = "ABC 56 W".into();
@@ -79,16 +109,24 @@ fn share_a_font_and_bookmarked_picture_but_never_the_local_video_or_library() {
         }),
         ..Card::metric(Metric::Image)
     };
+    let video_card = Card {
+        image: Some(ImageCard {
+            path: video_bookmark.clone(),
+            opacity: 70,
+            ..Default::default()
+        }),
+        ..Card::metric(Metric::Image)
+    };
     let mut config = Config {
-        cards: vec![label, artwork],
+        cards: vec![label, artwork, video_card],
         ..Config::default()
     };
     config.background.path = video_bookmark.clone();
     config.background.dim = 25;
     let theme = Preset::capture("Media".into(), &config);
 
-    // A bad/deleted cache must not be opened by the exporter, even when
-    // the user chooses the rest of this theme's assets.
+    // Both video references must be stripped without opening the cache
+    // for export, even when the picture and font are explicitly selected.
     fs::remove_file(&clip_path).unwrap();
     let package = root.0.join("shared.vktheme");
     theme_package::export_with_font(
@@ -124,6 +162,9 @@ fn share_a_font_and_bookmarked_picture_but_never_the_local_video_or_library() {
     restored.apply(&mut receiver);
     assert!(receiver.background.path.is_empty());
     assert_eq!(receiver.background.dim, 25);
+    let restored_video = receiver.cards[2].image.as_ref().unwrap();
+    assert!(restored_video.path.is_empty());
+    assert_eq!(restored_video.opacity, 70);
     let current_photo = &receiver.cards[1].image.as_ref().unwrap().path;
     assert!(!current_photo.is_empty());
     assert!(receiver.theme_font.is_some());
