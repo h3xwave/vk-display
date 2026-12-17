@@ -1,6 +1,6 @@
 # vk-display 路线图与交付状态
 
-状态快照：核验基线为公开 `master` 的 [`d70673d`](https://github.com/h3xwave/vk-display/commit/d70673d12937eb2e909a21a69535ec866a59458f2cd6fd1bc968a0b046a71ece)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
+状态快照：核验基线为公开 `master` 的 [`5ebad06`](https://github.com/h3xwave/vk-display/commit/5ebad06fedb87c677eeb6dcef57c4a7e1d3a5f3473a1518737d861fcd0979735)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
 
 产品化旧批次表头的参考基线仍为 [`22d7eb4`](https://github.com/h3xwave/vk-display/commit/22d7eb4b0e3df299a64a5a27b3119a42dfce1c1b93b3c38889204c9526dac936)，包含第四、第五批；第六批 ZIP 已交付，但不计入该旧批次基线，其前置和待验范围见[产品化清单](PRODUCTIZATION.md)。
 
