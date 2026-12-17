@@ -221,6 +221,7 @@ impl SamplingPlan {
                 clock_date: current.clock_date,
                 local_json: std::mem::take(&mut current.local_json),
                 local_number: current.local_number,
+                local_number_pair: current.local_number_pair,
                 ..Reading::default()
             };
         }
@@ -280,6 +281,7 @@ impl SamplingPlan {
             clock_date: current.clock_date,
             local_json: std::mem::take(&mut current.local_json),
             local_number: current.local_number,
+            local_number_pair: current.local_number_pair,
             ..Reading::default()
         };
         true
@@ -305,6 +307,7 @@ impl SamplingPlan {
         next.clock_date = current.clock_date;
         next.local_json.clone_from(&current.local_json);
         next.local_number = current.local_number;
+        next.local_number_pair = current.local_number_pair;
         // Instrument shapes can change without changing the underlying network stream.
         if cfg.cards.iter().any(|c| {
             c.style == CardStyle::Trend || c.metric == Metric::Network && c.instrument.is_some()
@@ -1253,6 +1256,52 @@ pub fn run(
                         }
                     }
                 }
+                Request::SetNumberPairInput {
+                    instance: req,
+                    base,
+                    generation,
+                    enabled,
+                } => {
+                    if req != instance || base != version.number {
+                        response = Response::err("后台或配置已变更，请刷新后重试");
+                    } else {
+                        match number_input.set_pair_enabled(generation, enabled, &mut reading) {
+                            Ok(changed) => {
+                                updated |=
+                                    changed && local_number::visible_on(rotation.output(&cfg));
+                            }
+                            Err(error) => response = Response::err(error),
+                        }
+                    }
+                }
+                Request::PushNumberPair {
+                    instance: req,
+                    base,
+                    generation,
+                    values,
+                } => {
+                    state = false;
+                    if req != instance || base != version.number {
+                        response = Response::err("后台或配置已变更，请刷新后重试");
+                    } else if output_black
+                        || output_stopped(&cfg, &session_blank, sleeping, paused, black)
+                    {
+                        response = Response::err("输出已暂停或清黑，未接受本机数值");
+                    } else {
+                        match number_input.push_pair(
+                            generation,
+                            values,
+                            Instant::now(),
+                            &mut reading,
+                        ) {
+                            Ok(changed) => {
+                                updated |=
+                                    changed && local_number::visible_on(rotation.output(&cfg));
+                            }
+                            Err(error) => response = Response::err(error),
+                        }
+                    }
+                }
                 Request::SetTextFont {
                     instance: expected,
                     base,
@@ -1697,6 +1746,11 @@ pub fn run(
                     autostart_error: startup.error.map(str::to_owned),
                     local_json_configured: local_json.configured(),
                     number_input: (!opts.boot_profile).then(|| number_input.status()),
+                    number_pair_input: if opts.boot_profile {
+                        None
+                    } else {
+                        number_input.pair_permission()
+                    },
                     output_spectrum_permission: spectrum.permission(),
                     text_font: text_font_supported.then(|| text_font.status(&renderer)),
                     #[cfg(windows)]
@@ -3885,6 +3939,49 @@ mod tests {
         cfg.cards[0].visible = false;
         assert!(!local_number::visible_on(&cfg));
         assert_eq!(cadence.frame(at, motion.fps(&cfg), false, false), None);
+    }
+
+    #[test]
+    fn local_number_pair_keeps_its_own_lifetime_across_sensor_expiry_and_switching() {
+        use vk_core::{
+            config::{Card, SensorSource},
+            local_number::{Pair, Value},
+        };
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "#{cli.a} / #{cli.b}".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let mut plan = SamplingPlan::new(&cfg);
+        let start = plan.waiting_since;
+        let mut reading = Reading::default();
+        let mut input = local_number::Source::default();
+        input.set_enabled(0, true, &mut reading).unwrap();
+        input.set_pair_enabled(1, true, &mut reading).unwrap();
+        let pair = Pair {
+            a: Value::try_from(6.).unwrap(),
+            b: Value::try_from(0.).unwrap(),
+        };
+        assert!(input.push_pair(2, pair, start, &mut reading).unwrap());
+        assert!(!plan.apply(
+            plan.epoch,
+            Reading::default(),
+            &mut reading,
+            &cfg,
+            start,
+            start
+        ));
+        assert!(plan.expire(start + plan.timeout(), &mut reading));
+        assert_eq!(reading.local_number_pair, Some(pair));
+        cfg.sensor.source = SensorSource::Nvml;
+        assert!(plan.sync(&cfg, &mut reading));
+        assert_eq!(reading.local_number_pair, Some(pair));
+        assert!(plan.status_reading(&reading).local_number_pair.is_none());
+        assert!(local_number::visible_on(&cfg));
+        assert!(input.expire(start + Duration::from_secs(15), &mut reading));
+        assert_eq!(reading.local_number_pair, None);
     }
 
     #[test]

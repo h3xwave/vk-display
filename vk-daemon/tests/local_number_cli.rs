@@ -158,3 +158,102 @@ fn local_number_cli_uses_real_output_and_does_not_return_the_value() {
         .ok
     );
 }
+
+#[test]
+#[cfg_attr(not(windows), ignore = "uses native Windows named-pipe simulation")]
+fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
+    let root = std::env::temp_dir().join(random_id().unwrap());
+    fs::create_dir(&root).unwrap();
+    let path = root.join("local-pair.toml");
+    let mut cfg = Config {
+        cards: vec![Card {
+            text_template: "#{cli.a} / #{cli.b}".into(),
+            ..Card::metric(Metric::Text)
+        }],
+        ..Config::default()
+    };
+    cfg.background.effect = Effect::Off;
+    cfg.save(&path).unwrap();
+    let child = Command::new(DAEMON)
+        .args(["serve", "--demo", "--no-tray", "--config"])
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _mock = Mock { child, root };
+    let (ep, first) = wait(|| {
+        let ep = Endpoint::client(&path).ok()?;
+        let first = ep.send(Request::State).ok()?.state?;
+        Some((ep, first))
+    });
+    let missing = wait(|| pixels(&ep));
+    let push_pair = |a: &str, b: &str| {
+        Command::new(DAEMON)
+            .args(["ctl", "--config"])
+            .arg(&path)
+            .args(["push-pair", a, b])
+            .output()
+            .unwrap()
+    };
+    let set_pair = |before: State, enabled| {
+        let response = ep
+            .send(Request::SetNumberPairInput {
+                instance: before.instance,
+                base: before.revision,
+                generation: before.number_input.unwrap().generation,
+                enabled,
+            })
+            .unwrap();
+        assert!(response.ok);
+        let state = response.state.unwrap();
+        assert_eq!(state.number_pair_input, Some(enabled));
+        state
+    };
+    assert!(first.number_pair_input.is_none());
+    assert!(!push_pair("0", "48152.375").status.success());
+    let single_only = enable(&ep, first, true);
+    assert_eq!(single_only.number_pair_input, Some(false));
+    assert!(!push_pair("0", "48152.375").status.success());
+
+    let pair_allowed = set_pair(single_only, true);
+    let applied = push_pair("0", "48152.375");
+    assert!(applied.status.success());
+    let output = String::from_utf8(applied.stdout).unwrap();
+    let ack: Response = serde_json::from_str(&output).unwrap();
+    assert!(ack.ok && ack.state.is_none() && !output.contains("48152.375"));
+    let visible = wait(|| pixels(&ep).filter(|p| *p != missing));
+
+    assert!(!push_pair("1", "NaN").status.success());
+    assert_eq!(wait(|| pixels(&ep)), visible);
+    let private = ep.send(Request::State).unwrap().state.unwrap();
+    assert!(private.reading.local_number_pair.is_none());
+    assert_eq!(private.config.cards[0].text_template, "#{cli.a} / #{cli.b}");
+    let status = Command::new(DAEMON)
+        .args(["ctl", "--config"])
+        .arg(&path)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let public = String::from_utf8(status.stdout).unwrap();
+    assert!(!public.contains("48152.375") && !public.contains("number_pair_input"));
+    let public: Response = serde_json::from_str(&public).unwrap();
+    assert_eq!(
+        public.state.unwrap().config.cards[0].text_template,
+        "-- / --"
+    );
+
+    let revoked = set_pair(pair_allowed, false);
+    assert!(revoked.number_input.unwrap().enabled);
+    assert_eq!(wait(|| pixels(&ep).filter(|p| *p == missing)), missing);
+    assert!(!push_pair("0", "48152.375").status.success());
+    assert!(push(&path, "0").status.success());
+    assert!(
+        ep.send(Request::QuitMock {
+            instance: revoked.instance
+        })
+        .unwrap()
+        .ok
+    );
+}

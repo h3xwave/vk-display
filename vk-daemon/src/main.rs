@@ -135,6 +135,35 @@ fn run() -> Result<(), Box<dyn Error>> {
                         value,
                     }
                 }
+                Some("push-pair") => {
+                    let values = ctl_number_pair(&mut args)?;
+                    let current = Endpoint::client(&config)?.send(Request::State)?;
+                    let status = current
+                        .state
+                        .filter(|_| current.ok)
+                        .ok_or("unable to verify the current daemon")?;
+                    let input = status
+                        .number_input
+                        .ok_or("the connected daemon does not support local numbers")?;
+                    if !input.enabled {
+                        return Err("local number input is disabled in Studio".into());
+                    }
+                    match status.number_pair_input {
+                        None => {
+                            return Err(
+                                "the connected daemon does not support local number pairs".into()
+                            );
+                        }
+                        Some(false) => return Err("local pair input is disabled in Studio".into()),
+                        Some(true) => {}
+                    }
+                    Request::PushNumberPair {
+                        instance: status.instance,
+                        base: status.revision,
+                        generation: input.generation,
+                        values,
+                    }
+                }
                 Some("probe") => Request::Probe,
                 Some("pause") => Request::Pause,
                 Some("resume") => Request::Resume,
@@ -150,6 +179,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut r = Endpoint::client(&config)?.send(request)?;
             if let Some(state) = &mut r.state {
                 redact_ctl_config(&mut state.config);
+                state.number_pair_input = None;
             }
             println!("{}", serde_json::to_string_pretty(&r)?);
             if !r.ok {
@@ -194,7 +224,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Err("actual USB test only supports Windows".into());
         }
         None | Some("--help") => println!(
-            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  ctl [--config PATH] push-number VALUE\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
+            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  ctl [--config PATH] push-number VALUE\n  ctl [--config PATH] push-pair A B\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
         ),
         _ => return Err("unknown invocation; use --help".into()),
     }
@@ -252,21 +282,21 @@ mod cli_tests {
         };
         let mut working = Config {
             cards: vec![text(
-                "本机 #{cli.value} · CPU #{cpu_pct}% · JSON #{ext.load}",
+                "本机 #{cli.value} · A #{cli.a} · B #{cli.b} · CPU #{cpu_pct}% · JSON #{ext.load}",
             )],
             ..Config::default()
         };
         let mut saved = Preset::capture("Saved".into(), &working);
-        saved.cards[0] = text("保存 #{cli.value} / #{cli.value} / #{sum} / #{ext.load}");
+        saved.cards[0] = text("保存 #{cli.value} / #{cli.a} / #{cli.b} / #{sum} / #{ext.load}");
         working.presets = vec![saved.clone()];
         let mut projected = working.clone();
         redact_ctl_config(&mut projected);
 
         let mut expected = serde_json::to_value(&working).unwrap();
         expected["cards"][0]["text_template"] =
-            "本机 -- · CPU #{cpu_pct}% · JSON #{ext.load}".into();
+            "本机 -- · A -- · B -- · CPU #{cpu_pct}% · JSON #{ext.load}".into();
         expected["presets"][0]["cards"][0]["text_template"] =
-            "保存 -- / -- / #{sum} / #{ext.load}".into();
+            "保存 -- / -- / -- / #{sum} / #{ext.load}".into();
         assert_eq!(serde_json::to_value(projected).unwrap(), expected);
         assert!(working.to_toml().unwrap().contains("#{cli.value}"));
         saved.apply(&mut working);
@@ -367,6 +397,44 @@ fn ctl_number(
         return Err("pass exactly one number");
     }
     number.try_into()
+}
+
+fn ctl_number_pair(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<vk_core::local_number::Pair, &'static str> {
+    let read = |arg: Option<std::ffi::OsString>| {
+        let number = arg
+            .and_then(|arg| arg.to_str()?.parse::<f64>().ok())
+            .ok_or("usage: ctl push-pair A B")?;
+        vk_core::local_number::Value::try_from(number)
+    };
+    let a = read(args.next())?;
+    let b = read(args.next())?;
+    if args.next().is_some() {
+        return Err("pass exactly two numbers");
+    }
+    Ok(vk_core::local_number::Pair { a, b })
+}
+
+#[cfg(test)]
+#[test]
+fn ctl_local_number_pair_accepts_exactly_two_bounded_numbers() {
+    use std::ffi::OsString;
+    let parse = |args: &[&str]| ctl_number_pair(&mut args.iter().copied().map(OsString::from));
+    let pair = parse(&["0", "-3.14159"]).unwrap();
+    assert_eq!(
+        (pair.a.to_string(), pair.b.to_string()),
+        ("0".into(), "-3.142".into())
+    );
+    for invalid in [
+        &["0"][..],
+        &["0", "3", "4"],
+        &["0", "NaN"],
+        &["1", "-1000000001"],
+        &["{}", "1"],
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid:?}");
+    }
 }
 
 #[cfg(test)]

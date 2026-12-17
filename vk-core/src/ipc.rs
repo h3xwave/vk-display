@@ -70,6 +70,19 @@ pub enum Request {
         generation: u64,
         value: crate::local_number::Value,
     },
+    /// Additional, explicit consent while the local number switch is enabled.
+    SetNumberPairInput {
+        instance: String,
+        base: u64,
+        generation: u64,
+        enabled: bool,
+    },
+    PushNumberPair {
+        instance: String,
+        base: u64,
+        generation: u64,
+        values: crate::local_number::Pair,
+    },
     /// An explicit local choice for the running daemon, never a Config edit.
     SetTextFont {
         instance: String,
@@ -444,6 +457,9 @@ pub struct State {
     pub local_json_configured: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number_input: Option<NumberInputStatus>,
+    /// Capability/consent only, while the base number switch is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_pair_input: Option<bool>,
     /// Capability and opt-in only; no acoustic data or endpoint identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_spectrum_permission: Option<RuntimePermission>,

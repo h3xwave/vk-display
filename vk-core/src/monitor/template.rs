@@ -95,6 +95,16 @@ const FIELDS: &[Field] = &[
     (crate::local_number::KEY, "本机推送数值", |r| {
         number(r.local_number)
     }),
+    (
+        crate::local_number::PAIR_A_KEY,
+        "本机成对数值 A",
+        |r| number(r.local_number_pair.map(|pair| pair.a)),
+    ),
+    (
+        crate::local_number::PAIR_B_KEY,
+        "本机成对数值 B",
+        |r| number(r.local_number_pair.map(|pair| pair.b)),
+    ),
 ];
 
 pub fn fields() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -116,21 +126,22 @@ pub fn local_json_keys(mut text: &str) -> impl Iterator<Item = &str> {
 }
 
 pub fn uses_cli_number(mut text: &str) -> bool {
-    std::iter::from_fn(|| next_token(&mut text)).any(|(_, key)| key == crate::local_number::KEY)
+    std::iter::from_fn(|| next_token(&mut text))
+        .any(|(_, key)| crate::local_number::is_binding(key))
 }
 
 /// Hide the CLI input binding in the public control-status projection only.
 pub fn strip_cli_number_binding(template: &mut String) {
-    if template.contains("#{cli.value}") {
-        strip_bindings(template, |key| key == crate::local_number::KEY);
+    if template.contains("#{cli.") {
+        strip_bindings(template, crate::local_number::is_binding);
     }
 }
 
 /// Disable local bindings (not the layout) in either direction of theme sharing.
 pub(crate) fn strip_local_bindings(template: &mut String) {
-    if template.contains("#{ext.") || template.contains("#{cli.value}") {
+    if template.contains("#{ext.") || template.contains("#{cli.") {
         strip_bindings(template, |key| {
-            key.starts_with("ext.") || key == crate::local_number::KEY
+            key.starts_with("ext.") || crate::local_number::is_binding(key)
         });
     }
 }
@@ -495,6 +506,53 @@ mod tests {
         assert_eq!(cfg.to_toml().unwrap(), work_config);
         cfg.cards[0].visible = false;
         assert!(!visible_reading_changed(&cfg, &absent, &zero));
+    }
+
+    #[test]
+    fn local_number_pair_is_visible_only_in_bound_live_pixels_and_not_shared() {
+        use crate::local_number::{Pair, Value};
+
+        let template = "A #{cli.a} · B #{cli.b} · #{cli.value} · #{cpu_pct}%";
+        let cfg = Config {
+            cards: vec![Card {
+                text_template: template.into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let mut sample = Reading {
+            cpu_pct: Some(10),
+            local_number_pair: Some(Pair {
+                a: Value::try_from(0.).unwrap(),
+                b: Value::try_from(-4142.875).unwrap(),
+            }),
+            ..Reading::default()
+        };
+        assert_eq!(
+            expand_card(&cfg.cards[0], &sample),
+            "A 0 · B -4142.875 · -- · 10%"
+        );
+        let status = sample.for_status();
+        assert!(status.local_number_pair.is_none());
+        assert_eq!(
+            expand_card(&cfg.cards[0], &status),
+            "A -- · B -- · -- · 10%"
+        );
+        let wire = serde_json::to_string(&sample).unwrap();
+        assert_eq!(wire, serde_json::to_string(&status).unwrap());
+        assert!(!wire.contains("4142.875") && !wire.contains("local_number_pair"));
+        assert!(!uses_cli_number("#{cli.other}") && uses_cli_number("#{cli.a}"));
+        assert!(visible_reading_changed(&cfg, &status, &sample));
+        sample.local_number_pair = None;
+        assert!(!visible_reading_changed(&cfg, &status, &sample));
+
+        let mut preset = Preset::capture("local pair".into(), &cfg);
+        crate::theme_file::strip_local_bindings(&mut preset);
+        assert_eq!(
+            preset.cards[0].text_template,
+            "A -- · B -- · -- · #{cpu_pct}%"
+        );
+        assert_eq!(cfg.cards[0].text_template, template);
     }
 
     #[test]
