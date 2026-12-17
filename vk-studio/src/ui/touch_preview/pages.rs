@@ -56,15 +56,33 @@ impl Pages {
             }
             _ => return,
         };
-        self.details_mut().clear();
-        self.current = next;
+        self.select(next);
+    }
+
+    pub(super) fn select(&mut self, next: usize) {
+        if next <= self.saved.len() && next != self.current {
+            self.details_mut().clear();
+            self.current = next;
+        }
+    }
+
+    pub(super) fn has_saved(&self) -> bool {
+        !self.saved.is_empty()
+    }
+
+    pub(super) fn choices(&self) -> impl Iterator<Item = (usize, &str, bool)> {
+        (0..=self.saved.len()).map(|i| (i, self.name(i), i == self.current))
+    }
+
+    fn name(&self, index: usize) -> &str {
+        match index {
+            0 => "工作画布",
+            i => self.saved[i - 1].0.as_str(),
+        }
     }
 
     pub(super) fn label(&self) -> String {
-        let name = match self.current {
-            0 => "工作画布",
-            i => self.saved[i - 1].0.as_str(),
-        };
+        let name = self.name(self.current);
         format!(
             "离线预演页 {}/{} · {name}",
             self.current + 1,

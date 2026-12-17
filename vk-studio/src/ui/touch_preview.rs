@@ -31,7 +31,7 @@ pub(super) struct Preview {
     pages: pages::Pages,
     wipe: wipe_lock::WipeLock,
     standby: standby::Standby,
-    controls_open: bool,
+    controls: Option<quick_controls::Panel>,
     brightness: quick_controls::Brightness,
 }
 
@@ -84,7 +84,7 @@ impl Preview {
                 ui.heading(OPEN);
                 ui.label("用鼠标左键点按、长按或拖动。屏面左滑下一页、右滑上一页。不连接 HID，不控制实体屏或系统。");
                 ui.small("从测试板屏面顶部向下滑可打开离线快捷控制。");
-                let controls_were_open = self.controls_open;
+                let controls_were_open = self.controls.is_some();
                 let mut control_changed = false;
                 ui.horizontal(|ui| {
                     let locked = self.wipe.locked();
@@ -97,14 +97,14 @@ impl Preview {
                         self.cancel();
                         self.standby = standby::Standby::default();
                         self.wipe.enable();
-                        self.controls_open = false;
+                        self.controls = None;
                         control_changed = true;
                     }
                     let standby_label = if self.standby.is_black() { STANDBY_EXIT } else { STANDBY_ENTER };
                     if ui.add_enabled(!self.wipe.locked(), egui::Button::new(standby_label)).clicked() {
                         self.cancel();
                         self.standby.toggle();
-                        self.controls_open = false;
+                        self.controls = None;
                         control_changed = true;
                     }
                 });
@@ -129,12 +129,12 @@ impl Preview {
                         }
                         if !input.focused {
                             self.cancel();
-                            self.controls_open = false;
+                            self.controls = None;
                             return None;
                         }
                         if controls_were_open {
                             if quick_controls::cancelled(&input.events) {
-                                self.controls_open = false;
+                                self.controls = None;
                             }
                             return None;
                         }
@@ -165,9 +165,11 @@ impl Preview {
                                 self.cancel();
                                 break; // Nothing else in the wake batch touched a visible board.
                             }
-                            if self.controls_open {
+                            if self.controls.is_some() {
                                 self.cancel();
-                                self.controls_open = !quick_controls::cancelled(&input.events);
+                                if quick_controls::cancelled(&input.events) {
+                                    self.controls = None;
+                                }
                                 break;
                             }
                         }
@@ -204,7 +206,7 @@ impl Preview {
                     }
                     // Leave a layer between the board and its controls. A level
                     // selected this frame shades only board pixels, never the drawer.
-                    let shade = (!black && (self.controls_open || self.brightness.shade().is_some()))
+                    let shade = (!black && (self.controls.is_some() || self.brightness.shade().is_some()))
                         .then(|| painter.add(egui::Shape::Noop));
                     if self.wipe.locked() && corner.is_positive() {
                         let painter = ui.painter().with_clip_rect(corner);
@@ -217,15 +219,25 @@ impl Preview {
                             paint.ink,
                         );
                     }
-                    if self.controls_open
+                    if let Some(panel) = self.controls
                         && let Some(action) = quick_controls::show(
-                            ui, paint, visible, controls_were_open, self.brightness,
+                            ui, paint, visible, controls_were_open, self.brightness, panel, &self.pages,
                         )
                     {
                         match action {
                             quick_controls::Action::Brightness(level) => self.brightness = level,
+                            quick_controls::Action::Panel(panel) => {
+                                self.controls = Some(panel);
+                                ctx.request_repaint();
+                            }
+                            quick_controls::Action::SelectPage(index) => {
+                                self.pages.select(index);
+                                self.controls = None;
+                                self.cancel();
+                                ctx.request_repaint();
+                            }
                             quick_controls::Action::Return | quick_controls::Action::Black => {
-                                self.controls_open = false;
+                                self.controls = None;
                                 self.cancel();
                                 if let quick_controls::Action::Black = action {
                                     self.standby.toggle();
@@ -257,7 +269,7 @@ impl Preview {
                     repaint_after
                 } else {
                     self.cancel();
-                    self.controls_open = false;
+                    self.controls = None;
                     None
                 };
                 let label = self.last.map_or_else(
@@ -275,7 +287,7 @@ impl Preview {
                 );
                 ui.label(label);
                 ui.add(egui::Label::new(self.pages.label()).truncate())
-                    .on_hover_text("屏面向左滑下一页，向右滑上一页；只预演保存页的轮廓。");
+                    .on_hover_text("屏面向左滑下一页、向右滑上一页，或从离线快捷控制切换；只预演页面轮廓。");
                 ui.add(egui::Label::new(self.pages.details().label()).truncate());
                 if ui.button("关闭触控测试").clicked() {
                     ui.close();
@@ -294,7 +306,7 @@ impl Preview {
             self.active = None;
             self.wipe.cancel_hold();
             self.standby.interrupt();
-            self.controls_open = false;
+            self.controls = None;
             self.last = None;
             self.pages.details_mut().clear();
             self.viewport = Some(viewport);
@@ -351,7 +363,7 @@ impl Preview {
                     } else if let Some(gesture) = gesture {
                         self.last = Some(gesture);
                         if quick_controls::from_top(gesture, self.flipped) {
-                            self.controls_open = true;
+                            self.controls = Some(quick_controls::Panel::Main);
                             return;
                         }
                         if let GestureKind::Swipe(direction) = gesture.kind {
@@ -1664,17 +1676,17 @@ mod tests {
         let viewport = f.app.touch_preview.viewport;
         assert!(f.app.touch_preview.flipped);
         f.draw(0.08, click(top));
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         f.draw(0.08, vec![button(top, true)]);
         f.draw(0.62, vec![button(top, false)]);
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         drag_board(&mut f, top, board_pos(&out, 465., 4.));
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         drag_board(&mut f, just_outside, inner);
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
 
         let out = drag_board(&mut f, top, inner);
-        assert!(f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_some());
         assert_eq!(f.app.touch_preview.viewport, viewport);
         let title = label_pos(&out, quick_controls::TITLE);
         assert!(title.y > board_pos(&out, 465., 0.).y);
@@ -1686,13 +1698,13 @@ mod tests {
 
         let last = f.app.touch_preview.last;
         let out = f.draw(0.08, click(inner));
-        assert!(f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_some());
         assert_eq!(f.app.touch_preview.last, last);
         assert!(!f.repaint_from_board());
         let mut coalesced = click(inner);
         coalesced.extend(click(label_pos(&out, quick_controls::RETURN)));
         f.draw(0.12, coalesced);
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         assert_eq!(f.app.touch_preview.last, last);
         assert!(
             !f.app
@@ -1726,6 +1738,178 @@ mod tests {
         assert_eq!(f.app.draft, original);
         assert_eq!(f.app.preview_demand.load(Ordering::Relaxed), PREVIEW_OFF);
         assert!(!f.app.history.available(false));
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    fn visible_picker_label(out: &egui::FullOutput, name: &str) -> Option<egui::Pos2> {
+        out.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Text(text) if text.galley.text() == name => {
+                let center = egui::Rect::from_min_size(text.pos, text.galley.size()).center();
+                item.clip_rect.contains(center).then_some(center)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn real_quick_page_picker_scrolls_selects_and_never_changes_config() {
+        let mut f = BoardFixture::new();
+        let template = f.app.draft.presets[0].clone();
+        f.app.draft.presets = (1..=12)
+            .map(|i| vk_core::config::Preset {
+                name: format!("保存页 {i}"),
+                ..template.clone()
+            })
+            .collect();
+        let original = f.app.draft.clone();
+        let out = f.open();
+        let top = board_pos(&out, 460., 25.);
+        let inner = board_pos(&out, 460., 176.);
+        let working = "离线预演页 1/13 · 工作画布";
+        drag_board(&mut f, top, inner);
+        let out = f.draw(0.08, vec![]);
+        let out = f.draw(0.08, click(label_pos(&out, "50%")));
+        assert!(f.app.touch_preview.brightness == quick_controls::Brightness::Half);
+        f.draw(0.08, click(label_pos(&out, quick_controls::CHOOSE_PAGE)));
+        let out = f.draw(0.08, vec![]);
+        label_pos(&out, working);
+        let cursor = visible_picker_label(&out, "1. 工作画布").unwrap();
+        assert!(visible_picker_label(&out, "13. 保存页 12").is_none());
+
+        f.draw(0.08, click(label_pos(&out, quick_controls::BACK)));
+        let out = f.draw(0.08, vec![]);
+        label_pos(&out, quick_controls::TITLE);
+        label_pos(&out, working);
+        assert!(visible_picker_label(&out, quick_controls::BACK).is_none());
+        f.draw(0.08, click(label_pos(&out, quick_controls::CHOOSE_PAGE)));
+        let out = f.draw(0.08, vec![]);
+        let page = visible_picker_label(&out, "2. 保存页 1").unwrap();
+        let out = f.draw_with_focus(0.08, click(page), false);
+        label_pos(&out, working);
+        assert!(f.app.touch_preview.controls.is_none());
+        drag_board(&mut f, top, inner);
+        let out = f.draw(0.08, vec![]);
+        f.draw(0.08, click(label_pos(&out, quick_controls::CHOOSE_PAGE)));
+
+        let mut out = f.draw(0.08, vec![]);
+        for _ in 0..8 {
+            if visible_picker_label(&out, "13. 保存页 12").is_some() {
+                break;
+            }
+            out = f.draw(
+                0.08,
+                vec![
+                    egui::Event::PointerMoved(cursor),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., -158.),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(visible_picker_label(&out, "1. 工作画布").is_none());
+        assert!(visible_picker_label(&out, "当前：离线预演页 1/13 · 工作画布").is_some());
+        let selected =
+            visible_picker_label(&out, "13. 保存页 12").expect("real wheel scrolled list");
+        let last = f.app.touch_preview.last;
+        let mut batch = click(inner);
+        batch.extend(click(selected));
+        let out = f.draw(0.12, batch);
+        label_pos(&out, "离线预演页 13/13 · 保存页 12");
+        assert!(f.app.touch_preview.controls.is_none());
+        assert_eq!(f.app.touch_preview.last, last);
+        assert!(f.app.touch_preview.brightness == quick_controls::Brightness::Half);
+        assert!(
+            !f.app
+                .touch_preview
+                .pages
+                .details()
+                .label()
+                .contains("读数快照")
+        );
+
+        let out = standby_board(&mut f, &out, inner);
+        assert!(visible_picker_label(&out, quick_controls::CHOOSE_PAGE).is_none());
+        let out = f.draw(0.08, click(label_pos(&out, STANDBY_EXIT)));
+        let out = f.lock(&out);
+        drag_board(&mut f, top, inner);
+        assert!(f.app.touch_preview.controls.is_none());
+        label_pos(&out, "离线预演页 13/13 · 保存页 12");
+        f.draw(0.08, click(label_pos(&out, "关闭触控测试")));
+        assert!(!f.app.touch_preview.is_open());
+        let reopened = f.open();
+        label_pos(&reopened, working);
+        assert!(f.app.touch_preview.brightness == quick_controls::Brightness::Full);
+        assert_eq!(f.app.draft, original);
+        assert_eq!(f.app.preview_demand.load(Ordering::Relaxed), PREVIEW_OFF);
+        assert!(!f.app.history.available(false));
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_quick_page_picker_pins_current_page_after_swiping_beyond_the_list() {
+        let mut f = BoardFixture::new();
+        let template = f.app.draft.presets[0].clone();
+        f.app.draft.presets = (0..12)
+            .map(|_| vk_core::config::Preset {
+                name: "同名页".into(),
+                ..template.clone()
+            })
+            .collect();
+        let original = f.app.draft.clone();
+        let out = f.open();
+        let left = board_pos(&out, 240., 165.);
+        let right = board_pos(&out, 725., 165.);
+        let top = board_pos(&out, 460., 25.);
+        let inner = board_pos(&out, 460., 176.);
+        for index in 2..=13 {
+            let out = drag_board(&mut f, right, left);
+            label_pos(&out, &format!("离线预演页 {index}/13 · 同名页"));
+        }
+
+        drag_board(&mut f, top, inner);
+        let out = f.draw(0.08, vec![]);
+        f.draw(0.08, click(label_pos(&out, quick_controls::CHOOSE_PAGE)));
+        let out = f.draw(0.08, vec![]);
+        // egui exposes the repaint causes of the preceding pass.
+        assert!(
+            f.repaint_from_board(),
+            "entering must redraw without more input"
+        );
+        assert!(visible_picker_label(&out, "13. 同名页").is_none());
+        assert!(visible_picker_label(&out, "当前：离线预演页 13/13 · 同名页").is_some());
+
+        f.draw(0.08, click(label_pos(&out, quick_controls::BACK)));
+        let out = f.draw(0.08, vec![]);
+        // egui exposes the repaint causes of the preceding pass.
+        assert!(
+            f.repaint_from_board(),
+            "returning must redraw without more input"
+        );
+        label_pos(&out, quick_controls::TITLE);
+        label_pos(&out, "离线预演页 13/13 · 同名页");
+        f.draw(0.08, click(label_pos(&out, quick_controls::CHOOSE_PAGE)));
+        let out = f.draw(0.08, vec![]);
+        let work = visible_picker_label(&out, "1. 工作画布").unwrap();
+        let out = f.draw(0.08, click(work));
+        label_pos(&out, "离线预演页 1/13 · 工作画布");
+        assert!(f.app.touch_preview.controls.is_none());
+        assert_eq!(f.app.draft, original);
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_quick_controls_do_not_offer_empty_saved_pages() {
+        let mut f = BoardFixture::new();
+        f.app.draft.presets.clear();
+        let out = f.open();
+        let top = board_pos(&out, 460., 25.);
+        let inner = board_pos(&out, 460., 176.);
+        let out = drag_board(&mut f, top, inner);
+        label_pos(&out, quick_controls::TITLE);
+        assert!(visible_picker_label(&out, quick_controls::CHOOSE_PAGE).is_none());
+        label_pos(&out, "离线预演页 1/1 · 工作画布");
         assert!(f.jobs.try_recv().is_err());
     }
 
@@ -1792,7 +1976,7 @@ mod tests {
         assert_eq!(pixel(&out), quarter);
         f.lock(&out);
         let out = drag_board(&mut f, top, inner);
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         assert_eq!(pixel(&out), quarter);
         f.draw(0.1, click(label_pos(&out, "关闭触控测试")));
         assert!(!f.app.touch_preview.is_open());
@@ -1817,7 +2001,7 @@ mod tests {
             vec![egui::Event::PointerMoved(inner), egui::Event::PointerGone],
         );
         f.draw(0.08, vec![button(inner, false)]);
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
 
         f.draw(0.08, vec![button(top, true)]);
         f.draw(0.08, vec![egui::Event::PointerMoved(inner)]);
@@ -1825,18 +2009,18 @@ mod tests {
             0.08,
             vec![button(inner, false), egui::Event::WindowFocused(false)],
         );
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
 
         let out = drag_board(&mut f, top, inner);
         label_pos(&out, quick_controls::TITLE);
         f.draw_with_focus(0.08, vec![], false);
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
 
         let out = drag_board(&mut f, top, inner);
         label_pos(&out, quick_controls::TITLE);
         f.draw(0.08, click(label_pos(&out, "关闭触控测试")));
         assert!(!f.app.touch_preview.is_open());
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         let out = f.open();
         let top = board_pos(&out, 478., 25.);
         let inner = board_pos(&out, 478., 190.);
@@ -1845,7 +2029,7 @@ mod tests {
         let out = f.draw(0.08, click(label_pos(&out, quick_controls::BLACK)));
         label_pos(&out, STANDBY_HINT);
         assert!(f.app.touch_preview.standby.is_black());
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         assert!(out.shapes.iter().rev().any(|item| matches!(
             &item.shape, egui::Shape::Rect(rect)
                 if rect.fill == egui::Color32::BLACK
@@ -1854,21 +2038,21 @@ mod tests {
         )));
         drag_board(&mut f, top, inner);
         assert!(f.app.touch_preview.standby.is_black());
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         f.draw(0.08, click(inner));
         let out = f.draw(0.15, click(inner));
         assert!(!f.app.touch_preview.standby.is_black());
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
 
         f.lock(&out);
         let out = drag_board(&mut f, top, inner);
         label_pos(&out, WIPE_HINT);
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         f.draw(0.08, click(label_pos(&out, "关闭触控测试")));
         assert!(!f.app.touch_preview.is_open());
         let out = f.open();
         label_pos(&out, "离线预演页 1/2 · 工作画布");
-        assert!(!f.app.touch_preview.controls_open);
+        assert!(f.app.touch_preview.controls.is_none());
         assert!(!f.app.touch_preview.wipe.locked());
         assert_eq!(f.app.draft, original);
         assert!(f.jobs.try_recv().is_err());
