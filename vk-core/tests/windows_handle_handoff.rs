@@ -20,8 +20,8 @@ mod fixture {
     use windows_sys::Win32::{
         Foundation::{
             CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BROKEN_PIPE,
-            ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, HANDLE, HANDLE_FLAG_INHERIT,
-            SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_NO_DATA, HANDLE,
+            HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::SECURITY_ATTRIBUTES,
         System::{
@@ -296,9 +296,16 @@ mod fixture {
             unsafe { WaitForSingleObject(witness.as_raw_handle(), 0) },
             WAIT_OBJECT_0
         );
-        assert_eq!(
-            writer.write(MARKER).unwrap_err().raw_os_error(),
-            Some(ERROR_BROKEN_PIPE as i32)
+        // After the child exits and the last reader is released, a write must fail.
+        // Windows reports an ended pipe (109) or a pipe being closed (232); reject
+        // any other error, not just an unexpectedly successful write.
+        let error = writer
+            .write(MARKER)
+            .expect_err("writing without a reader must fail");
+        let code = error.raw_os_error().map(|code| code as u32);
+        assert!(
+            matches!(code, Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA)),
+            "expected a closing or ended pipe, got {error}"
         );
         println!("explicit_handoff: two isolated marker readers and suspended abort passed");
     }
