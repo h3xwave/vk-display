@@ -1,5 +1,6 @@
 //! Local-only muted clips. Only Studio's explicit import runs external tools.
 //! Profiles and the daemon refer only to the bounded, seekable MJPEG cache.
+//! A renderer owns one playback worker for either a wallpaper or one card.
 mod import;
 use crate::config::Background;
 use image::{DynamicImage, ImageFormat, ImageReader};
@@ -159,14 +160,42 @@ pub(crate) fn first(name: &str, root: &Path) -> io::Result<DynamicImage> {
 }
 
 enum Work {
-    Open(PathBuf, Background),
+    Open(PathBuf, Surface),
     Frame(usize),
     Release,
 }
 
+enum Surface {
+    Wallpaper(Background),
+    Card(String),
+}
+
+impl Surface {
+    fn path(&self) -> &str {
+        match self {
+            Self::Wallpaper(background) => &background.path,
+            Self::Card(name) => name,
+        }
+    }
+
+    fn present(&self, frame: DynamicImage) -> Pixels {
+        match self {
+            Self::Wallpaper(background) => {
+                Pixels::Wallpaper(crate::monitor::fit_wallpaper(background, frame))
+            }
+            Self::Card(_) => Pixels::Card(frame.into_rgba8()),
+        }
+    }
+}
+
+enum Pixels {
+    Wallpaper(Vec<u8>),
+    Card(image::RgbaImage),
+}
+
 struct Reply {
     count: usize,
-    pixels: Vec<u8>,
+    pixels: Pixels,
 }
 
 struct Worker {
@@ -179,13 +208,15 @@ impl Worker {
         let (tx, jobs) = mpsc::sync_channel(2);
         let (results, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
-            .name("vk-video-wallpaper".into())
+            .name("vk-video-playback".into())
             .spawn(move || {
-                let mut source: Option<(Clip, Background)> = None;
+                let mut source: Option<(Clip, Surface)> = None;
                 while let Ok(job) = jobs.recv() {
                     let i = match job {
-                        Work::Open(root, b) => {
-                            source = Clip::open(&b.path, &root).ok().map(|clip| (clip, b));
+                        Work::Open(root, surface) => {
+                            source = Clip::open(surface.path(), &root)
+                                .ok()
+                                .map(|clip| (clip, surface));
                             0
                         }
                         Work::Frame(i) => i,
@@ -194,13 +225,16 @@ impl Worker {
                             continue;
                         }
                     };
-                    let result = source.as_mut().ok_or_else(invalid).and_then(|(clip, b)| {
-                        let image = clip.frame(i)?;
-                        Ok(Reply {
-                            count: clip.frames.len(),
-                            pixels: crate::monitor::fit_wallpaper(b, image),
-                        })
-                    });
+                    let result = source
+                        .as_mut()
+                        .ok_or_else(invalid)
+                        .and_then(|(clip, surface)| {
+                            let image = clip.frame(i)?;
+                            Ok(Reply {
+                                count: clip.frames.len(),
+                                pixels: surface.present(image),
+                            })
+                        });
                     if results.send(result).is_err() {
                         break;
                     }
@@ -247,10 +281,36 @@ impl Player {
     }
 
     pub fn update(&mut self, b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
+        match self.receive(root, || Surface::Wallpaper(b.clone()), true)? {
+            Some(Pixels::Wallpaper(pixels)) => Ok(Some(pixels)),
+            Some(Pixels::Card(_)) => Err(invalid()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn update_card(
+        &mut self,
+        name: &str,
+        root: &Path,
+        request_frame: bool,
+    ) -> io::Result<Option<image::RgbaImage>> {
+        match self.receive(root, || Surface::Card(name.to_owned()), request_frame)? {
+            Some(Pixels::Card(pixels)) => Ok(Some(pixels)),
+            Some(Pixels::Wallpaper(_)) => Err(invalid()),
+            None => Ok(None),
+        }
+    }
+
+    fn receive(
+        &mut self,
+        root: &Path,
+        surface: impl FnOnce() -> Surface,
+        request_frame: bool,
+    ) -> io::Result<Option<Pixels>> {
         if self.failed {
             return Ok(None);
         }
-        let result = self.poll(b, root);
+        let result = self.poll(root, surface, request_frame);
         if result.is_err() {
             self.failed = true;
             self.worker = None;
@@ -263,8 +323,16 @@ impl Player {
         self.first.take()
     }
 
-    fn poll(&mut self, b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
+    fn poll(
+        &mut self,
+        root: &Path,
+        surface: impl FnOnce() -> Surface,
+        request_frame: bool,
+    ) -> io::Result<Option<Pixels>> {
         if self.worker.is_none() {
+            if !request_frame {
+                return Ok(None);
+            }
             self.worker = Some(Worker::start()?);
             self.reopen = true;
         }
@@ -281,14 +349,21 @@ impl Player {
                 let reply = reply?;
                 if self.count == 0 {
                     self.started = self.now;
-                    self.first = Some(reply.pixels.clone());
+                    // The card already retains its latest good frame. Only
+                    // wallpaper uses the separate first-frame fallback.
+                    if let Pixels::Wallpaper(first) = &reply.pixels {
+                        self.first = Some(first.clone());
+                    }
                 }
                 self.count = reply.count;
                 pixels = Some(reply.pixels);
             }
         }
+        if !request_frame {
+            return Ok(pixels);
+        }
         let (job, i) = if self.reopen {
-            (Work::Open(root.to_owned(), b.clone()), 0)
+            (Work::Open(root.to_owned(), surface()), 0)
         } else {
             let elapsed = self.now.saturating_sub(self.started);
             let i =

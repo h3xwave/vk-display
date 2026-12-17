@@ -335,7 +335,13 @@ impl App {
             } else {
                 "备用图素材库"
             };
-            if ui.button(library).clicked() {
+            let button = ui.button(library);
+            let button = if cfg!(windows) && slot == ImageSlot::Main {
+                button.on_hover_text("短视频请先在背景导入，再从本配置的素材库选择。")
+            } else {
+                button
+            };
+            if button.clicked() {
                 self.open_asset_library(vk_core::asset_library::Target::Card(slot));
             }
             let current = self.draft.cards[self.active]
@@ -346,6 +352,7 @@ impl App {
             let can_import = self.image_import.pending.is_none();
             let entered = self.image_import.input(slot).path.trim();
             let source = if entered.is_empty() { current } else { entered };
+            let can_import = can_import && !vk_core::video_wallpaper::is_cache_ref(source);
             let label = import_label(slot, !current.is_empty() && current == source);
             if ui
                 .add_enabled(can_import && !source.is_empty(), egui::Button::new(label))
@@ -359,7 +366,23 @@ impl App {
             .image
             .as_ref()
             .and_then(|image| image.source(slot));
+        if cfg!(windows)
+            && slot == ImageSlot::Main
+            && !current.is_some_and(vk_core::video_wallpaper::is_cache_ref)
+        {
+            ui.small("短视频：先在背景导入，再用主图素材库选择。");
+        }
         if let Some(path) = current {
+            if vk_core::video_wallpaper::is_cache_ref(path) {
+                ui.label("已选本机短视频");
+                ui.small("静音循环；不随主题分享。重新选择请用主图素材库。");
+                if vk_core::video_wallpaper::is_clip(&self.draft.background.path) {
+                    ui.small("已选视频壁纸；移除视频壁纸后才播放此组件。");
+                } else {
+                    ui.small("本页仅播放最上层的可见短片。");
+                }
+                return;
+            }
             let filename = Path::new(path)
                 .file_name()
                 .and_then(|p| p.to_str())

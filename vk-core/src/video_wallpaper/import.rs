@@ -463,6 +463,133 @@ mod tests {
     }
 
     #[test]
+    fn short_video_card_uses_live_pixels_without_advancing_when_frozen() {
+        use crate::{
+            WIDTH,
+            config::{Card, CardPlacement, Config, Effect, Metric},
+            monitor::{Reading, Renderer},
+        };
+
+        let dir = directory();
+        let name = stage(&dir, &synthetic(), &AtomicBool::new(false))
+            .unwrap()
+            .keep();
+        let mut config = Config {
+            cards: vec![Card::metric(Metric::Image)],
+            ..Default::default()
+        };
+        config.background.effect = Effect::Off;
+        config.background.dim = 0;
+        config.background.solid = Some([4, 8, 12]);
+        config.display.fps = 1;
+        config.cards[0].placement = Some(CardPlacement {
+            x: 50,
+            y: 60,
+            width: 160,
+            height: 100,
+        });
+        config.cards[0].image.as_mut().unwrap().path = name.clone();
+
+        let draw = |renderer: &mut Renderer, cfg: &Config, ms, advance| {
+            renderer.set_image_time(Duration::from_millis(ms), advance);
+            let pixels = renderer
+                .render_live(cfg, &Reading::default(), &dir, 0, 0, None)
+                .as_chunks::<4>()
+                .0;
+            [pixels[110 * WIDTH + 130], pixels[350 * WIDTH + 850]]
+        };
+        let red = |p: [u8; 4]| p[0] > 190 && p[2] < 25;
+        let blue = |p: [u8; 4]| p[2] > 190 && p[0] < 25;
+        let wait = |renderer: &mut Renderer, cfg: &Config, ms, color: fn([u8; 4]) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let pixels = draw(renderer, cfg, ms, true);
+                if color(pixels[0]) {
+                    return pixels;
+                }
+                assert!(Instant::now() < deadline, "video card frame did not arrive");
+                thread::sleep(Duration::from_millis(4));
+            }
+        };
+
+        let mut renderer = Renderer::new();
+        assert!(renderer.video_card_active(&config, &dir));
+        assert!(!red(draw(&mut renderer, &config, 0, false)[0]));
+        let first = wait(&mut renderer, &config, 0, red);
+        assert_eq!(first[1], [4, 8, 12, 255]);
+        for _ in 0..4 {
+            // A faster drawing source and a paused control redraw both
+            // reuse the same pixels rather than consuming a video frame.
+            assert_eq!(draw(&mut renderer, &config, 100, true), first);
+            assert_eq!(draw(&mut renderer, &config, 1000, false), first);
+        }
+        assert!(blue(wait(&mut renderer, &config, 1000, blue)[0]));
+        assert_eq!(wait(&mut renderer, &config, 2000, red), first);
+
+        let mut copied = config.cards[0].clone();
+        copied.image.as_mut().unwrap().path =
+            "vk-clip-00000000000000000000000000000000.vkwall".into();
+        config.cards.push(copied);
+        let until = Instant::now() + Duration::from_secs(10);
+        while renderer.video_card_active(&config, &dir) {
+            draw(&mut renderer, &config, 3000, true);
+            assert!(Instant::now() < until, "missing clip did not stop requests");
+            thread::sleep(Duration::from_millis(4));
+        }
+        let unavailable = draw(&mut renderer, &config, 5000, true);
+        assert!(!red(unavailable[0]) && !blue(unavailable[0]));
+        config.cards.pop();
+        assert!(red(wait(&mut renderer, &config, 5000, red)[0]));
+
+        // A video wallpaper gets the same decoder. The card's green tint
+        // must never appear over it, even when it refers to the same clip.
+        config.cards[0].image.as_mut().unwrap().tint = Some([0, 210, 0]);
+        config.cards.push(Card {
+            placement: Some(CardPlacement {
+                x: 350,
+                y: 60,
+                width: 160,
+                height: 100,
+            }),
+            ..Card::metric(Metric::Cpu)
+        });
+        config.background.path = name;
+        assert!(!renderer.video_card_active(&config, &dir));
+        let wallpaper = wait(&mut renderer, &config, 6000, red);
+        assert!(red(wallpaper[1]));
+        let playing = wait(&mut renderer, &config, 7000, blue);
+        assert!(blue(playing[1]));
+        let opened_at = renderer.video_player_for_test().started;
+        assert_eq!(opened_at, Duration::from_millis(6000));
+
+        config.cards.remove(0);
+        assert!(config.validate().is_ok());
+        assert!(!renderer.video_card_active(&config, &dir));
+        assert_eq!(draw(&mut renderer, &config, 7000, true), playing);
+        let player = renderer.video_player_for_test();
+        assert!(player.worker.is_some() && !player.reopen);
+        assert_eq!((player.started, player.count), (opened_at, 2));
+        assert_eq!(wait(&mut renderer, &config, 8000, red), wallpaper);
+        assert_eq!(wait(&mut renderer, &config, 9000, blue), playing);
+
+        config.background.path.clear();
+        config.cards[0].visible = false;
+        assert!(!renderer.video_card_active(&config, &dir));
+        assert_eq!(
+            draw(&mut renderer, &config, 10000, true)[1],
+            [4, 8, 12, 255]
+        );
+        drop(renderer);
+        // The worker releases a fixed-volume handle when dropped. Let its
+        // own thread finish before removing our temporary fixture on Windows.
+        let until = Instant::now() + Duration::from_secs(10);
+        while dir.exists() && fs::remove_dir_all(&dir).is_err() {
+            assert!(Instant::now() < until, "video fixture handle not released");
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    #[test]
     fn latest_frame_seeks_skips_and_loops_without_advancing_while_paused() {
         let dir = directory();
         let run = AtomicBool::new(false);
