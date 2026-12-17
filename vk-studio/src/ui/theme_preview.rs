@@ -377,6 +377,9 @@ mod tests {
     use super::*;
     use crate::ui::tests::click as pointer;
 
+    // Shared runners can keep these workers off the CPU for a while;
+    // only a genuine hang should fail a test.
+    const WAIT_LIMIT: Duration = Duration::from_secs(120);
     const DESKTOP: [f32; 2] = [1220., 780.];
     const COMPACT: [f32; 2] = [467., 360.];
 
@@ -476,7 +479,7 @@ mod tests {
             assert!(!matches!(trial.frame, Frame::Failed));
             // A shared runner can keep the preview worker off the CPU for
             // seconds; only a real hang should fail here.
-            assert!(start.elapsed() < Duration::from_secs(120));
+            assert!(start.elapsed() < WAIT_LIMIT);
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -518,7 +521,7 @@ mod tests {
         let start = Instant::now();
         while app.theme_io.busy() {
             draw(&mut app, &ctx, DESKTOP, vec![]);
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < WAIT_LIMIT);
             thread::sleep(Duration::from_millis(3));
         }
         assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
@@ -605,7 +608,7 @@ mod tests {
         let time = Instant::now();
         while app.theme_io.busy() {
             draw(&mut app, &ctx, DESKTOP, vec![]);
-            assert!(time.elapsed() < Duration::from_secs(10));
+            assert!(time.elapsed() < WAIT_LIMIT);
             thread::sleep(Duration::from_millis(3));
         }
         assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
@@ -658,7 +661,7 @@ mod tests {
             let start = Instant::now();
             while app.theme_io.busy() {
                 draw(app, &ctx, DESKTOP, vec![]);
-                assert!(start.elapsed() < Duration::from_secs(120));
+                assert!(start.elapsed() < WAIT_LIMIT);
                 thread::sleep(Duration::from_millis(3));
             }
             assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
@@ -729,7 +732,7 @@ mod tests {
             let start = Instant::now();
             while app.theme_io.busy() {
                 draw(app, &ctx, DESKTOP, vec![]);
-                assert!(start.elapsed() < Duration::from_secs(10));
+                assert!(start.elapsed() < WAIT_LIMIT);
                 thread::sleep(Duration::from_millis(3));
             }
         };
@@ -756,7 +759,7 @@ mod tests {
         click(&mut app, &ctx, DESKTOP, "导入");
         let started = Instant::now();
         while app.theme_notice.as_deref() != Some("正在保存主题壁纸…") {
-            assert!(app.theme_io.busy() && started.elapsed() < Duration::from_secs(10));
+            assert!(app.theme_io.busy() && started.elapsed() < WAIT_LIMIT);
             draw(&mut app, &ctx, DESKTOP, vec![]);
             thread::sleep(Duration::from_millis(3));
         }
@@ -842,7 +845,7 @@ mod tests {
             let start = Instant::now();
             while app.theme_io.busy() {
                 draw(app, &ctx, DESKTOP, vec![]);
-                assert!(start.elapsed() < Duration::from_secs(10));
+                assert!(start.elapsed() < WAIT_LIMIT);
                 thread::sleep(Duration::from_millis(3));
             }
         };
@@ -920,7 +923,7 @@ mod tests {
             let start = Instant::now();
             while app.theme_io.busy() {
                 draw(app, &ctx, DESKTOP, vec![]);
-                assert!(start.elapsed() < Duration::from_secs(10));
+                assert!(start.elapsed() < WAIT_LIMIT);
                 thread::sleep(Duration::from_millis(3));
             }
         };
