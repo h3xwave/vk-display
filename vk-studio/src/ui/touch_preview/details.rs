@@ -2,13 +2,14 @@
 use super::{FreshReading, Gesture, GestureKind, Paint, WIDTH, egui};
 use vk_core::{
     config::{Config, Metric},
-    monitor::{Tile, tiles},
+    monitor::{Reading, Tile, tiles},
     touch_sim::CanvasPixel,
 };
 
 struct Hit {
     tile: Tile,
     metric: Metric,
+    disk_letter: Option<char>,
 }
 
 #[derive(Default)]
@@ -19,6 +20,7 @@ pub(super) struct Details {
 
 struct Snapshot {
     metric: Metric,
+    disk_letter: Option<char>,
     source_instance: Option<String>,
     label: String,
 }
@@ -36,13 +38,14 @@ fn processor(load: Option<u8>, temperature: Option<i16>, watts: Option<u16>) -> 
     )
 }
 
+fn gib(bytes: Option<u64>) -> String {
+    bytes.map_or_else(
+        || "--".into(),
+        |n| format!("{:.1} GiB", n as f64 / 1_073_741_824.),
+    )
+}
+
 fn memory(used: Option<u64>, total: Option<u64>) -> String {
-    let gib = |bytes: Option<u64>| {
-        bytes.map_or_else(
-            || "--".into(),
-            |n| format!("{:.1} GiB", n as f64 / 1_073_741_824.),
-        )
-    };
     // Match the existing memory card's rounded, bounded percentage.
     let percent = used
         .zip(total)
@@ -56,17 +59,34 @@ fn memory(used: Option<u64>, total: Option<u64>) -> String {
     )
 }
 
+fn disk(letter: Option<char>, reading: Option<&Reading>) -> String {
+    let volume = reading.and_then(|r| r.disk_volume(letter));
+    let space = volume.and_then(|d| d.space);
+    format!(
+        "盘符 {} · 总量 {} · 可用 {}",
+        value(letter.or_else(|| volume.map(|d| d.letter)), ":"),
+        gib(space.map(|s| s.total_bytes)),
+        gib(space.map(|s| s.available_bytes)),
+    )
+}
+
 impl Snapshot {
-    fn new(metric: Metric, sample: Option<FreshReading<'_>>) -> Option<Self> {
+    fn new(
+        metric: Metric,
+        disk_letter: Option<char>,
+        sample: Option<FreshReading<'_>>,
+    ) -> Option<Self> {
         let fields = match (metric, sample.map(|(_, reading)| reading)) {
             (Metric::Cpu, Some(r)) => processor(r.cpu_pct, r.cpu_temp, r.cpu_watts),
             (Metric::Gpu, Some(r)) => processor(r.gpu_pct, r.gpu_temp, r.gpu_watts),
             (Metric::Cpu | Metric::Gpu, None) => processor(None, None, None),
             (Metric::Memory, r) => memory(r.and_then(|r| r.ram_used), r.and_then(|r| r.ram_total)),
+            (Metric::Disk, r) => disk(disk_letter, r),
             _ => return None,
         };
         Some(Self {
             metric,
+            disk_letter,
             source_instance: sample.map(|(instance, _)| instance.to_owned()),
             label: format!("{} 读数快照 · {fields}", metric.label()),
         })
@@ -82,6 +102,7 @@ impl Details {
             .map(|(tile, card)| Hit {
                 tile,
                 metric: card.metric,
+                disk_letter: card.disk_letter,
             })
             .collect();
         Self {
@@ -105,7 +126,10 @@ impl Details {
             self.current = self
                 .hit(gesture.start)
                 .filter(|&i| self.hit(gesture.end) == Some(i))
-                .and_then(|i| Snapshot::new(self.hits[i].metric, sample));
+                .and_then(|i| {
+                    let hit = &self.hits[i];
+                    Snapshot::new(hit.metric, hit.disk_letter, sample)
+                });
         }
     }
 
@@ -117,7 +141,7 @@ impl Details {
                 .is_some_and(|source| Some(source) != fresh_instance)
         {
             // Keep the selected card but never refill a stale snapshot on a later status.
-            self.current = Snapshot::new(current.metric, None);
+            self.current = Snapshot::new(current.metric, current.disk_letter, None);
         }
     }
 
@@ -127,7 +151,7 @@ impl Details {
 
     pub(super) fn label(&self) -> String {
         self.current.as_ref().map_or_else(
-            || "点按 CPU／GPU 或内存卡片查看只读快照；无数据时显示 --。".into(),
+            || "点按 CPU／GPU、内存或磁盘容量卡查看只读快照；无数据时显示 --。".into(),
             |current| current.label.clone(),
         )
     }
@@ -145,7 +169,10 @@ impl Details {
                 rect.min + egui::vec2(t.x as f32, t.y as f32) * scale,
                 egui::vec2(t.w as f32, t.h as f32) * scale,
             );
-            let target = matches!(hit.metric, Metric::Cpu | Metric::Gpu | Metric::Memory);
+            let target = matches!(
+                hit.metric,
+                Metric::Cpu | Metric::Gpu | Metric::Memory | Metric::Disk
+            );
             let color = if target { paint.blue } else { paint.control };
             painter.rect_stroke(
                 screen,
@@ -173,7 +200,7 @@ mod tests {
     use super::*;
     use vk_core::{
         config::{Card, CardPlacement},
-        monitor::Reading,
+        disk_capacity::{DiskSpace, DiskVolume},
         touch_sim::{Direction, ReplaySource},
     };
 
@@ -289,8 +316,40 @@ mod tests {
                 ram_total,
                 ..Reading::default()
             };
-            let snapshot = Snapshot::new(Metric::Memory, Some(("mock", &sample))).unwrap();
+            let snapshot = Snapshot::new(Metric::Memory, None, Some(("mock", &sample))).unwrap();
             assert!(snapshot.label.ends_with(expected), "{}", snapshot.label);
         }
+    }
+    #[test]
+    fn disk_snapshot_shows_only_the_bound_volume_and_missing_values() {
+        let gib = 1 << 30;
+        let reading = Reading {
+            disk_volumes: vec![
+                DiskVolume {
+                    letter: 'C',
+                    space: DiskSpace::new(64 * gib, 4 * gib),
+                },
+                DiskVolume {
+                    letter: 'D',
+                    space: DiskSpace::new(32 * gib, 0),
+                },
+                DiskVolume {
+                    letter: 'E',
+                    space: None,
+                },
+            ],
+            disk_read_bps: Some(0.),
+            disk_write_bps: Some(1024.),
+            ..Reading::default()
+        };
+        for (letter, expected) in [
+            (None, "盘符 C: · 总量 64.0 GiB · 可用 4.0 GiB"),
+            (Some('D'), "盘符 D: · 总量 32.0 GiB · 可用 0.0 GiB"),
+            (Some('E'), "盘符 E: · 总量 -- · 可用 --"),
+            (Some('F'), "盘符 F: · 总量 -- · 可用 --"),
+        ] {
+            assert_eq!(disk(letter, Some(&reading)), expected);
+        }
+        assert_eq!(disk(None, None), "盘符 -- · 总量 -- · 可用 --");
     }
 }
