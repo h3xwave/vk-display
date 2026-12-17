@@ -20,39 +20,56 @@ pub(super) struct Details {
 struct Snapshot {
     metric: Metric,
     source_instance: Option<String>,
-    load: Option<u8>,
-    temperature: Option<i16>,
-    watts: Option<u16>,
+    label: String,
+}
+
+fn value(n: Option<impl std::fmt::Display>, unit: &str) -> String {
+    n.map_or_else(|| "--".into(), |n| format!("{n}{unit}"))
+}
+
+fn processor(load: Option<u8>, temperature: Option<i16>, watts: Option<u16>) -> String {
+    format!(
+        "负载 {} · 温度 {} · 功耗 {}",
+        value(load, "%"),
+        value(temperature, " °C"),
+        value(watts, " W")
+    )
+}
+
+fn memory(used: Option<u64>, total: Option<u64>) -> String {
+    let gib = |bytes: Option<u64>| {
+        bytes.map_or_else(
+            || "--".into(),
+            |n| format!("{:.1} GiB", n as f64 / 1_073_741_824.),
+        )
+    };
+    // Match the existing memory card's rounded, bounded percentage.
+    let percent = used
+        .zip(total)
+        .filter(|(_, total)| *total != 0)
+        .map(|(used, total)| ((used as f64 / total as f64 * 100.).round().clamp(0., 100.)) as u8);
+    format!(
+        "已用 {} · 总量 {} · 使用率 {}",
+        gib(used),
+        gib(total),
+        value(percent, "%")
+    )
 }
 
 impl Snapshot {
     fn new(metric: Metric, sample: Option<FreshReading<'_>>) -> Option<Self> {
-        let (load, temperature, watts) = match (metric, sample.map(|(_, reading)| reading)) {
-            (Metric::Cpu, Some(r)) => (r.cpu_pct, r.cpu_temp, r.cpu_watts),
-            (Metric::Gpu, Some(r)) => (r.gpu_pct, r.gpu_temp, r.gpu_watts),
-            (Metric::Cpu | Metric::Gpu, None) => (None, None, None),
+        let fields = match (metric, sample.map(|(_, reading)| reading)) {
+            (Metric::Cpu, Some(r)) => processor(r.cpu_pct, r.cpu_temp, r.cpu_watts),
+            (Metric::Gpu, Some(r)) => processor(r.gpu_pct, r.gpu_temp, r.gpu_watts),
+            (Metric::Cpu | Metric::Gpu, None) => processor(None, None, None),
+            (Metric::Memory, r) => memory(r.and_then(|r| r.ram_used), r.and_then(|r| r.ram_total)),
             _ => return None,
         };
         Some(Self {
             metric,
             source_instance: sample.map(|(instance, _)| instance.to_owned()),
-            load,
-            temperature,
-            watts,
+            label: format!("{} 读数快照 · {fields}", metric.label()),
         })
-    }
-
-    fn label(&self) -> String {
-        fn value(n: Option<impl std::fmt::Display>, unit: &str) -> String {
-            n.map_or_else(|| "--".into(), |n| format!("{n}{unit}"))
-        }
-        format!(
-            "{} 读数快照 · 负载 {} · 温度 {} · 功耗 {}",
-            self.metric.label(),
-            value(self.load, "%"),
-            value(self.temperature, " °C"),
-            value(self.watts, " W")
-        )
     }
 }
 
@@ -93,17 +110,14 @@ impl Details {
     }
 
     pub(super) fn observe_source(&mut self, fresh_instance: Option<&str>) {
-        if let Some(current) = &mut self.current
+        if let Some(current) = &self.current
             && current
                 .source_instance
                 .as_deref()
                 .is_some_and(|source| Some(source) != fresh_instance)
         {
             // Keep the selected card but never refill a stale snapshot on a later status.
-            current.source_instance = None;
-            current.load = None;
-            current.temperature = None;
-            current.watts = None;
+            self.current = Snapshot::new(current.metric, None);
         }
     }
 
@@ -113,8 +127,8 @@ impl Details {
 
     pub(super) fn label(&self) -> String {
         self.current.as_ref().map_or_else(
-            || "点按 CPU／GPU 卡片查看只读快照；无数据时显示 --。".into(),
-            Snapshot::label,
+            || "点按 CPU／GPU 或内存卡片查看只读快照；无数据时显示 --。".into(),
+            |current| current.label.clone(),
         )
     }
 
@@ -131,7 +145,7 @@ impl Details {
                 rect.min + egui::vec2(t.x as f32, t.y as f32) * scale,
                 egui::vec2(t.w as f32, t.h as f32) * scale,
             );
-            let target = matches!(hit.metric, Metric::Cpu | Metric::Gpu);
+            let target = matches!(hit.metric, Metric::Cpu | Metric::Gpu | Metric::Memory);
             let color = if target { paint.blue } else { paint.control };
             painter.rect_stroke(
                 screen,
@@ -198,7 +212,7 @@ mod tests {
             cards: vec![
                 cpu,
                 hidden,
-                card(Metric::Memory, 160, 60, 140, 125),
+                card(Metric::Network, 160, 60, 140, 125),
                 card(Metric::Gpu, 480, 70, 210, 140),
             ],
             ..Config::default()
@@ -225,16 +239,12 @@ mod tests {
             Metric::Cpu,
             "hidden GPU never blocks a locked CPU's read-only detail"
         );
-        assert_eq!(
-            (current.load, current.temperature, current.watts),
-            (Some(0), None, Some(47))
-        );
-        assert!(current.label().contains("负载 0% · 温度 -- · 功耗 47 W"));
+        assert!(current.label.ends_with("负载 0% · 温度 -- · 功耗 47 W"));
 
         tap(&mut panel, 160, 60);
         assert!(
             panel.current.is_none(),
-            "non-target RAM on top must consume the hit"
+            "a non-target card on top must consume the hit"
         );
         tap(&mut panel, 269, 189);
         assert!(panel.current.is_some());
@@ -258,6 +268,29 @@ mod tests {
         tap(&mut panel, 500, 80);
         let gpu = panel.current.as_ref().unwrap();
         assert_eq!(gpu.metric, Metric::Gpu);
-        assert_eq!((gpu.load, gpu.temperature, gpu.watts), (None, None, None));
+        assert!(gpu.label.ends_with("负载 -- · 温度 -- · 功耗 --"));
+    }
+
+    #[test]
+    fn memory_snapshots_keep_partial_and_zero_values_distinct_from_missing() {
+        let gib = 1 << 30;
+        for (ram_used, ram_total, expected) in [
+            (
+                Some(0),
+                Some(16 * gib),
+                "已用 0.0 GiB · 总量 16.0 GiB · 使用率 0%",
+            ),
+            (Some(gib), None, "已用 1.0 GiB · 总量 -- · 使用率 --"),
+            (None, Some(16 * gib), "已用 -- · 总量 16.0 GiB · 使用率 --"),
+            (Some(0), Some(0), "已用 0.0 GiB · 总量 0.0 GiB · 使用率 --"),
+        ] {
+            let sample = Reading {
+                ram_used,
+                ram_total,
+                ..Reading::default()
+            };
+            let snapshot = Snapshot::new(Metric::Memory, Some(("mock", &sample))).unwrap();
+            assert!(snapshot.label.ends_with(expected), "{}", snapshot.label);
+        }
     }
 }
