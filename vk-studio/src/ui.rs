@@ -1708,6 +1708,7 @@ impl App {
         ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");
         if let Some(state) = &self.state {
             sensor_guidance::show(ui, paint, state, &self.draft.sensor);
+            self.show_temperature_sources(ui, state);
             sensor_extrema::show(ui, state.reading.run_sensor_extrema);
             if state.sample_stale {
                 return;
