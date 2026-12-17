@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     config::{CardPlacement, Config, Instrument, Metric, Preset, random_id},
     monitor::{FanReading, Renderer, visible_reading_changed},
-    theme_file, theme_package,
+    theme_package,
 };
 
 const RED: [u8; 4] = [245, 20, 7, 255];
@@ -211,32 +211,17 @@ fn gif_rate_bound_still_does_not_schedule_frames_and_share_removes_local_binding
     assert_eq!(renderer.render(&config, &fast, &root, 0), frame);
     assert_eq!(renderer.next_image_frame(), None);
 
-    let json = root.join("ordinary.json");
-    let v1 = root.join("plain.vktheme");
-    let v2 = root.join("with-static.vktheme");
-    theme_file::export(&json, preset.clone()).unwrap();
-    theme_package::export(&v1, &root, preset.clone()).unwrap();
-    theme_package::export_with_components(&v2, &root, preset, &[1]).unwrap();
-    for file in [&json, &v1, &v2] {
+    let plain = root.join("plain.vktheme");
+    let selected = root.join("with-static.vktheme");
+    theme_package::export(&plain, &root, preset.clone(), &[], &[]).unwrap();
+    theme_package::export(&selected, &root, preset, &[1], &[]).unwrap();
+    for file in [&plain, &selected] {
         let bytes = std::fs::read(file).unwrap();
         assert!(!bytes.windows(name.len()).any(|p| p == name.as_bytes()));
         for field in [b"gif_speed_role".as_slice(), b"gif_speed_bands"] {
             assert!(!bytes.windows(field.len()).any(|p| p == field));
         }
-    }
-    for imported in [
-        theme_file::import(&json).unwrap(),
-        theme_package::import(&v1)
-            .unwrap()
-            .prepare(&root)
-            .unwrap()
-            .0,
-        theme_package::import(&v2)
-            .unwrap()
-            .prepare(&root)
-            .unwrap()
-            .0,
-    ] {
+        let (imported, _) = theme_package::import(file).unwrap().prepare(&root).unwrap();
         let image = imported.cards[0].image.as_ref().unwrap();
         assert!(
             image.path.is_empty()

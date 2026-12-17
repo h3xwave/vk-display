@@ -259,7 +259,9 @@ impl App {
                     });
                     ui.small("低于阈值、读数缺测或备用图不可用时显示主图。");
                     if rule.ram_threshold_percent.is_some() {
-                        ui.small("按未四舍五入的内存占用率判断。需要新版 Studio 和后台；回旧版前请在所有本机画布改回温度或关闭切图。");
+                        ui.small(
+                            "按未四舍五入的内存占用率判断。内存切图只在本机使用，不随主题分享。",
+                        );
                     }
                     self.image_slot_controls(ui, ImageSlot::Alternate);
                 }

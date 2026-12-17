@@ -516,19 +516,28 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|u| {
                 menu_open = true;
-                u.label("导入／导出 .vktheme 或 .json");
+                u.label("导入／导出 .vktheme");
                 u.add(
                     egui::TextEdit::singleline(&mut self.theme_path)
-                        .hint_text("本地 .vktheme 或 .json 路径")
+                        .hint_text("本地 .vktheme 路径")
                         .desired_width(282.),
                 );
-                u.small(".vktheme 包含壁纸；.json 只分享布局与视觉设置。都不覆盖已有文件。");
                 let package = vk_core::theme_package::is_package(std::path::Path::new(
                     self.theme_path.trim(),
                 ));
+                if package {
+                    u.checkbox(&mut self.theme_io.layout_only, "只分享布局和样式");
+                    u.small(if self.theme_io.layout_only {
+                        "不读取或附带壁纸和组件素材。导出不覆盖已有文件。"
+                    } else {
+                        "包含当前壁纸，组件素材需单独勾选。导出不覆盖已有文件。"
+                    });
+                } else if !self.theme_path.trim().is_empty() {
+                    u.small("请输入以 .vktheme 结尾的本地路径。");
+                }
                 let chosen = &mut self.theme_io.selected_images;
                 let backups = &mut self.theme_io.selected_backups;
-                if package {
+                if package && !self.theme_io.layout_only {
                     let candidates: Vec<_> = self
                         .draft
                         .cards
@@ -545,7 +554,7 @@ impl App {
                     chosen.retain(|item| candidates.contains(item));
                     if !candidates.is_empty() {
                         u.small(
-                            "可勾选 PNG、静态 SVG 或 GIF 主图。GIF 保留动画，不带本机风扇设置；带 GIF 的包需相应新版导入。未勾选时仍为 V1，不带组件素材。",
+                            "可勾选 PNG、静态 SVG 或 GIF 主图。GIF 保留动画，不带本机风扇设置。",
                         );
                         egui::ScrollArea::vertical().max_height(125.).show(u, |u| {
                             for item in candidates {
@@ -579,16 +588,18 @@ impl App {
                             let image = card.image.as_ref()?;
                             let rule = image.shareable_temperature_backup()?;
                             let main = image.path.clone();
-                            chosen.contains(&(index, main.clone())).then(|| {
-                                (index, main, rule.clone())
-                            })
+                            chosen
+                                .contains(&(index, main.clone()))
+                                .then(|| (index, main, rule.clone()))
                         })
                         .collect();
                     // A new binding, path, source, threshold, or deselected
                     // primary invalidates the previous backup consent.
                     backups.retain(|choice| available.contains(choice));
                     if !available.is_empty() {
-                        u.small("若还想分享温度切图，请另外勾选对应备用图；只选主图不会保留切图规则。");
+                        u.small(
+                            "若还想分享温度切图，请另外勾选对应备用图；只选主图不会保留切图规则。",
+                        );
                         egui::ScrollArea::vertical()
                             .id_salt("theme-temperature-backups")
                             .max_height(105.)
@@ -627,7 +638,7 @@ impl App {
                     self.theme_io.cancel_import();
                     u.close();
                 }
-                let ready = !self.theme_io.busy() && !self.theme_path.trim().is_empty();
+                let ready = !self.theme_io.busy() && package;
                 u.horizontal(|u| {
                     if u.add_enabled(ready, egui::Button::new("导入")).clicked() {
                         let path = std::path::PathBuf::from(self.theme_path.trim());
@@ -641,7 +652,12 @@ impl App {
                             .selected_theme
                             .clone()
                             .unwrap_or_else(|| "分享主题".to_owned());
-                        let preset = Preset::capture(name, &self.draft);
+                        let mut preset = Preset::capture(name, &self.draft);
+                        if self.theme_io.layout_only
+                            && let Some(visual) = &mut preset.visual
+                        {
+                            visual.background.path.clear();
+                        }
                         let path = std::path::PathBuf::from(self.theme_path.trim());
                         let mut primary: Vec<_> =
                             std::mem::take(&mut self.theme_io.selected_images)
@@ -666,42 +682,6 @@ impl App {
                         u.close();
                     }
                 });
-                if package {
-                    u.collapsing("V1 兼容副本", |u| {
-                        u.set_max_width(330.);
-                        let name = self
-                            .selected_theme
-                            .clone()
-                            .unwrap_or_else(|| "分享主题".to_owned());
-                        let copy = vk_core::theme_package::CompatibleV1::new(Preset::capture(
-                            name, &self.draft,
-                        ));
-                        u.small("只导出布局，不读取或打包壁纸、组件素材，不更改当前画布或预设。无法让所有旧版读取新版组件。");
-                        if copy.omissions().is_empty() {
-                            u.small("此画布没有需移除的兼容项。");
-                        } else {
-                            u.small("此副本会省略或重置：");
-                            egui::ScrollArea::vertical().max_height(140.).show(u, |u| {
-                                for change in copy.omissions() {
-                                    u.label(*change);
-                                }
-                            });
-                        }
-                        if u
-                            .add_enabled(ready, egui::Button::new("导出 V1 兼容副本"))
-                            .clicked()
-                        {
-                            self.start_theme_file(
-                                super::theme_io::Action::ExportCompatibleV1(
-                                    self.theme_path.trim().into(),
-                                    Box::new(copy),
-                                ),
-                                u.ctx(),
-                            );
-                            u.close();
-                        }
-                    });
-                }
             });
         if !menu_open {
             self.theme_io.selected_images.clear();

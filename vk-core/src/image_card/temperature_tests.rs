@@ -286,23 +286,18 @@ fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
     save(&root, "main-private.png", MAIN);
     picture_mut(&mut cfg).path = root.join("main-private.png").to_str().unwrap().into();
     let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
-    // New RAM rules and legacy temperature rules share the same local-only
-    // field. Neither format may encode the rule or try to package the alternate.
+    // No selection can turn a local RAM rule into a shared temperature switch.
     rule.ram_threshold_percent = Some(82);
     rule.alternate_path = root.join("alternate-private.svg").to_str().unwrap().into();
     let preset = Preset::capture("Local switch".into(), &cfg);
-    let json = root.join("shared.json");
     let package = root.join("shared.vktheme");
     let with_main = root.join("with-main.vktheme");
-    theme_file::export(&json, preset.clone()).unwrap();
-    theme_package::export(&package, &root, preset.clone()).unwrap();
-    theme_package::export_with_components(&with_main, &root, preset.clone(), &[0]).unwrap();
-    let restored = theme_file::import(&json).unwrap();
+    theme_package::export(&package, &root, preset.clone(), &[], &[]).unwrap();
+    theme_package::export(&with_main, &root, preset.clone(), &[0], &[]).unwrap();
     let (packaged, asset) = theme_package::import(&package)
         .unwrap()
         .prepare(&root)
         .unwrap();
-    assert_eq!(packaged, restored);
     assert!(asset.is_none());
     let mut expected = preset.clone();
     expected.cards[0]
@@ -310,25 +305,25 @@ fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
         .as_mut()
         .unwrap()
         .clear_local_assets();
-    assert_eq!(restored, expected);
+    assert_eq!(packaged, expected);
     let receiver = root.join("fresh-profile");
     std::fs::create_dir(&receiver).unwrap();
-    let (v2, primary) = theme_package::import(&with_main)
+    let (with_art, primary) = theme_package::import(&with_main)
         .unwrap()
         .prepare(&receiver)
         .unwrap();
     primary.unwrap().save().unwrap().keep();
-    let v2_image = v2.cards[0].image.as_ref().unwrap();
-    assert!(v2_image.temperature_swap.is_none());
-    assert!(v2_image.source(ImageSlot::Alternate).is_none());
+    let primary_image = with_art.cards[0].image.as_ref().unwrap();
+    assert!(primary_image.temperature_swap.is_none());
+    assert!(primary_image.source(ImageSlot::Alternate).is_none());
     let restored_main = load(
-        v2_image.source(ImageSlot::Main).unwrap(),
+        primary_image.source(ImageSlot::Main).unwrap(),
         &receiver,
         ImageSlot::Main,
     )
     .unwrap();
     assert_eq!(restored_main.get_pixel(0, 0).0, MAIN);
-    for output in [json, package, with_main] {
+    for output in [package, with_main] {
         let bytes = std::fs::read(output).unwrap();
         for private in [
             "main-private.png",

@@ -1,37 +1,12 @@
 use crate::config::{Config, Preset, atomic_write};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
-const MAX: usize = 64 * 1024;
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ThemeFile {
-    version: u8,
-    theme: Preset,
-}
-
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
-}
-pub(crate) fn local_theme_path(p: &Path, extension: &str) -> io::Result<()> {
-    let s = p.to_str().ok_or_else(|| invalid("无法识别主题文件路径"))?;
-    if s.starts_with("\\")
-        || s.starts_with("//")
-        || s.contains("://")
-        || !p
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case(extension))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("仅接受本地 .{extension} 文件"),
-        ));
-    }
-    Ok(())
 }
 pub(crate) fn verify_portable(p: &Preset) -> io::Result<()> {
     if p.name.chars().any(char::is_control) {
@@ -57,33 +32,17 @@ pub(crate) fn verify_portable(p: &Preset) -> io::Result<()> {
     }
     .validate()
 }
-pub fn import(path: &Path) -> io::Result<Preset> {
-    local_theme_path(path, "json")?;
-    if !std::fs::symlink_metadata(path)?.is_file() {
-        return Err(invalid("主题必须是普通本地文件"));
-    }
-    let mut raw = Vec::new();
-    File::open(path)?
-        .take((MAX + 1) as u64)
-        .read_to_end(&mut raw)?;
-    if raw.len() > MAX {
-        return Err(invalid("主题文件超过 64 KiB"));
-    }
-    let mut doc: ThemeFile = serde_json::from_slice(&raw).map_err(io::Error::other)?;
-    if doc.version != 1 {
-        return Err(invalid("不支持这个主题文件版本"));
-    }
-    verify_portable(&doc.theme)?;
-    strip_local_bindings(&mut doc.theme);
-    Ok(doc.theme)
-}
 pub(crate) fn strip_local_bindings(theme: &mut Preset) {
     for card in &mut theme.cards {
         crate::monitor::template::strip_local_bindings(&mut card.text_template);
+        card.disk_letter = None;
+        if let Some(instrument) = &mut card.instrument {
+            instrument.fan_id = None;
+            instrument.fan_role = None;
+        }
     }
 }
-/// Remove local paths and bindings from either portable format. Only a package
-/// can use the returned wallpaper path to re-encode background pixels.
+/// Only the wallpaper encoder gets to use the original wallpaper path.
 pub(crate) fn strip_local_paths(theme: &mut Preset) -> String {
     strip_local_bindings(theme);
     for image in theme
@@ -98,16 +57,6 @@ pub(crate) fn strip_local_paths(theme: &mut Preset) -> String {
     })
 }
 
-pub fn export(path: &Path, mut theme: Preset) -> io::Result<()> {
-    local_theme_path(path, "json")?;
-    strip_local_paths(&mut theme);
-    verify_portable(&theme)?;
-    let raw =
-        serde_json::to_vec_pretty(&ThemeFile { version: 1, theme }).map_err(io::Error::other)?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(&raw)?;
-    file.sync_all()
-}
 /// Studio-only thresholds. Never sent to the daemon or included in a theme.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -229,27 +178,6 @@ impl Preferences {
 mod tests {
     use super::*;
     #[test]
-    fn round_trip_does_not_export_absolute_wallpaper_or_overwrite() {
-        let id = crate::config::random_id().unwrap();
-        let path = std::env::temp_dir().join(format!("vk-theme-test-{id}.json"));
-        let mut theme = Preset::midnight_aurora();
-        let background = &mut theme.visual.as_mut().unwrap().background;
-        background.path = "/private/wallpaper.png".into();
-        let gradient = Some(crate::config::BackgroundGradient::Linear {
-            colors: [[1, 20, 48], [42, 67, 81]],
-            start: [0, 500],
-            end: [1000, 500],
-        });
-        background.gradient = gradient;
-        export(&path, theme.clone()).unwrap();
-        let restored = import(&path).unwrap();
-        let restored = restored.visual.unwrap().background;
-        assert!(restored.path.is_empty());
-        assert_eq!(restored.gradient, gradient);
-        assert!(export(&path, theme).is_err());
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
     fn restores_appearance_and_starred_themes_after_reopen() {
         let id = crate::config::random_id().unwrap();
         let cfg = std::env::temp_dir().join(format!("vk-studio-prefs-{id}.toml"));
@@ -331,6 +259,5 @@ mod tests {
         let mut theme = Preset::midnight_aurora();
         theme.visual.as_mut().unwrap().background.path = "image.png".into();
         assert!(verify_portable(&theme).is_err());
-        assert!(local_theme_path(Path::new("//remote/share/theme.json"), "json").is_err());
     }
 }

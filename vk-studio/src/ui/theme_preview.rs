@@ -480,12 +480,12 @@ mod tests {
     }
 
     #[test]
-    fn compatible_v1_menu_lists_changes_and_writes_without_reading_assets_or_editing_draft() {
+    fn layout_only_export_keeps_visual_settings_without_reading_assets_or_editing_draft() {
         use vk_core::{config::WallpaperFit, image_card::ImageCard};
         let (mut app, ctx, jobs) = studio();
         let root = app.path.parent().unwrap().to_owned();
         std::fs::create_dir(&root).unwrap();
-        let mut initial = state("compatible-copy", 12);
+        let mut initial = state("layout-only", 12);
         initial.config.background.path = "wallpaper-does-not-exist.png".into();
         initial.config.background.wallpaper_fit = WallpaperFit::Contain;
         initial.config.cards = vec![Card {
@@ -499,33 +499,20 @@ mod tests {
         }];
         app.apply_status(initial);
         let before = app.draft.clone();
-        let out = root.join("compatible.vktheme");
+        let out = root.join("layout.vktheme");
         app.theme_path = out.to_str().unwrap().into();
         click(&mut app, &ctx, DESKTOP, "主题文件…");
-        click(&mut app, &ctx, DESKTOP, "V1 兼容副本");
-        let start = Instant::now();
-        loop {
-            let frame = draw(&mut app, &ctx, DESKTOP, vec![]);
-            let labels: Vec<_> = frame
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) => Some(text.galley.text()),
-                    _ => None,
-                })
-                .collect();
-            if labels.contains(&"壁纸素材")
-                && labels.contains(&"图片单色着色")
-                && labels.contains(&"导出 V1 兼容副本")
-            {
-                break;
-            }
-            assert!(start.elapsed() < Duration::from_secs(3), "{labels:?}");
-            thread::sleep(Duration::from_millis(8));
-        }
-        assert!(!out.exists(), "preview must not write a file");
-
-        click(&mut app, &ctx, DESKTOP, "导出 V1 兼容副本");
+        click(
+            &mut app,
+            &ctx,
+            DESKTOP,
+            "打包组件 01 · component-does-not-exist.png",
+        );
+        assert_eq!(app.theme_io.selected_images.len(), 1);
+        click(&mut app, &ctx, DESKTOP, "只分享布局和样式");
+        assert!(app.theme_io.selected_images.is_empty());
+        assert!(!out.exists());
+        click(&mut app, &ctx, DESKTOP, "导出当前主题");
         let start = Instant::now();
         while app.theme_io.busy() {
             draw(&mut app, &ctx, DESKTOP, vec![]);
@@ -536,7 +523,7 @@ mod tests {
         assert_eq!(app.draft, before);
         assert!(!jobs.try_iter().any(|j| matches!(j, Job::DraftUpdate(_))));
         let bytes = std::fs::read(&out).unwrap();
-        assert_eq!(&bytes[..8], b"VKTHEME1");
+        assert_eq!(&bytes[..8], b"VKTHEME2");
         let (theme, asset) = vk_core::theme_package::import(&out)
             .unwrap()
             .prepare(&root)
@@ -544,10 +531,10 @@ mod tests {
         assert!(asset.is_none());
         assert_eq!(
             theme.visual.unwrap().background.wallpaper_fit,
-            WallpaperFit::Cover
+            WallpaperFit::Contain
         );
         let image = theme.cards[0].image.as_ref().unwrap();
-        assert!(image.path.is_empty() && image.tint.is_none() && !image.rounded_clip);
+        assert!(image.path.is_empty() && image.tint == Some([71, 90, 109]) && image.rounded_clip);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -680,7 +667,12 @@ mod tests {
         assert!(app.theme_io.selected_images.is_empty());
         click(&mut app, &ctx, DESKTOP, "导出当前主题");
         wait_saved(&mut app);
-        assert_eq!(&std::fs::read(ordinary).unwrap()[..8], b"VKTHEME1");
+        let (plain, pending) = vk_core::theme_package::import(&ordinary)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(plain.cards[0].image.as_ref().unwrap().path.is_empty());
+        assert!(pending.is_none());
 
         let with_gif = root.join("checked.vktheme");
         app.theme_path = with_gif.to_str().unwrap().into();
@@ -692,7 +684,20 @@ mod tests {
         );
         click(&mut app, &ctx, DESKTOP, "导出当前主题");
         wait_saved(&mut app);
-        assert_eq!(&std::fs::read(with_gif).unwrap()[..8], b"VKTHEME2");
+        let (shared, pending) = vk_core::theme_package::import(&with_gif)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(
+            shared.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .path
+                .ends_with(".gif")
+        );
+        assert!(pending.is_some());
+        drop(pending);
         assert!(app.theme_io.selected_images.is_empty());
         assert_eq!(app.draft, before);
         std::fs::remove_dir_all(root).unwrap();
@@ -844,7 +849,7 @@ mod tests {
         click(&mut app, &ctx, DESKTOP, "主题文件…");
         assert!(
             app.theme_io.selected_images.is_empty(),
-            "V1 is still the default"
+            "no component is shared by default"
         );
         click(&mut app, &ctx, DESKTOP, "打包组件 01 · selected.png");
         assert_eq!(
@@ -895,11 +900,9 @@ mod tests {
         app.apply_status(state("reimport", 1));
         app.draft.presets.clear();
         app.draft.cards.truncate(1);
-        let legacy = root.join("theme.json");
         let package = root.join("theme.vktheme");
         let incoming = Preset::capture("Night".into(), &app.draft);
-        vk_core::theme_file::export(&legacy, incoming.clone()).unwrap();
-        vk_core::theme_package::export(&package, &root, incoming.clone()).unwrap();
+        vk_core::theme_package::export(&package, &root, incoming.clone(), &[], &[]).unwrap();
         for i in 1..=9 {
             let mut existing = incoming.clone();
             if i != 1 {
@@ -919,7 +922,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(3));
             }
         };
-        import(&mut app, &legacy);
+        import(&mut app, &package);
         assert_eq!(app.draft.presets.last().unwrap().name, "Night (10)");
         app.draft.presets.retain(|p| p.name == "Night (10)");
         import(&mut app, &package);

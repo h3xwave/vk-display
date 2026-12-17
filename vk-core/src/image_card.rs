@@ -665,7 +665,7 @@ mod tests {
     use crate::{
         config::{Card, CardPlacement, Config, Metric, Preset, random_id},
         monitor::{Reading, Renderer},
-        theme_file, theme_package,
+        theme_package,
     };
 
     #[test]
@@ -806,9 +806,20 @@ mod tests {
             [0, 0, 200, 255]
         );
 
-        let json = root.join("shared.json");
-        theme_file::export(&json, Preset::capture("Picture test".into(), &config)).unwrap();
-        let exported = theme_file::import(&json).unwrap();
+        let path = root.join("shared.vktheme");
+        theme_package::export(
+            &path,
+            &root,
+            Preset::capture("Picture test".into(), &config),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let (exported, assets) = theme_package::import(&path)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(assets.is_none());
         assert!(exported.cards[0].image.as_ref().unwrap().path.is_empty());
         assert!(exported.cards[0].metric == Metric::Image);
         assert!(
@@ -913,50 +924,41 @@ mod tests {
             ..Default::default()
         };
         let mut preset = Preset::capture("Three layers".into(), &cfg);
-        let json = root.join("shared.json");
         let package = root.join("shared.vktheme");
-        theme_file::export(&json, preset.clone()).unwrap();
-        theme_package::export(&package, &root, preset.clone()).unwrap();
+        theme_package::export(&package, &root, preset.clone(), &[], &[]).unwrap();
         let (shared, asset) = theme_package::import(&package)
             .unwrap()
             .prepare(&root)
             .unwrap();
         assert!(asset.is_none());
-        assert_eq!(shared, theme_file::import(&json).unwrap());
         let mut expected = preset.clone();
         for image in expected.cards.iter_mut().filter_map(|c| c.image.as_mut()) {
             image.path.clear();
         }
+        expected.cards[2].disk_letter = None;
         assert_eq!(shared, expected);
-        for file in [&json, &package] {
-            let content = std::fs::read(file).unwrap();
-            for path in ["private-picture.png", "private-outline.svg"] {
-                assert!(!content.windows(path.len()).any(|w| w == path.as_bytes()));
-            }
+        let content = std::fs::read(&package).unwrap();
+        for path in ["private-picture.png", "private-outline.svg"] {
+            assert!(!content.windows(path.len()).any(|w| w == path.as_bytes()));
         }
 
-        // Neither format may load a picture from a supplied path, or
-        // bypass the single-line rule when all assets have been removed.
+        // A hand-written layout may not refer to local files or contain
+        // multiple lines, even with a valid empty asset section.
         let mut invalid_text = expected.clone();
-        invalid_text.cards[2].text_template.push('\u{2028}');
+        invalid_text.cards[3].text_template.push('\u{2028}');
         for invalid in [&preset, &invalid_text] {
-            std::fs::write(
-                &json,
-                serde_json::to_vec(&serde_json::json!({"version": 1, "theme": invalid})).unwrap(),
-            )
-            .unwrap();
             let layout = serde_json::to_vec(invalid).unwrap();
             std::fs::write(
                 &package,
                 [
-                    b"VKTHEME1".as_slice(),
+                    b"VKTHEME2".as_slice(),
                     &(layout.len() as u32).to_le_bytes(),
                     &layout,
+                    &[0; 5],
                 ]
                 .concat(),
             )
             .unwrap();
-            assert!(theme_file::import(&json).is_err());
             assert!(theme_package::import(&package).is_err());
         }
 
@@ -964,7 +966,7 @@ mod tests {
         wallpaper.save(root.join("wall.png")).unwrap();
         preset.visual.as_mut().unwrap().background.path = "wall.png".into();
         let with_wall = root.join("bg.vktheme");
-        theme_package::export(&with_wall, &root, preset).unwrap();
+        theme_package::export(&with_wall, &root, preset, &[], &[]).unwrap();
         let (imported, asset) = theme_package::import(&with_wall)
             .unwrap()
             .prepare(&root)

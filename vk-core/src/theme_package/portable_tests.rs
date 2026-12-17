@@ -120,16 +120,24 @@ fn only_marked_primary_png_roundtrips_on_clean_profile_not_spare_or_rule() {
     assert_eq!(pixels(&cfg, &source, &hot), (BACKUP, SECOND));
 
     let preset = Preset::capture("Local artwork".into(), &cfg);
-    let default_v1 = parent.join("default.vktheme");
-    let also_v1 = parent.join("empty-selection.vktheme");
-    export(&default_v1, &source, preset.clone()).unwrap();
-    export_with_components(&also_v1, &source, preset.clone(), &[]).unwrap();
-    assert_eq!(fs::read(default_v1).unwrap(), fs::read(also_v1).unwrap());
+    let plain = parent.join("default.vktheme");
+    export(&plain, &source, preset.clone(), &[], &[]).unwrap();
+    let bytes = fs::read(&plain).unwrap();
+    assert!(bytes.starts_with(&MAGIC));
+    expected_private(
+        &bytes,
+        &["disk_letter", "ext.secret", "source-primary-name.png"],
+    );
+    let (layout, wall) = import(&plain).unwrap().prepare(&clean).unwrap();
+    assert!(wall.is_some());
+    drop(wall);
+    assert!(layout.cards[0].image.as_ref().unwrap().path.is_empty());
+    assert!(layout.cards[3].disk_letter.is_none());
 
     let package = parent.join("selected.vktheme");
-    export_with_components(&package, &source, preset, &[0]).unwrap();
+    export(&package, &source, preset, &[0], &[]).unwrap();
     let encoded = fs::read(&package).unwrap();
-    assert_eq!(&encoded[..8], &portable::MAGIC);
+    assert_eq!(&encoded[..8], &MAGIC);
     expected_private(
         &encoded,
         &[
@@ -216,9 +224,9 @@ fn temperature_pair_shares_only_explicit_static_assets_and_replays_both_states()
     let plain = parent.join("default.vktheme");
     let primary_only = parent.join("primary-only.vktheme");
     let explicit = parent.join("explicit-pair.vktheme");
-    export_with_artwork(&plain, &source, preset.clone(), &[], &[]).unwrap();
-    assert_eq!(&fs::read(plain).unwrap()[..8], b"VKTHEME1");
-    export_with_artwork(&primary_only, &source, preset.clone(), &[0], &[]).unwrap();
+    export(&plain, &source, preset.clone(), &[], &[]).unwrap();
+    assert_eq!(&fs::read(plain).unwrap()[..8], &MAGIC);
+    export(&primary_only, &source, preset.clone(), &[0], &[]).unwrap();
     assert!(
         import(&primary_only)
             .unwrap()
@@ -232,7 +240,7 @@ fn temperature_pair_shares_only_explicit_static_assets_and_replays_both_states()
             .temperature_swap
             .is_none()
     );
-    export_with_artwork(&explicit, &source, preset, &[0], &[0]).unwrap();
+    export(&explicit, &source, preset, &[0], &[0]).unwrap();
     let raw = fs::read(&explicit).unwrap();
     expected_private(
         &raw,
@@ -315,10 +323,10 @@ fn unselected_unsupported_or_missing_backup_does_not_silently_change_the_package
     };
     let output = parent.join("choice.vktheme");
     let not_here = preset("missing.png", None);
-    assert!(export_with_artwork(&output, &source, not_here.clone(), &[], &[0]).is_err());
-    assert!(export_with_artwork(&output, &source, not_here.clone(), &[0], &[0]).is_err());
+    assert!(export(&output, &source, not_here.clone(), &[], &[0]).is_err());
+    assert!(export(&output, &source, not_here.clone(), &[0], &[0]).is_err());
     assert!(!output.exists());
-    export_with_components(&output, &source, not_here, &[0]).unwrap();
+    export(&output, &source, not_here, &[0], &[]).unwrap();
     assert!(
         import(&output).unwrap().prepare(&clean).unwrap().0.cards[0]
             .image
@@ -344,11 +352,9 @@ fn unselected_unsupported_or_missing_backup_does_not_silently_change_the_package
                 .is_some(),
             eligible
         );
-        assert!(
-            export_with_artwork(&missing_output, &source, blocked.clone(), &[0], &[0]).is_err()
-        );
+        assert!(export(&missing_output, &source, blocked.clone(), &[0], &[0]).is_err());
         assert!(!missing_output.exists());
-        assert!(export_with_artwork(&output, &source, blocked, &[0], &[0]).is_err());
+        assert!(export(&output, &source, blocked, &[0], &[0]).is_err());
         assert_eq!(fs::read(&output).unwrap(), incumbent);
     }
     assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
@@ -403,18 +409,16 @@ fn only_selected_gif_main_roundtrips_without_source_and_plays_at_original_speed(
     let unchanged = fs::read(&profile).unwrap();
     let preset = Preset::capture("Portable GIF".into(), &cfg);
 
-    let plain = parent.join("ordinary-v1.vktheme");
-    let unselected = parent.join("unselected-v1.vktheme");
-    export(&plain, &source, preset.clone()).unwrap();
-    export_with_components(&unselected, &source, preset.clone(), &[]).unwrap();
-    let plain = fs::read(plain).unwrap();
-    assert_eq!(&plain[..8], b"VKTHEME1");
-    assert_eq!(fs::read(unselected).unwrap(), plain);
+    let plain = parent.join("unselected.vktheme");
+    export(&plain, &source, preset.clone(), &[], &[]).unwrap();
+    let (layout, pending) = import(&plain).unwrap().prepare(&clean).unwrap();
+    assert!(pending.is_none());
+    assert!(layout.cards[0].image.as_ref().unwrap().path.is_empty());
 
     let package = parent.join("selected.vktheme");
-    export_with_components(&package, &source, preset.clone(), &[0]).unwrap();
+    export(&package, &source, preset.clone(), &[0], &[]).unwrap();
     let encoded = fs::read(&package).unwrap();
-    assert_eq!(&encoded[..8], b"VKTHEME2");
+    assert_eq!(&encoded[..8], &MAGIC);
     expected_private(
         &encoded,
         &[
@@ -461,7 +465,7 @@ fn only_selected_gif_main_roundtrips_without_source_and_plays_at_original_speed(
 }
 
 #[test]
-fn picture_tint_and_clip_are_portable_in_json_v1_and_v2_without_local_source_name() {
+fn picture_tint_and_clip_roundtrip_with_and_without_shared_artwork() {
     let (parent, source, clean) = profile_pair();
     let filename = "local-original-tint-test.png";
     png(&source.join(filename), MAIN);
@@ -487,26 +491,21 @@ fn picture_tint_and_clip_are_portable_in_json_v1_and_v2_without_local_source_nam
     assert_eq!(serde_json::to_string(&legacy).unwrap(), legacy_json);
 
     let preset = Preset::capture("Portable colors".into(), &config);
-    let json = parent.join("visual.json");
-    let v1 = parent.join("visual-v1.vktheme");
-    let v2 = parent.join("visual-v2.vktheme");
-    crate::theme_file::export(&json, preset.clone()).unwrap();
-    export(&v1, &source, preset.clone()).unwrap();
-    export_with_components(&v2, &source, preset, &[0]).unwrap();
-    for file in [&json, &v1, &v2] {
+    let plain = parent.join("visual.vktheme");
+    let with_art = parent.join("visual-art.vktheme");
+    export(&plain, &source, preset.clone(), &[], &[]).unwrap();
+    export(&with_art, &source, preset, &[0], &[]).unwrap();
+    for file in [&plain, &with_art] {
         expected_private(&fs::read(file).unwrap(), &[filename, "sender-directory"]);
     }
-    for layout in [
-        crate::theme_file::import(&json).unwrap(),
-        import(&v1).unwrap().prepare(&clean).unwrap().0,
-    ] {
-        let image = layout.cards[0].image.as_ref().unwrap();
-        assert!(image.path.is_empty());
-        assert_eq!(image.tint, Some(color));
-        assert!(image.rounded_clip);
-    }
+    let (layout, assets) = import(&plain).unwrap().prepare(&clean).unwrap();
+    assert!(assets.is_none());
+    let image = layout.cards[0].image.as_ref().unwrap();
+    assert!(image.path.is_empty());
+    assert_eq!(image.tint, Some(color));
+    assert!(image.rounded_clip);
     fs::remove_dir_all(source).unwrap();
-    let (restored, write) = import(&v2).unwrap().prepare(&clean).unwrap();
+    let (restored, write) = import(&with_art).unwrap().prepare(&clean).unwrap();
     let image = restored.cards[0].image.as_ref().unwrap();
     assert!(image.path.starts_with("vk-theme-art-"));
     assert_eq!(image.tint, Some(color));
@@ -545,7 +544,7 @@ fn ordinary_late_collision_or_cancellation_leaves_no_partial_theme_assets() {
     let cfg = template(vec![picture("one.png", 50), picture("two.png", 330)]);
     let preset = Preset::capture("Two pictures".into(), &cfg);
     let package = parent.join("two.vktheme");
-    export_with_components(&package, &source, preset, &[0, 1]).unwrap();
+    export(&package, &source, preset, &[0, 1], &[]).unwrap();
     let (layout, assets) = import(&package).unwrap().prepare(&clean).unwrap();
     let dest = |n: usize| clean.join(&layout.cards[n].image.as_ref().unwrap().path);
     fs::write(dest(1), b"an ordinary file from another save").unwrap();
@@ -577,16 +576,16 @@ fn invalid_selected_file_and_incomplete_package_do_not_create_a_partial_output()
         )
     };
     let path = parent.join("invalid.vktheme");
-    assert!(export_with_components(&path, &source, make("damaged.png"), &[0, 1]).is_err());
+    assert!(export(&path, &source, make("damaged.png"), &[0, 1], &[]).is_err());
     fs::write(source.join("incomplete.gif"), b"GIF89a").unwrap();
-    assert!(export_with_components(&path, &source, make("incomplete.gif"), &[1]).is_err());
+    assert!(export(&path, &source, make("incomplete.gif"), &[1], &[]).is_err());
     assert!(!path.exists());
     let animation = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x08acTL\x00\x00\x00\x02\x00\x00\x00\x00\xf3\x8d\x93p\x00\x00\x00\x1afcTL\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05\x00\x00Q#w\xed\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x1afcTL\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05\x00\x00\xcaP\x9d9\x00\x00\x00\x10fdAT\x00\x00\x00\x02x\x9cc`\xf8\xcf\x00\x00\x02\x02\x01\x00\x1b?\xae`\x00\x00\x00\x00IEND\xaeB`\x82";
     fs::write(source.join("animated.png"), animation).unwrap();
-    let error = export_with_components(&path, &source, make("animated.png"), &[1]).unwrap_err();
+    let error = export(&path, &source, make("animated.png"), &[1], &[]).unwrap_err();
     assert!(error.to_string().contains("APNG"), "{error}");
     assert!(!path.exists());
-    export_with_components(&path, &source, make("damaged.png"), &[0]).unwrap();
+    export(&path, &source, make("damaged.png"), &[0], &[]).unwrap();
     let mut bytes = fs::read(&path).unwrap();
     bytes.pop();
     fs::write(&path, bytes).unwrap();
@@ -596,7 +595,7 @@ fn invalid_selected_file_and_incomplete_package_do_not_create_a_partial_output()
 }
 
 #[test]
-fn v2_export_write_failure_rolls_back_and_existing_destination_is_not_replaced() {
+fn export_write_failure_rolls_back_and_existing_destination_is_not_replaced() {
     let (parent, _, clean) = profile_pair();
     let output = clean.join("ordinary.vktheme");
     let error = portable::commit_export(&output, |file| {
@@ -631,11 +630,12 @@ fn windows_clean_profile_restores_the_selected_vector_as_a_real_svg() {
     let cfg = template(vec![picture("sender-outline.svg", 50)]);
     let expected = pixels(&cfg, &source, &Reading::default());
     let pkg = parent.join("vectors.vktheme");
-    export_with_components(
+    export(
         &pkg,
         &source,
         Preset::capture("Outlines".into(), &cfg),
         &[0],
+        &[],
     )
     .unwrap();
     expected_private(
@@ -663,28 +663,29 @@ fn windows_clean_profile_restores_the_selected_vector_as_a_real_svg() {
 }
 
 #[cfg(target_os = "linux")]
-mod local_v2_output {
+mod local_output {
     use super::*;
     use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::CommandExt};
     use std::process::Command;
 
     fn snapshot() -> Preset {
         Preset::capture(
-            "Synthetic V2".into(),
+            "Synthetic".into(),
             &template(vec![picture("primary.png", 50)]),
         )
     }
 
     #[test]
-    fn v2_export_keeps_umask_without_creating_a_staging_subdirectory() {
-        const SOURCE: &str = "VK_TEST_SYNTHETIC_V2_SOURCE";
-        const TEST: &str = "theme_package::portable_tests::local_v2_output::v2_export_keeps_umask_without_creating_a_staging_subdirectory";
+    fn export_keeps_umask_without_creating_a_staging_subdirectory() {
+        const SOURCE: &str = "VK_TEST_SYNTHETIC_THEME_SOURCE";
+        const TEST: &str = "theme_package::portable_tests::local_output::export_keeps_umask_without_creating_a_staging_subdirectory";
         if let Some(source) = std::env::var_os(SOURCE) {
-            export_with_components(
+            export(
                 Path::new("copy.vktheme"),
                 Path::new(&source),
                 snapshot(),
                 &[0],
+                &[],
             )
             .unwrap();
             return;
@@ -714,14 +715,14 @@ mod local_v2_output {
             assert_eq!(metadata.permissions().mode() & 0o777, mode);
             assert!(metadata.len() > 32);
             if mode != 0 {
-                assert_eq!(&fs::read(destination).unwrap()[..8], &portable::MAGIC);
+                assert_eq!(&fs::read(destination).unwrap()[..8], &MAGIC);
             }
         }
         fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
-    fn v2_export_uses_a_short_staging_name_in_a_deep_writable_directory() {
+    fn export_uses_a_short_staging_name_in_a_deep_writable_directory() {
         let (parent, source, clean) = profile_pair();
         png(&source.join("primary.png"), MAIN);
         let mut directory = fs::canonicalize(&clean).unwrap();
@@ -736,29 +737,29 @@ mod local_v2_output {
         let output = directory.join("copy.vktheme");
         // A regular write-and-search directory needs no listing permission.
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o300)).unwrap();
-        let written = export_with_components(&output, &source, snapshot(), &[0]);
+        let written = export(&output, &source, snapshot(), &[0], &[]);
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         written.unwrap();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
-        assert_eq!(&fs::read(&output).unwrap()[..8], &portable::MAGIC);
+        assert_eq!(&fs::read(&output).unwrap()[..8], &MAGIC);
         assert!(import(&output).is_ok());
         fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
-    fn v2_export_still_accepts_ordinary_alternate_destination_spellings() {
+    fn export_still_accepts_ordinary_alternate_destination_spellings() {
         use std::os::unix::fs::symlink;
         let (parent, source, clean) = profile_pair();
         png(&source.join("primary.png"), MAIN);
         let alias = parent.join("chosen-folder-link");
         symlink(&clean, &alias).unwrap();
         let linked = alias.join("linked.vktheme");
-        export_with_components(&linked, &source, snapshot(), &[0]).unwrap();
+        export(&linked, &source, snapshot(), &[0], &[]).unwrap();
         let through_parent = source
             .join("..")
             .join("clean-config")
             .join("parent.vktheme");
-        export_with_components(&through_parent, &source, snapshot(), &[0]).unwrap();
+        export(&through_parent, &source, snapshot(), &[0], &[]).unwrap();
         assert_eq!(fs::read_dir(&clean).unwrap().count(), 2);
         assert_eq!(fs::read(linked).unwrap(), fs::read(through_parent).unwrap());
         fs::remove_dir_all(parent).unwrap();

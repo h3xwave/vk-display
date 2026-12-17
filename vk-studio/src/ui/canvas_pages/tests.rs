@@ -389,7 +389,7 @@ fn oversized_snapshot_is_reported_without_mutating_the_current_draft_or_sending_
 
 #[test]
 fn mixed_text_and_png_page_keeps_its_pixels_and_settings_after_reopening() {
-    use vk_core::{image_card::ImageCard, theme_file, theme_package};
+    use vk_core::{image_card::ImageCard, theme_package};
     let root = std::env::temp_dir().join(vk_core::config::random_id().unwrap());
     std::fs::create_dir(&root).unwrap();
     let path = root.join("canvas.toml");
@@ -440,14 +440,11 @@ fn mixed_text_and_png_page_keeps_its_pixels_and_settings_after_reopening() {
     assert_eq!(updated.as_chunks::<4>().0[index], color);
 
     let package = root.join("mixed.vktheme");
-    let json = root.join("mixed.json");
-    theme_package::export(&package, &root, page.clone()).unwrap();
-    theme_file::export(&json, page.clone()).unwrap();
+    theme_package::export(&package, &root, page.clone(), &[], &[]).unwrap();
     let (shared, asset) = theme_package::import(&package)
         .unwrap()
         .prepare(&root)
         .unwrap();
-    assert_eq!(shared, theme_file::import(&json).unwrap());
     assert!(asset.is_none());
     assert!(shared.cards[1].image.as_ref().unwrap().path.is_empty());
     assert_eq!(shared.cards[0].text_template, page.cards[0].text_template);

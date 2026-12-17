@@ -6,7 +6,7 @@ use std::{
     sync::mpsc,
     thread,
 };
-use vk_core::{image_card::TemperatureSwap, theme_file, theme_package};
+use vk_core::{image_card::TemperatureSwap, theme_package};
 
 #[derive(Default)]
 pub(super) struct ArtworkChoices {
@@ -14,20 +14,12 @@ pub(super) struct ArtworkChoices {
     pub(super) backups: Vec<usize>,
 }
 
-impl ArtworkChoices {
-    fn is_empty(&self) -> bool {
-        self.primary.is_empty() && self.backups.is_empty()
-    }
-}
-
 pub(super) enum Action {
     Import(PathBuf),
     Export(PathBuf, Box<Preset>, ArtworkChoices),
-    ExportCompatibleV1(PathBuf, Box<theme_package::CompatibleV1>),
 }
 
 enum Finished {
-    Json(Box<Preset>),
     Package(Box<Preset>, Option<theme_package::Asset>),
     Asset(Box<Preset>, theme_package::SavedAsset),
     Exported,
@@ -38,6 +30,7 @@ pub(super) struct ThemeIo {
     pending: Option<mpsc::Receiver<io::Result<Finished>>>,
     import_root: Option<PathBuf>,
     cancelled: bool,
+    pub(super) layout_only: bool,
     pub(super) selected_images: Vec<(usize, String)>,
     pub(super) selected_backups: Vec<(usize, String, TemperatureSwap)>,
 }
@@ -96,31 +89,17 @@ impl App {
         self.theme_notice = Some(
             self.theme_io
                 .run(ctx.clone(), move || match action {
-                    Action::Import(path) if theme_package::is_package(&path) => {
-                        theme_package::import(&path)
-                            .and_then(|p| p.prepare(&root))
-                            .map(|(preset, asset)| Finished::Package(Box::new(preset), asset))
-                    }
-                    Action::Import(path) => {
-                        theme_file::import(&path).map(Box::new).map(Finished::Json)
-                    }
-                    Action::Export(path, theme, selected) if theme_package::is_package(&path) => {
-                        theme_package::export_with_artwork(
-                            &path,
-                            &root,
-                            *theme,
-                            &selected.primary,
-                            &selected.backups,
-                        )
-                        .map(|()| Finished::Exported)
-                    }
-                    Action::Export(path, theme, selected) if selected.is_empty() => {
-                        theme_file::export(&path, *theme).map(|()| Finished::Exported)
-                    }
-                    Action::Export(..) => Err(io::Error::other("图片素材只可打包到 .vktheme")),
-                    Action::ExportCompatibleV1(path, copy) => {
-                        copy.export(&path).map(|()| Finished::Exported)
-                    }
+                    Action::Import(path) => theme_package::import(&path)
+                        .and_then(|p| p.prepare(&root))
+                        .map(|(preset, asset)| Finished::Package(Box::new(preset), asset)),
+                    Action::Export(path, theme, selected) => theme_package::export(
+                        &path,
+                        &root,
+                        *theme,
+                        &selected.primary,
+                        &selected.backups,
+                    )
+                    .map(|()| Finished::Exported),
                 })
                 .map(|()| "正在处理主题文件…".into())
                 .unwrap_or_else(|e| format!("无法处理主题文件：{e}")),
@@ -160,7 +139,6 @@ impl App {
     ) -> io::Result<&'static str> {
         match done {
             Finished::Exported => Ok("主题已导出。"),
-            Finished::Json(preset) => self.accept_theme(&preset, false),
             Finished::Package(preset, Some(asset)) => {
                 // Restore a missing asset even when its preset is already present.
                 self.draft_with_theme(&preset)?;

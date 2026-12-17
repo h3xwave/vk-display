@@ -1,6 +1,5 @@
-//! Versioned portable layouts with optional graphics, never archive paths.
+//! Portable layouts with optional graphics, never archive paths.
 mod assets;
-mod compatibility;
 mod portable;
 #[cfg(test)]
 mod portable_tests;
@@ -8,18 +7,17 @@ use crate::{
     config::Preset,
     image_card::TemperatureSwap,
     monitor::{load_wallpaper, wallpaper_limits},
-    theme_file::{local_theme_path, strip_local_bindings, strip_local_paths, verify_portable},
+    theme_file::{strip_local_bindings, strip_local_paths, verify_portable},
 };
 pub use assets::{Asset, SavedAsset};
-pub use compatibility::CompatibleV1;
 use image::{ImageEncoder, ImageFormat, ImageReader, codecs::png::PngEncoder};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Cursor, Read, Write},
     path::Path,
 };
 
-const MAGIC: [u8; 8] = *b"VKTHEME1";
+const MAGIC: [u8; 8] = *b"VKTHEME2";
 const MAX_LAYOUT: usize = 64 * 1024;
 const MAX_IMAGE: usize = 32 * 1024 * 1024;
 
@@ -33,54 +31,29 @@ pub fn is_package(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("vktheme"))
 }
 
-pub fn export(path: &Path, root: &Path, mut theme: Preset) -> io::Result<()> {
-    local_theme_path(path, "vktheme")?;
-    let wallpaper = strip_local_paths(&mut theme);
-    verify_portable(&theme)?;
-    let json = serde_json::to_vec(&theme).map_err(io::Error::other)?;
-    if json.len() > MAX_LAYOUT {
-        return Err(invalid("主题配置超过 64 KiB"));
+fn local_theme_path(path: &Path) -> io::Result<()> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| invalid("无法识别主题文件路径"))?;
+    if name.starts_with('\\') || name.starts_with("//") || name.contains("://") || !is_package(path)
+    {
+        return Err(invalid("仅接受本地 .vktheme 文件"));
     }
-    let png = if wallpaper.is_empty() {
-        Vec::new()
-    } else {
-        encode_png(&load_wallpaper(&wallpaper, root)?, MAX_IMAGE)?
-    };
-    write_new(path, |file| {
-        file.write_all(&MAGIC)?;
-        file.write_all(&(json.len() as u32).to_le_bytes())?;
-        file.write_all(&json)?;
-        file.write_all(&png)
-    })
+    Ok(())
 }
 
-/// Existing primary-only export. An empty selection is the exact V1 format.
-pub fn export_with_components(
-    path: &Path,
-    root: &Path,
-    theme: Preset,
-    selected: &[usize],
-) -> io::Result<()> {
-    export_with_artwork(path, root, theme, selected, &[])
-}
-
-/// V2 may include a separately selected static temperature backup, but only
-/// alongside its explicitly selected and validated static primary. No local
-/// path or running sensor value enters the package.
-pub fn export_with_artwork(
+/// The same container holds a bare layout, a wallpaper, or selected artwork.
+/// A static temperature backup always needs its own selected primary.
+pub fn export(
     path: &Path,
     root: &Path,
     mut theme: Preset,
     primary: &[usize],
     backups: &[usize],
 ) -> io::Result<()> {
-    if primary.is_empty() && backups.is_empty() {
-        return export(path, root, theme);
-    }
-    local_theme_path(path, "vktheme")?;
+    local_theme_path(path)?;
     let sources = theme.clone();
     let wallpaper = strip_local_paths(&mut theme);
-    portable::strip_hardware(&mut theme);
     verify_portable(&theme)?;
     let json = serde_json::to_vec(&theme).map_err(io::Error::other)?;
     if json.len() > MAX_LAYOUT {
@@ -93,7 +66,7 @@ pub fn export_with_artwork(
         encode_png(&load_wallpaper(&wallpaper, root)?, MAX_IMAGE)?
     };
     portable::commit_export(path, |file| {
-        file.write_all(&portable::MAGIC)?;
+        file.write_all(&MAGIC)?;
         file.write_all(&(json.len() as u32).to_le_bytes())?;
         file.write_all(&json)?;
         portable::write(file, &png, &artwork)
@@ -151,16 +124,15 @@ pub struct Package {
 }
 
 pub fn import(path: &Path) -> io::Result<Package> {
-    local_theme_path(path, "vktheme")?;
+    local_theme_path(path)?;
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid("主题必须是普通本地文件"));
     }
     let mut file = File::open(path)?;
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
-    let v2 = magic == portable::MAGIC;
-    if magic != MAGIC && !v2 {
-        return Err(invalid("不支持这个主题包格式或版本"));
+    if magic != MAGIC {
+        return Err(invalid("不支持这个主题包格式"));
     }
     let mut layout_size = [0; 4];
     file.read_exact(&mut layout_size)?;
@@ -173,17 +145,7 @@ pub fn import(path: &Path) -> io::Result<Package> {
     let mut theme: Preset = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     verify_portable(&theme)?;
     strip_local_bindings(&mut theme);
-    let (mut png, artwork) = if v2 {
-        portable::strip_hardware(&mut theme);
-        portable::read(file, &theme)?
-    } else {
-        let mut png = Vec::new();
-        file.take((MAX_IMAGE + 1) as u64).read_to_end(&mut png)?;
-        if png.len() > MAX_IMAGE {
-            return Err(invalid("主题背景超过 32 MiB"));
-        }
-        (png, Vec::new())
-    };
+    let (mut png, artwork) = portable::read(file, &theme)?;
     if !png.is_empty() {
         if theme.visual.is_none() {
             return Err(invalid("主题包带有背景，但缺少视觉配置"));
@@ -191,9 +153,7 @@ pub fn import(path: &Path) -> io::Result<Package> {
         let mut reader = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
         reader.limits(wallpaper_limits());
         let pixels = reader.decode().map_err(io::Error::other)?;
-        if v2 {
-            png = encode_png(&pixels, MAX_IMAGE)?;
-        }
+        png = encode_png(&pixels, MAX_IMAGE)?;
     }
     Ok(Package {
         theme,
@@ -203,7 +163,7 @@ pub fn import(path: &Path) -> io::Result<Package> {
 }
 
 /// Prepare every local filename and validate collisions before the caller
-/// commits any writes. The V1 wallpaper keeps its original filename scheme.
+/// commits any writes.
 impl Package {
     pub fn prepare(self, root: &Path) -> io::Result<(Preset, Option<Asset>)> {
         let Self {
@@ -211,7 +171,7 @@ impl Package {
             png,
             artwork,
         } = self;
-        let workspace = !artwork.is_empty();
+        let has_artwork = !artwork.is_empty();
         let mut assets = Asset::default();
         if !png.is_empty() {
             preset
@@ -219,7 +179,7 @@ impl Package {
                 .as_mut()
                 .expect("visual validated during import")
                 .background
-                .path = assets.plan_file(root, "", "png", png, workspace)?;
+                .path = assets.plan_file(root, "", "png", png, has_artwork)?;
         }
         for asset in artwork {
             let image = preset.cards[asset.card]
@@ -247,23 +207,6 @@ impl Package {
     }
 }
 
-fn write_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    let result = write(&mut file).and_then(|()| file.sync_all());
-    drop(file);
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,18 +226,10 @@ mod tests {
         original.background.wallpaper_fit = WallpaperFit::Contain;
         original.background.dim = 0;
         let preset = Preset::capture("Wall".into(), &original);
-        let portable_json = root.join("layout.json");
-        crate::theme_file::export(&portable_json, preset.clone()).unwrap();
-        let shared = crate::theme_file::import(&portable_json)
-            .unwrap()
-            .visual
-            .unwrap();
-        assert!(shared.background.path.is_empty());
-        assert_eq!(shared.background.wallpaper_fit, WallpaperFit::Contain);
-        export(&path, &root, preset.clone()).unwrap();
+        export(&path, &root, preset.clone(), &[], &[]).unwrap();
         let raw = fs::read(&path).unwrap();
         assert!(!raw.windows(19).any(|v| v == b"private-source-name"));
-        assert!(export(&path, &root, preset.clone()).is_err());
+        assert!(export(&path, &root, preset, &[], &[]).is_err());
         assert_eq!(fs::read(&path).unwrap(), raw);
 
         fs::remove_file(source).unwrap();
@@ -311,6 +246,25 @@ mod tests {
                 .into_rgba8(),
             img
         );
+        // Reusing an identical standalone wallpaper must never make it
+        // part of cancellation cleanup. Windows keeps the existing handle
+        // stable through save/accept, like any other shared asset.
+        let (same, reuse) = import(&path).unwrap().prepare(&root).unwrap();
+        assert_eq!(same, restored);
+        #[cfg(windows)]
+        {
+            let held = reuse.unwrap().save().unwrap();
+            assert!(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&background)
+                    .is_err()
+            );
+            drop(held);
+        }
+        #[cfg(not(windows))]
+        assert!(reuse.is_none());
+        assert!(background.is_file());
         let mut restored_cfg = Config::default();
         restored.apply(&mut restored_cfg);
         assert_eq!(restored_cfg.cards, original.cards);
@@ -323,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_v1_themes_keep_legacy_default_and_round_trip_the_builtin_key() {
+    fn portable_layout_roundtrips_the_default_and_selected_builtin_key() {
         use crate::{
             config::{Card, InstrumentShape, Metric},
             icons::Icon,
@@ -341,7 +295,7 @@ mod tests {
                 .any(|w| w == b"center_glyph")
         };
         for (name, glyph) in [
-            ("legacy", None),
+            ("default", None),
             ("builtin", Some(Icon::Pump)),
             ("reset", None),
         ] {
@@ -351,24 +305,20 @@ mod tests {
             let toml = config.to_toml().unwrap();
             assert_eq!(has_glyph(toml.as_bytes()), glyph.is_some());
             assert_eq!(toml::from_str::<Config>(&toml).unwrap(), config);
-            let json = root.join(format!("{name}.json"));
             let package = root.join(format!("{name}.vktheme"));
-            crate::theme_file::export(&json, preset.clone()).unwrap();
-            export_with_components(&package, &root, preset.clone(), &[]).unwrap();
-            assert_eq!(has_glyph(&fs::read(&json).unwrap()), glyph.is_some());
+            export(&package, &root, preset.clone(), &[], &[]).unwrap();
             let bytes = fs::read(&package).unwrap();
             assert_eq!(&bytes[..MAGIC.len()], MAGIC.as_slice());
             assert_eq!(has_glyph(&bytes), glyph.is_some());
             let (restored, attachment) = import(&package).unwrap().prepare(&root).unwrap();
             assert!(attachment.is_none());
             assert_eq!(restored, preset);
-            assert_eq!(crate::theme_file::import(&json).unwrap(), preset);
         }
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn v2_selected_picture_and_builtin_gauge_icon_restore_together() {
+    fn selected_picture_and_builtin_gauge_icon_restore_together() {
         use crate::{
             WIDTH,
             config::{Card, CardPlacement, Effect, InstrumentShape, Metric},
@@ -417,9 +367,9 @@ mod tests {
             config.cards[0].instrument.as_mut().unwrap().center_glyph = glyph;
             let package = root.join(format!("{name}.vktheme"));
             let theme = Preset::capture(name.into(), &config);
-            export_with_components(&package, &sender, theme, &[1]).unwrap();
+            export(&package, &sender, theme, &[1], &[]).unwrap();
             let bytes = fs::read(package).unwrap();
-            assert!(bytes.starts_with(&portable::MAGIC));
+            assert!(bytes.starts_with(&MAGIC));
             assert_eq!(
                 bytes
                     .windows(b"center_glyph".len())
@@ -453,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_json_and_vktheme_never_activate_existing_local_json_keys() {
+    fn shared_themes_never_activate_existing_local_json_keys() {
         use crate::{
             config::{Card, Config, Metric},
             monitor::{Reading, template},
@@ -480,44 +430,31 @@ mod tests {
             "私有 89321 CPU 6%"
         );
 
-        let json = root.join("theme.json");
         let package = root.join("theme.vktheme");
-        crate::theme_file::export(&json, original.clone()).unwrap();
-        export(&package, &root, original.clone()).unwrap();
-        for path in [&json, &package] {
-            let raw = fs::read(path).unwrap();
-            assert!(
-                !raw.windows(b"ext.temperature".len())
-                    .any(|slice| slice == b"ext.temperature")
-            );
-            assert!(!raw.windows(b"89321".len()).any(|slice| slice == b"89321"));
-        }
-        // A handcrafted shared file may contain the old token, even though our
-        // exports strip it. Both importers remove it without losing other text.
-        fs::write(
-            &json,
-            serde_json::to_vec(&serde_json::json!({"version":1,"theme":original})).unwrap(),
-        )
-        .unwrap();
+        export(&package, &root, original.clone(), &[], &[]).unwrap();
+        let raw = fs::read(&package).unwrap();
+        assert!(
+            !raw.windows(b"ext.temperature".len())
+                .any(|slice| slice == b"ext.temperature")
+        );
+        assert!(!raw.windows(5).any(|slice| slice == b"89321"));
+        // A handcrafted layout can contain a token even though export strips it.
         let layout = serde_json::to_vec(&original).unwrap();
         let mut bytes = Vec::from(MAGIC);
         bytes.extend_from_slice(&(layout.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&layout);
+        bytes.extend_from_slice(&[0; 5]); // empty wallpaper and no artwork
         fs::write(&package, bytes).unwrap();
-        for from_shared in [
-            crate::theme_file::import(&json).unwrap(),
-            import(&package).unwrap().prepare(&root).unwrap().0,
-        ] {
-            assert_eq!(
-                template::expand(&from_shared.cards[0].text_template, &read),
-                "私有 -- CPU 6%"
-            );
-            assert!(
-                template::local_json_keys(&from_shared.cards[0].text_template)
-                    .next()
-                    .is_none()
-            );
-        }
+        let from_shared = import(&package).unwrap().prepare(&root).unwrap().0;
+        assert_eq!(
+            template::expand(&from_shared.cards[0].text_template, &read),
+            "私有 -- CPU 6%"
+        );
+        assert!(
+            template::local_json_keys(&from_shared.cards[0].text_template)
+                .next()
+                .is_none()
+        );
         assert_eq!(
             original.cards[0].text_template,
             local.cards[0].text_template
@@ -551,6 +488,47 @@ mod tests {
     }
 
     #[test]
+    fn bare_layout_uses_the_full_envelope_and_rejects_retired_or_damaged_files() {
+        let root = std::env::temp_dir().join(random_id().unwrap());
+        fs::create_dir(&root).unwrap();
+        let path = root.join("layout.VKTHEME");
+        let json = root.join("theme.json");
+        let mut theme = Preset::midnight_aurora();
+        let gradient = Some(crate::config::BackgroundGradient::Linear {
+            colors: [[1, 20, 48], [42, 67, 81]],
+            start: [0, 500],
+            end: [1000, 500],
+        });
+        theme.visual.as_mut().unwrap().background.gradient = gradient;
+        assert!(export(&json, &root, theme.clone(), &[], &[]).is_err());
+        assert!(!json.exists());
+        assert!(local_theme_path(Path::new("//remote/share/theme.vktheme")).is_err());
+        export(&path, &root, theme.clone(), &[], &[]).unwrap();
+        let (restored, assets) = import(&path).unwrap().prepare(&root).unwrap();
+        assert_eq!(restored, theme);
+        assert!(assets.is_none());
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], &MAGIC);
+        let end = 12 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[end..], &[0; 5]);
+        let retired = [b"VKTHEME1".as_slice(), &bytes[8..end]].concat();
+        let old_json = serde_json::to_vec(&serde_json::json!({"version":1,"theme":theme})).unwrap();
+        fs::write(&json, &old_json).unwrap();
+        assert!(import(&json).is_err());
+        for bad in [
+            retired,
+            old_json,
+            bytes[..end + 4].to_vec(),
+            [bytes.as_slice(), &[1]].concat(),
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(import(&path).is_err());
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn malformed_packages_do_not_extract_any_file() {
         let root = std::env::temp_dir().join(format!("vk-package-{}", random_id().unwrap()));
         fs::create_dir(&root).unwrap();
@@ -562,7 +540,9 @@ mod tests {
                 MAGIC.as_slice(),
                 &(json.len() as u32).to_le_bytes(),
                 &json,
+                &(suffix.len() as u32).to_le_bytes(),
                 suffix,
+                &[0],
             ]
             .concat()
         };

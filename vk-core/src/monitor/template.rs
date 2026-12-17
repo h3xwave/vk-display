@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn tabular_option_roundtrips_in_config_and_v1_theme() {
+    fn tabular_option_roundtrips_in_config_and_theme() {
         let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
         std::fs::create_dir(&root).unwrap();
         let mut c = Config {
@@ -342,7 +342,7 @@ mod tests {
             assert_eq!(toml::from_str::<Config>(&c.to_toml().unwrap()).unwrap(), c);
             let source = Preset::capture("Numeric".into(), &c);
             let package = root.join(format!("{enabled}.vktheme"));
-            crate::theme_package::export(&package, &root, source).unwrap();
+            crate::theme_package::export(&package, &root, source, &[], &[]).unwrap();
             let (decoded, assets) = crate::theme_package::import(&package)
                 .unwrap()
                 .prepare(&root)
@@ -375,8 +375,14 @@ mod tests {
         let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
         std::fs::create_dir(&root).unwrap();
         let path = root.join("WithUnits.vktheme");
-        crate::theme_package::export(&path, &root, Preset::capture("With units".into(), &config))
-            .unwrap();
+        crate::theme_package::export(
+            &path,
+            &root,
+            Preset::capture("With units".into(), &config),
+            &[],
+            &[],
+        )
+        .unwrap();
         let (preset, assets) = crate::theme_package::import(&path)
             .unwrap()
             .prepare(&root)
@@ -669,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_gpu_max_temp_round_trips_existing_config_and_theme_formats() {
+    fn cpu_gpu_max_temp_round_trips_config_and_theme() {
         let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
         std::fs::create_dir(&root).unwrap();
         let token = "较高 #{cpu_gpu_max_temp} °C";
@@ -686,23 +692,19 @@ mod tests {
         assert_eq!(toml.matches("cpu_gpu_max_temp").count(), 1);
         assert_eq!(toml::from_str::<Config>(&toml).unwrap(), cfg);
 
-        let legacy = root.join("local-theme.json");
         let package = root.join("local-theme.vktheme");
         let preset = Preset::capture("较高显示温度".into(), &cfg);
-        crate::theme_file::export(&legacy, preset.clone()).unwrap();
-        crate::theme_package::export(&package, &root, preset).unwrap();
+        crate::theme_package::export(&package, &root, preset, &[], &[]).unwrap();
         let (packed, asset) = crate::theme_package::import(&package)
             .unwrap()
             .prepare(&root)
             .unwrap();
         assert!(asset.is_none());
-        for preset in [crate::theme_file::import(&legacy).unwrap(), packed] {
-            assert_eq!(preset.cards[0], card);
-            assert_eq!(
-                expand_card(&preset.cards[0], &Reading::default()),
-                "较高 -- °C"
-            );
-        }
+        assert_eq!(packed.cards[0], card);
+        assert_eq!(
+            expand_card(&packed.cards[0], &Reading::default()),
+            "较高 -- °C"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -783,27 +785,23 @@ mod tests {
             cfg
         );
         let preset = Preset::capture("估算功耗".into(), &cfg);
-        let json = root.join("power.json");
         let package = root.join("power.vktheme");
-        crate::theme_file::export(&json, preset.clone()).unwrap();
-        crate::theme_package::export(&package, &root, preset).unwrap();
+        crate::theme_package::export(&package, &root, preset, &[], &[]).unwrap();
         let (packaged, asset) = crate::theme_package::import(&package)
             .unwrap()
             .prepare(&root)
             .unwrap();
         assert!(asset.is_none());
-        for restored in [crate::theme_file::import(&json).unwrap(), packaged] {
-            assert_eq!(restored.cards[0].text_template, text);
-            let r = Reading {
-                cpu_watts: Some(60),
-                gpu_watts: Some(84),
-                ..Reading::default()
-            };
-            assert_eq!(
-                expand(&restored.cards[0].text_template, &r),
-                "CPU + GPU 144 W"
-            );
-        }
+        assert_eq!(packaged.cards[0].text_template, text);
+        let r = Reading {
+            cpu_watts: Some(60),
+            gpu_watts: Some(84),
+            ..Reading::default()
+        };
+        assert_eq!(
+            expand(&packaged.cards[0].text_template, &r),
+            "CPU + GPU 144 W"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -933,12 +931,8 @@ mod tests {
         non_text.cards[0].text_template.clear();
         assert!(non_text.validate().is_err());
         cfg.presets.pop();
-        let json = root.join("sum.json");
         let package = root.join("sum.vktheme");
-        crate::theme_file::export(&json, preset.clone()).unwrap();
-        crate::theme_package::export(&package, &root, preset).unwrap();
-        let bytes = std::fs::read(&package).unwrap();
-        assert!(bytes.starts_with(b"VKTHEME1"));
+        crate::theme_package::export(&package, &root, preset, &[], &[]).unwrap();
         let (from_theme, assets) = crate::theme_package::import(&package)
             .unwrap()
             .prepare(&root)
@@ -950,10 +944,8 @@ mod tests {
             local_json: [("local".into(), "480".into())].into(),
             ..Reading::default()
         };
-        for restored in [crate::theme_file::import(&json).unwrap(), from_theme] {
-            assert_eq!(restored.cards[0].text_sum, Some(TextSum::NetworkTraffic));
-            assert_eq!(expand_card(&restored.cards[0], &r), "网络 3.0 / --");
-        }
+        assert_eq!(from_theme.cards[0].text_sum, Some(TextSum::NetworkTraffic));
+        assert_eq!(expand_card(&from_theme.cards[0], &r), "网络 3.0 / --");
         cfg.cards[0].text_sum = None;
         assert_eq!(cfg.to_toml().unwrap(), old);
         assert!(
@@ -1077,38 +1069,31 @@ mod tests {
     }
 
     #[test]
-    fn legacy_json_and_vktheme_without_either_card_kind_still_import() {
+    fn shared_layout_drops_local_disk_choice_even_without_artwork() {
         let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
         std::fs::create_dir(&root).unwrap();
-        let legacy = br#"{"name":"Legacy layout","cards":[{"metric":"disk","disk_letter":"D"}]}"#;
-        let json = root.join("legacy.json");
-        std::fs::write(
-            &json,
-            [br#"{"version":1,"theme":"#.as_slice(), legacy, b"}"].concat(),
-        )
-        .unwrap();
-        let theme = root.join("legacy.vktheme");
+        let layout = br#"{"name":"Layout","cards":[{"metric":"disk","disk_letter":"D"}]}"#;
+        let theme = root.join("plain.vktheme");
         std::fs::write(
             &theme,
             [
-                b"VKTHEME1".as_slice(),
-                &(legacy.len() as u32).to_le_bytes(),
-                legacy,
+                b"VKTHEME2".as_slice(),
+                &(layout.len() as u32).to_le_bytes(),
+                layout,
+                &[0; 5],
             ]
             .concat(),
         )
         .unwrap();
-        let from_json = crate::theme_file::import(&json).unwrap();
-        let (from_theme, asset) = crate::theme_package::import(&theme)
+        let (restored, asset) = crate::theme_package::import(&theme)
             .unwrap()
             .prepare(&root)
             .unwrap();
-        assert_eq!(from_theme, from_json);
         assert!(asset.is_none());
-        assert!(from_json.visual.is_none());
-        let card = &from_json.cards[0];
+        assert!(restored.visual.is_none());
+        let card = &restored.cards[0];
         assert_eq!(card.metric, Metric::Disk);
-        assert_eq!(card.disk_letter, Some('D'));
+        assert!(card.disk_letter.is_none());
         assert!(card.image.is_none() && card.text_template.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }

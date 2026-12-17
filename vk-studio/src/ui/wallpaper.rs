@@ -454,24 +454,22 @@ mod tests {
         // Exercise the Studio file worker used by the actual export menu,
         // without opening the platform's destination picker.
         fs::create_dir(&dir).unwrap();
-        for extension in ["json", "vktheme"] {
-            let path = dir.join(format!("legacy-compatible.{extension}"));
-            let preset = Preset::capture("兼容主题".into(), &app.draft);
-            app.start_theme_file(
-                Action::Export(path.clone(), Box::new(preset), Default::default()),
-                &ctx,
-            );
-            let start = Instant::now();
-            while app.theme_io.busy() {
-                assert!(start.elapsed() < TIMEOUT);
-                draw(&mut app, vec![]);
-                thread::yield_now();
-            }
-            assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
-            let bytes = fs::read(path).unwrap();
-            let field = b"wallpaper_fit";
-            assert!(!bytes.windows(field.len()).any(|w| w == field));
+        let path = dir.join("wallpaper.vktheme");
+        let preset = Preset::capture("壁纸构图".into(), &app.draft);
+        app.start_theme_file(
+            Action::Export(path.clone(), Box::new(preset), Default::default()),
+            &ctx,
+        );
+        let start = Instant::now();
+        while app.theme_io.busy() {
+            assert!(start.elapsed() < TIMEOUT);
+            draw(&mut app, vec![]);
+            thread::yield_now();
         }
+        assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+        let bytes = fs::read(path).unwrap();
+        let field = b"wallpaper_fit";
+        assert!(!bytes.windows(field.len()).any(|w| w == field));
         fs::remove_dir_all(dir).unwrap();
     }
 

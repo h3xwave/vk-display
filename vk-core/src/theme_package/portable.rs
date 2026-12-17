@@ -1,4 +1,4 @@
-//! Bounded V2 data beyond the ordinary portable layout. Asset records identify
+//! Bounded wallpaper and component payloads. Asset records identify
 //! a card by its ordinal and kind; no filename is accepted from the package.
 use super::{MAX_IMAGE, encode_png, invalid};
 use crate::{
@@ -13,7 +13,6 @@ use std::{
     path::Path,
 };
 
-pub(super) const MAGIC: [u8; 8] = *b"VKTHEME2";
 const MAX_CARDS: usize = 9;
 const MAX_ARTWORK: usize = MAX_CARDS * 2;
 const TEMPERATURE_BACKUP: u8 = 0x80;
@@ -92,25 +91,14 @@ impl Artwork {
     }
 }
 
-/// The portable layout omits host-specific hardware selectors beyond V1.
-pub(super) fn strip_hardware(theme: &mut Preset) {
-    for card in &mut theme.cards {
-        card.disk_letter = None;
-        if let Some(instrument) = &mut card.instrument {
-            instrument.fan_id = None;
-            instrument.fan_role = None;
-        }
-    }
-}
-
 pub(super) fn collect(
     root: &Path,
     theme: &Preset,
     primary: &[usize],
     backups: &[usize],
 ) -> io::Result<Vec<Artwork>> {
-    if !(1..=MAX_CARDS).contains(&primary.len()) || backups.len() > primary.len() {
-        return Err(invalid("请选择 1 至 9 个主图；打包备用图还需选中对应主图"));
+    if primary.len() > MAX_CARDS || backups.len() > primary.len() {
+        return Err(invalid("最多选择 9 个主图；打包备用图还需选中对应主图"));
     }
     let mut files = Vec::with_capacity(primary.len() + backups.len());
     let mut seen_main = [false; MAX_CARDS];
@@ -194,7 +182,7 @@ fn ordinary_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Publish a synced V2 package without overwriting the destination.
+/// Publish a synced package without overwriting the destination.
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) fn commit_export(
     path: &Path,
@@ -292,7 +280,7 @@ pub(super) fn read(mut file: File, theme: &Preset) -> io::Result<(Vec<u8>, Vec<A
     let wallpaper = read_part(&mut file, MAX_IMAGE)?;
     let mut count = [0];
     file.read_exact(&mut count)?;
-    if !(1..=MAX_ARTWORK).contains(&usize::from(count[0])) {
+    if usize::from(count[0]) > MAX_ARTWORK {
         return Err(invalid("主题素材数量无效"));
     }
     let mut artwork = Vec::with_capacity(usize::from(count[0]));

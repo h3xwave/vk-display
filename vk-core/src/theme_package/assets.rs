@@ -1,10 +1,18 @@
 //! Validated assets are installed only after the UI has approved the full draft.
-use super::{invalid, write_new};
+use super::invalid;
+#[cfg(windows)]
+use crate::local_file::{AnchoredFile as Destination, StagedFile as SavedPart};
+#[cfg(not(windows))]
+use std::{fs, path::PathBuf};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
+#[cfg(not(windows))]
+type Destination = PathBuf;
+#[cfg(not(windows))]
+type SavedPart = PathBuf;
 
 #[derive(Default)]
 pub struct Asset(Vec<Part>);
@@ -23,67 +31,25 @@ enum Plan {
 
 #[cfg(windows)]
 struct HeldFile {
-    _parent: crate::local_file::AnchoredFile,
+    _parent: Destination,
     _file: File,
 }
 
-enum Destination {
-    Ordinary(PathBuf),
-    #[cfg(windows)]
-    Workspace(crate::local_file::AnchoredFile),
-    #[cfg(not(windows))]
-    Workspace(PathBuf),
-}
-
-impl Destination {
-    fn new(path: PathBuf, workspace: bool) -> io::Result<Self> {
-        #[cfg(windows)]
-        if workspace {
-            return crate::local_file::AnchoredFile::attach(&std::path::absolute(path)?)
-                .map(Self::Workspace);
-        }
-        #[cfg(not(windows))]
-        if workspace {
-            return Ok(Self::Workspace(path));
-        }
-        Ok(Self::Ordinary(path))
+#[cfg(not(windows))]
+fn stage_new(path: PathBuf, data: &[u8]) -> io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let result = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&path);
+        return Err(error);
     }
-
-    fn read(&self) -> io::Result<File> {
-        match self {
-            Self::Ordinary(path) => {
-                if !fs::symlink_metadata(path)?.is_file() {
-                    return Err(invalid("同名本地主题素材不是普通文件，未覆盖"));
-                }
-                File::open(path)
-            }
-            #[cfg(windows)]
-            Self::Workspace(path) => path.read_stable(),
-            #[cfg(not(windows))]
-            Self::Workspace(path) => fs::symlink_metadata(path).and_then(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "Linux 模拟不复用同名 V2 素材，请使用干净的配置目录",
-                ))
-            }),
-        }
-    }
-
-    fn save(self, data: &[u8]) -> io::Result<SavedPart> {
-        let ordinary = |path: PathBuf| {
-            write_new(&path, |file| file.write_all(data))?;
-            Ok(SavedPart::Ordinary(path))
-        };
-        match self {
-            Self::Ordinary(path) => ordinary(path),
-            #[cfg(not(windows))]
-            Self::Workspace(path) => ordinary(path),
-            #[cfg(windows)]
-            Self::Workspace(path) => path
-                .stage_new(|file| file.write_all(data))
-                .map(SavedPart::Workspace),
-        }
-    }
+    Ok(path)
 }
 
 impl Asset {
@@ -93,7 +59,7 @@ impl Asset {
         prefix: &str,
         extension: &str,
         bytes: Vec<u8>,
-        workspace: bool,
+        _has_artwork: bool,
     ) -> io::Result<String> {
         // A fingerprint only chooses a name: equality, not the hash, decides
         // whether an existing asset may be shared by more than one layout.
@@ -109,8 +75,27 @@ impl Asset {
                 Err(clash())
             };
         }
-        let destination = Destination::new(root.join(&name), workspace)?;
-        match destination.read() {
+        let destination = root.join(&name);
+        #[cfg(windows)]
+        let destination = Destination::attach(&std::path::absolute(destination)?)?;
+        #[cfg(windows)]
+        let existing = destination.read_stable();
+        #[cfg(not(windows))]
+        let existing = fs::symlink_metadata(&destination).and_then(|meta| {
+            // The simulator cannot hold a multi-file import stable. Only
+            // reuse an identical standalone wallpaper, as one regular file.
+            if _has_artwork {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Linux 模拟不复用带组件的同名素材，请使用干净的配置目录",
+                ));
+            }
+            if !meta.is_file() {
+                return Err(invalid("同名本地主题素材不是普通文件，未覆盖"));
+            }
+            File::open(&destination)
+        });
+        match existing {
             Ok(mut file) => {
                 let meta = file.metadata()?;
                 if !meta.is_file() || meta.len() != bytes.len() as u64 {
@@ -124,16 +109,14 @@ impl Asset {
                     return Err(clash());
                 }
                 #[cfg(windows)]
-                if let Destination::Workspace(parent) = destination {
-                    self.0.push(Part {
-                        name: name.clone(),
-                        plan: Plan::Reuse(HeldFile {
-                            _parent: parent,
-                            _file: file,
-                        }),
-                        bytes,
-                    });
-                }
+                self.0.push(Part {
+                    name: name.clone(),
+                    plan: Plan::Reuse(HeldFile {
+                        _parent: destination,
+                        _file: file,
+                    }),
+                    bytes,
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.0.push(Part {
                 name: name.clone(),
@@ -157,19 +140,20 @@ impl Asset {
         };
         for part in self.0 {
             match part.plan {
-                Plan::Write(destination) => batch.created.push(destination.save(&part.bytes)?),
+                #[cfg(windows)]
+                Plan::Write(destination) => batch
+                    .created
+                    .push(destination.stage_new(|file| file.write_all(&part.bytes))?),
+                #[cfg(not(windows))]
+                Plan::Write(destination) => {
+                    batch.created.push(stage_new(destination, &part.bytes)?)
+                }
                 #[cfg(windows)]
                 Plan::Reuse(file) => batch.reused.push(file),
             }
         }
         Ok(batch)
     }
-}
-
-enum SavedPart {
-    Ordinary(PathBuf),
-    #[cfg(windows)]
-    Workspace(crate::local_file::StagedFile),
 }
 
 /// Newly created files are owned by this transaction until the entire preset
@@ -184,25 +168,20 @@ pub struct SavedAsset {
 impl SavedAsset {
     pub fn keep(mut self) {
         #[cfg(windows)]
-        for part in self.created.drain(..) {
-            if let SavedPart::Workspace(file) = part {
-                file.keep();
-            }
+        for file in self.created.drain(..) {
+            file.keep();
         }
+        #[cfg(not(windows))]
         self.created.clear();
     }
 }
 
+// Windows StagedFile already rolls back by its owned handle.
+#[cfg(not(windows))]
 impl Drop for SavedAsset {
     fn drop(&mut self) {
-        for part in &self.created {
-            match part {
-                SavedPart::Ordinary(path) => {
-                    let _ = fs::remove_file(path);
-                }
-                #[cfg(windows)]
-                SavedPart::Workspace(_) => {} // The owned native handle rolls back on drop.
-            }
+        for path in &self.created {
+            let _ = fs::remove_file(path);
         }
     }
 }
