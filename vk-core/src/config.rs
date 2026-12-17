@@ -323,16 +323,72 @@ impl Default for LoadWarning {
     }
 }
 
-/// An opt-in sum of two related, same-unit values in a text card.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TemperatureInput {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+impl TemperatureInput {
+    pub const ALL: [Self; 2] = [Self::Cpu, Self::Gpu];
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Cpu => Self::Gpu,
+            Self::Gpu => Self::Cpu,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU 温度",
+            Self::Gpu => "GPU 温度",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TemperaturePairOperation {
+    #[default]
+    Difference,
+    Lower,
+}
+
+impl TemperaturePairOperation {
+    pub const ALL: [Self; 2] = [Self::Difference, Self::Lower];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Difference => "第一路减第二路",
+            Self::Lower => "取较低值",
+        }
+    }
+}
+
+/// The second input is always the other displayed temperature. Neither
+/// duplicate inputs, dissimilar units, nor external bindings are representable.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TemperaturePair {
+    pub first: TemperatureInput,
+    pub operation: TemperaturePairOperation,
+}
+
+/// An opt-in combination of two related, same-unit values in a text card.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TextSum {
     CpuGpuPower,
     NetworkTraffic,
     DiskThroughput,
+    Temperature(TemperaturePair),
 }
 
 impl TextSum {
+    /// Fixed sum presets; the configurable temperature mode is added separately.
     pub const ALL: [Self; 3] = [
         Self::CpuGpuPower,
         Self::NetworkTraffic,
@@ -344,6 +400,7 @@ impl TextSum {
             Self::CpuGpuPower => "CPU + GPU 功耗估算 (W)",
             Self::NetworkTraffic => "网络上传 + 下载 (KiB/s)",
             Self::DiskThroughput => "全机磁盘读 + 写 (KiB/s)",
+            Self::Temperature(_) => "自选 CPU / GPU 温度 (°C)",
         }
     }
 
@@ -351,6 +408,7 @@ impl TextSum {
         match self {
             Self::CpuGpuPower => "W",
             Self::NetworkTraffic | Self::DiskThroughput => "KiB/s",
+            Self::Temperature(_) => "°C",
         }
     }
 }
