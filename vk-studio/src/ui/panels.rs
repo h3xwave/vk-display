@@ -1,4 +1,6 @@
 use super::*;
+
+pub(super) mod orientation_reference;
 use vk_core::config::{CardStyle, FanField, InstrumentShape};
 
 impl App {
@@ -999,6 +1001,7 @@ impl App {
         });
         ui.add_space(8.);
         self.connection_guide.entry(ui, paint);
+        orientation_reference::show(ui);
         ui.add_space(14.);
     }
     pub(super) fn global_status(&mut self, ui: &mut egui::Ui, paint: Paint) {

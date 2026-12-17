@@ -2414,6 +2414,9 @@ impl App {
     }
 
     fn schedule_workspace(&mut self, ctx: &egui::Context) {
+        if self.view != View::Device || self.monitor {
+            panels::orientation_reference::leave(ctx);
+        }
         if self.local_banner_blocked(ctx).is_some() {
             self.local_banner.hide();
         }
