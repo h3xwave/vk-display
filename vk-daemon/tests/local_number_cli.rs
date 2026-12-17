@@ -1,6 +1,7 @@
-//! Ordinary process-to-process smoke on the project's Windows named-pipe route.
+//! Ordinary CLI process tests and Windows named-pipe software-output smoke.
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -116,6 +117,46 @@ fn push(path: &Path, value: &str) -> Output {
         .unwrap()
 }
 
+fn push_pair_stdin(path: &Path, json: &[u8]) -> Output {
+    let mut child = Command::new(DAEMON)
+        .args(["ctl", "--config"])
+        .arg(path)
+        .args(["push-pair", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Drop the write end after this single input so only this JSON reaches stdin.
+    child.stdin.take().unwrap().write_all(json).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn local_number_pair_stdin_cli_checks_one_json_before_trying_local_control() {
+    let absent = std::env::temp_dir()
+        .join(random_id().unwrap())
+        .join("missing.toml");
+    let rejected = push_pair_stdin(&absent, br#"{"a":0,"b":"private test fixture"}"#);
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&rejected.stderr).trim(),
+        "vk-daemon: expected one JSON object with numeric a and b"
+    );
+    let over_limit = push_pair_stdin(&absent, &[b' '; 1025]);
+    assert!(!over_limit.status.success() && over_limit.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&over_limit.stderr).trim(),
+        "vk-daemon: push-pair stdin JSON exceeds 1024 bytes"
+    );
+
+    let no_daemon = push_pair_stdin(&absent, br#"{"a":0,"b":892.375}"#);
+    assert!(!no_daemon.status.success() && no_daemon.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&no_daemon.stderr);
+    assert!(!diagnostic.is_empty());
+    assert!(!diagnostic.contains("expected one JSON object") && !diagnostic.contains("892.375"));
+}
+
 #[test]
 #[cfg_attr(not(windows), ignore = "uses native Windows named-pipe simulation")]
 fn local_number_cli_uses_real_output_and_does_not_return_the_value() {
@@ -225,10 +266,14 @@ fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
     };
     assert!(first.number_pair_input.is_none());
     let denied = |reason: &str| {
-        let result = push_pair("0", "48152.375");
-        assert!(!result.status.success() && result.stdout.is_empty());
-        let error = String::from_utf8_lossy(&result.stderr);
-        assert!(error.contains(reason) && !error.contains("48152.375"));
+        for result in [
+            push_pair("0", "48152.375"),
+            push_pair_stdin(&path, br#"{"a":0,"b":48152.375}"#),
+        ] {
+            assert!(!result.status.success() && result.stdout.is_empty());
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains(reason) && !error.contains("48152.375"));
+        }
     };
     denied("local number input is disabled in Studio");
     let single_only = enable(&ep, first, true);
@@ -244,7 +289,22 @@ fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
     let visible = wait(|| pixels(&ep).filter(|p| *p != missing));
 
     assert!(!push_pair("1", "NaN").status.success());
+    let incomplete = push_pair_stdin(&path, br#"{"a":79.625}"#);
+    assert!(!incomplete.status.success() && incomplete.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&incomplete.stderr).contains("79.625"));
     assert_eq!(wait(|| pixels(&ep)), visible);
+
+    // The legacy spelling supplies an exact pixel reference for both fields.
+    assert!(push_pair("-13.625", "0").status.success());
+    let both = wait(|| pixels(&ep).filter(|p| *p != missing && *p != visible));
+    assert!(push_pair("0", "48152.375").status.success());
+    wait(|| pixels(&ep).filter(|p| *p == visible));
+    let structured = push_pair_stdin(&path, br#"{"b":0,"a":-13.625}"#);
+    assert!(structured.status.success());
+    let output = String::from_utf8(structured.stdout).unwrap();
+    let ack: Response = serde_json::from_str(&output).unwrap();
+    assert!(ack.ok && ack.state.is_none() && !output.contains("-13.625"));
+    assert_eq!(wait(|| pixels(&ep).filter(|p| *p != visible)), both);
     let private = ep.send(Request::State).unwrap().state.unwrap();
     assert!(private.reading.local_number_pair.is_none());
     assert_eq!(private.config.cards[0].text_template, "#{cli.a} / #{cli.b}");
@@ -256,7 +316,11 @@ fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
         .unwrap();
     assert!(status.status.success());
     let public = String::from_utf8(status.stdout).unwrap();
-    assert!(!public.contains("48152.375") && !public.contains("number_pair_input"));
+    assert!(
+        !public.contains("48152.375")
+            && !public.contains("-13.625")
+            && !public.contains("number_pair_input")
+    );
     let public: Response = serde_json::from_str(&public).unwrap();
     assert_eq!(
         public.state.unwrap().config.cards[0].text_template,

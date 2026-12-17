@@ -177,7 +177,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Some("push-pair") => {
-                    let values = ctl_number_pair(&mut args)?;
+                    let values = ctl_push_pair(&mut args, io::stdin())?;
                     let (status, generation) = ctl_number_target(&config)?;
                     match status.number_pair_input {
                         None => {
@@ -260,7 +260,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Err("actual USB test only supports Windows".into());
         }
         None | Some("--help") => println!(
-            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  ctl [--config PATH] push-number VALUE\n  ctl [--config PATH] push-pair A B\n  render PREVIEW.bmp FRAME.bin [90|270]\n  usb-preflight              Windows; read-only first-connection checks (JSON)\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
+            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  ctl [--config PATH] push-number VALUE\n  ctl [--config PATH] push-pair A B\n  ctl [--config PATH] push-pair --stdin\n  render PREVIEW.bmp FRAME.bin [90|270]\n  usb-preflight              Windows; read-only first-connection checks (JSON)\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
         ),
         _ => return Err("unknown invocation; use --help".into()),
     }
@@ -527,6 +527,36 @@ fn ctl_number(
     number.try_into()
 }
 
+const PAIR_STDIN_LIMIT: usize = 1024;
+
+fn ctl_push_pair(
+    args: &mut impl Iterator<Item = OsString>,
+    stdin: impl io::Read,
+) -> Result<vk_core::local_number::Pair, &'static str> {
+    use io::Read;
+
+    let mut args = args.peekable();
+    if args.next_if(|arg| arg == "--stdin").is_none() {
+        return ctl_number_pair(&mut args);
+    }
+    if args.next().is_some() {
+        return Err("usage: ctl push-pair --stdin");
+    }
+
+    // Only this explicit mode consumes stdin; stop after one byte over the limit.
+    let mut json = Vec::new();
+    stdin
+        .take(PAIR_STDIN_LIMIT as u64 + 1)
+        .read_to_end(&mut json)
+        .map_err(|_| "unable to read push-pair stdin")?;
+    if json.len() > PAIR_STDIN_LIMIT {
+        return Err("push-pair stdin JSON exceeds 1024 bytes");
+    }
+
+    // The same strict, bounded Pair as IPC; never echo serde's input-bearing errors.
+    serde_json::from_slice(&json).map_err(|_| "expected one JSON object with numeric a and b")
+}
+
 fn ctl_number_pair(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<vk_core::local_number::Pair, &'static str> {
@@ -563,6 +593,60 @@ fn ctl_local_number_pair_accepts_exactly_two_bounded_numbers() {
     ] {
         assert!(parse(invalid).is_err(), "{invalid:?}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ctl_local_number_pair_stdin_reuses_pair_rules_and_has_a_byte_limit() {
+    let parse = |body: &[u8]| ctl_push_pair(&mut [OsString::from("--stdin")].into_iter(), body);
+    let ordinary = br#"{"b":-3.14159,"a":0}"#;
+    let pair = parse(ordinary).unwrap();
+    assert_eq!(pair.a.to_string(), "0");
+    assert_eq!(pair.b.to_string(), "-3.142");
+    for bad in [
+        &b""[..],
+        br#"{"a":0}"#,
+        br#"{"a":0,"b":1,"extra":2}"#,
+        br#"{"a":0,"b":"private fixture"}"#,
+        br#"{"a":0,"a":1,"b":2}"#,
+        br#"{"a":0,"b":null}"#,
+        br#"{"a":0,"b":1000000001}"#,
+        br#"{"a":0,"b":1} {"a":2,"b":3}"#,
+        b"[0, 1]",
+    ] {
+        assert_eq!(
+            parse(bad),
+            Err("expected one JSON object with numeric a and b")
+        );
+    }
+
+    let mut padded = ordinary.to_vec();
+    padded.resize(PAIR_STDIN_LIMIT, b' ');
+    assert_eq!(parse(&padded), Ok(pair));
+    padded.push(b' ');
+    assert_eq!(
+        parse(&padded),
+        Err("push-pair stdin JSON exceeds 1024 bytes")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ctl_local_number_pair_reads_stdin_only_when_explicit_and_sanitizes_read_errors() {
+    struct Broken;
+    impl io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("private test input"))
+        }
+    }
+    let parse =
+        |args: &[&str]| ctl_push_pair(&mut args.iter().copied().map(OsString::from), Broken);
+    assert_eq!(parse(&["0", "2"]).unwrap().b.to_string(), "2");
+    assert_eq!(
+        parse(&["--stdin", "2"]),
+        Err("usage: ctl push-pair --stdin")
+    );
+    assert_eq!(parse(&["--stdin"]), Err("unable to read push-pair stdin"));
 }
 
 #[cfg(test)]
