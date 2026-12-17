@@ -424,6 +424,37 @@ impl App {
             });
     }
 
+    // The device page uses the same per-channel HWiNFO proof as alerts,
+    // without requiring an enabled alert or exposing the probe identity.
+    pub(super) fn show_temperature_sources(&self, ui: &mut egui::Ui, state: &State) {
+        if state.demo
+            || state.sample_stale
+            || !state.config.sensor.same_acquisition(&self.draft.sensor)
+        {
+            return;
+        }
+        let now = Instant::now();
+        for (channel, name, value) in [
+            (Cpu, "CPU 温度", state.reading.cpu_temp),
+            (Gpu, "GPU 温度", state.reading.gpu_temp),
+        ] {
+            let status = if value.is_none() {
+                "暂无读数"
+            } else {
+                match self
+                    .alerts
+                    .source_state(channel, state, &self.preferences.alerts, now)
+                {
+                    SourceState::Current => "HWiNFO · 已确认更新",
+                    SourceState::Expired => "HWiNFO · 更新证据已过期",
+                    SourceState::Waiting => "HWiNFO · 更新未确认",
+                    SourceState::Unverified => "来源和新鲜度未确认",
+                }
+            };
+            ui.small(format!("{name}：{status}"));
+        }
+    }
+
     pub(super) fn alert_controls(&mut self, ui: &mut egui::Ui, paint: Paint) {
         let state = self.state.as_ref().filter(|_| self.online);
         let reading = state.filter(|s| !s.demo).map(|s| &s.reading);
