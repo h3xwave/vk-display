@@ -67,6 +67,7 @@ use vk_core::{
 use vk_studio::daemon_supervision::StopReason;
 use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
 enum Job {
+    ConnectScreen(connection_guide::Task),
     DiagnosticContext(diagnostic_export::ContextRequest),
     Request(Request),
     DraftUpdate(Request),
@@ -75,6 +76,7 @@ enum Job {
     SwitchSoftwareMode(mode_selection::Plan),
 }
 enum Output {
+    ConnectionResult(connection_guide::Reply),
     DiagnosticContext(diagnostic_export::ContextReply),
     Status {
         requested: Instant,
@@ -475,6 +477,7 @@ impl App {
         let canvas_focus = self.placement_focus;
         while let Ok(r) = self.read.try_recv() {
             match r {
+                Output::ConnectionResult(reply) => self.finish_connection(reply),
                 Output::Sensors(v) => {
                     if v.offset == self.sensor_offset || v.total <= self.sensor_offset {
                         self.sensor_offset = v.offset;
@@ -614,6 +617,7 @@ impl App {
         self.apply_status_at(s, None);
     }
     fn apply_status_at(&mut self, s: State, poll: Option<(Instant, Instant)>) {
+        self.connection_guide.backend_seen();
         self.touch_preview
             .observe_source((!s.sample_stale).then_some(s.instance.as_str()));
         if self
@@ -2065,10 +2069,17 @@ impl App {
             egui::TopBottomPanel::top("preview-start")
                 .frame(paint.panel(paint.inspector, 11))
                 .show(ctx, |u| {
-                    u.label("预览只在软件窗口显示，不会写入 USB 设备。");
-                    if u.button("选择软件预览或样例演练…").clicked() {
-                        self.open_software_mode();
-                    }
+                    u.label("软件预览和演练不写入 USB。连接实体屏需先检查，再确认启动。");
+                    u.horizontal_wrapped(|u| {
+                        if u.button("选择软件预览或样例演练…").clicked() {
+                            self.open_software_mode();
+                        }
+                        if self.view != View::Device && u.button("连接实体副屏…").clicked()
+                        {
+                            self.view = View::Device;
+                            self.connection_guide.open();
+                        }
+                    });
                 });
         }
         if !self.inflight && (self.draft_conflicted() || self.draft_error.is_some()) {
@@ -2282,12 +2293,7 @@ impl App {
                 });
         }
         self.show_diagnostic_preview(ctx, paint);
-        self.connection_guide.show(
-            ctx,
-            paint,
-            self.view == View::Device,
-            self.state.as_ref().filter(|_| self.online),
-        );
+        self.show_connection_guide(ctx, paint);
         self.safe_canvas.show(ctx, paint, self.view == View::Device);
         let touch_reading = self
             .state
@@ -2528,6 +2534,13 @@ fn worker(
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if let Some(Job::ConnectScreen(task)) = job {
+            // This path also serves an offline Studio; no IPC endpoint is needed for
+            // the probe. Re-poll the profile after any outcome, including timeouts.
+            notify(Output::ConnectionResult(task.run(&path)));
+            status_at = Instant::now();
+            continue;
+        }
         if let Some(Job::SwitchSoftwareMode(plan)) = job {
             let result = mode_selection::transition(&path, plan, &mut software_child);
             if result.is_ok() {
@@ -2645,7 +2658,9 @@ fn worker(
             Some(Job::WakePreview) => {
                 frame_at = Instant::now();
             }
-            Some(Job::SwitchSoftwareMode(_)) => unreachable!("handled before opening an endpoint"),
+            Some(Job::SwitchSoftwareMode(_) | Job::ConnectScreen(_)) => {
+                unreachable!("handled before opening an endpoint")
+            }
             None => {}
         }
         if Instant::now() >= status_at {

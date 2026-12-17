@@ -47,13 +47,17 @@ impl Preview {
         let button = ui.button(OPEN);
         workspace::focus_ring(ui, &button, paint, 7);
         if button.clicked() {
-            *self = Self {
-                open: true,
-                flipped: config.display.flip,
-                pages: pages::Pages::from_config(config),
-                ..Self::default()
-            };
+            self.open(config);
         }
+    }
+
+    pub(super) fn open(&mut self, config: &Config) {
+        *self = Self {
+            open: true,
+            flipped: config.display.flip,
+            pages: pages::Pages::from_config(config),
+            ..Self::default()
+        };
     }
 
     pub(super) fn show(
