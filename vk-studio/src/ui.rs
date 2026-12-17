@@ -1779,6 +1779,18 @@ impl App {
             Appearance::System => ctx.system_theme() != Some(egui::Theme::Light),
         }
     }
+    fn draw_desktop_inspector(&mut self, ctx: &egui::Context, paint: Paint, width: f32) {
+        egui::SidePanel::right("studio-inspector")
+            .resizable(false)
+            .exact_width(width)
+            .frame(paint.panel(paint.inspector, 15))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("inspector_scroll", self.inspector))
+                    .show(ui, |ui| self.inspector_ui(ui, paint));
+            });
+    }
+
     fn draw_workspace(&mut self, ctx: &egui::Context) {
         if ctx.input(|input| input.viewport().close_requested()) {
             self.stop_demo_observation(StopReason::StudioExit);
@@ -2145,15 +2157,7 @@ impl App {
             self.release_placement_focus(ctx);
         }
         if self.view == View::Canvas && !compact && !self.clean {
-            egui::SidePanel::right("studio-inspector")
-                .resizable(false)
-                .exact_width(inspector)
-                .frame(paint.panel(paint.inspector, 15))
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("inspector_scroll", self.inspector))
-                        .show(ui, |ui| self.inspector_ui(ui, paint));
-                });
+            self.draw_desktop_inspector(ctx, paint, inspector);
         }
         // A wide window can still be too short for a fixed dock. Use the
         // actual central width and dock column count, reserving the controls,

@@ -227,7 +227,7 @@ impl App {
                 }
                 if let Some(rule) = &mut image.temperature_swap {
                     ui.horizontal_wrapped(|ui| {
-                        let temperature = rule.ram_threshold_percent.is_none();
+                        let temperature = rule.is_temperature();
                         for (sensor, label) in [
                             (TemperatureSensor::Cpu, "CPU 温度"),
                             (TemperatureSensor::Gpu, "GPU 温度"),
@@ -238,11 +238,33 @@ impl App {
                             {
                                 rule.sensor = sensor;
                                 rule.ram_threshold_percent = None;
+                                rule.load_threshold_percent = None;
                             }
                         }
-                        if ui.selectable_label(!temperature, "内存占用率").clicked() {
+                        for (sensor, label) in [
+                            (TemperatureSensor::Cpu, "CPU 负载"),
+                            (TemperatureSensor::Gpu, "GPU 负载"),
+                        ] {
+                            if ui
+                                .selectable_label(
+                                    rule.load_threshold_percent.is_some() && rule.sensor == sensor,
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                rule.sensor = sensor;
+                                rule.ram_threshold_percent = None;
+                                rule.load_threshold_percent
+                                    .get_or_insert(TemperatureSwap::DEFAULT_LOAD_THRESHOLD_PERCENT);
+                            }
+                        }
+                        if ui
+                            .selectable_label(rule.ram_threshold_percent.is_some(), "内存占用率")
+                            .clicked()
+                        {
                             rule.ram_threshold_percent
                                 .get_or_insert(TemperatureSwap::DEFAULT_RAM_THRESHOLD_PERCENT);
+                            rule.load_threshold_percent = None;
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
@@ -251,6 +273,12 @@ impl App {
                             ui.add(
                                 egui::DragValue::new(percent)
                                     .range(TemperatureSwap::RAM_THRESHOLD_RANGE)
+                                    .suffix(" %"),
+                            );
+                        } else if let Some(percent) = &mut rule.load_threshold_percent {
+                            ui.add(
+                                egui::DragValue::new(percent)
+                                    .range(TemperatureSwap::LOAD_THRESHOLD_RANGE)
                                     .suffix(" %"),
                             );
                         } else {
@@ -267,6 +295,8 @@ impl App {
                         ui.small(
                             "按未四舍五入的内存占用率判断。内存切图只在本机使用，不随主题分享。",
                         );
+                    } else if rule.load_threshold_percent.is_some() {
+                        ui.small("使用已有的当前负载读数。负载切图只在本机使用，不随主题分享。");
                     }
                     self.image_slot_controls(ui, ImageSlot::Alternate);
                 }
@@ -592,34 +622,71 @@ mod tests {
         let ctx = egui::Context::default();
         let paint = Paint::from(true, 0);
         paint.apply(&ctx, true);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(350., 540.));
+        let inspector_width = 246.;
+        let mouse_in_inspector =
+            egui::pos2(screen.right() - inspector_width / 2., screen.center().y);
+        let time = std::cell::Cell::new(0.);
         let frame = |app: &mut App, events| {
+            time.set(time.get() + 0.1);
             ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(350., 850.),
-                    )),
+                    screen_rect: Some(screen),
+                    time: Some(time.get()),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
                     app.poll_image_import(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| app.inspector_ui(ui, paint));
+                    app.draw_desktop_inspector(ctx, paint, inspector_width);
                 },
             )
         };
-        let click = |app: &mut App, label: &str| {
-            let out = frame(app, vec![]);
-            let pos = out
-                .shapes
+        fn visible_label(shape: &egui::Shape, clip: egui::Rect, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let pos = t.visual_bounding_rect().center();
+                    clip.contains(pos).then_some(pos)
+                }
+                egui::Shape::Vec(children) => {
+                    children.iter().find_map(|s| visible_label(s, clip, label))
+                }
+                _ => None,
+            }
+        }
+        let locate = |out: &egui::FullOutput, label: &str| {
+            out.shapes
                 .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.visual_bounding_rect().center())
+                .find_map(|s| visible_label(&s.shape, s.clip_rect, label))
+        };
+        let turn_wheel = |app: &mut App, delta| {
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(mouse_in_inspector),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., delta),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            // Finish wheel smoothing before choosing a position to click.
+            frame(app, vec![]);
+            frame(app, vec![]);
+            frame(app, vec![])
+        };
+        let click = |app: &mut App, label: &str| {
+            let mut pos = locate(&frame(app, vec![]), label);
+            for delta in [-112., 112.] {
+                for _ in 0..12 {
+                    if pos.is_some() {
+                        break;
                     }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("real inspector displays {label}"));
+                    pos = locate(&turn_wheel(app, delta), label);
+                }
+            }
+            let pos = pos.unwrap_or_else(|| panic!("real scrolling inspector can reach {label}"));
             frame(app, crate::ui::tests::click(pos));
         };
         let begin_slot_import = |app: &mut App, slot: ImageSlot, path: &str| {
@@ -776,10 +843,49 @@ mod tests {
                 .ram_threshold_percent,
             Some(73)
         );
+        click(&mut app, "CPU 负载");
+        let current_rule = |app: &App| {
+            app.draft.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .temperature_swap
+                .clone()
+                .unwrap()
+        };
+        let cpu = current_rule(&app);
+        assert_eq!(cpu.sensor, TemperatureSensor::Cpu);
+        assert_eq!(cpu.load_threshold_percent, Some(80));
+        assert_eq!(cpu.ram_threshold_percent, None);
+        assert_eq!(cpu.alternate_path, "alternate.png");
+        click(&mut app, "80 %");
+        frame(
+            &mut app,
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text("0".into()),
+            ],
+        );
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        click(&mut app, "GPU 负载");
+        let gpu = current_rule(&app);
+        assert_eq!(gpu.sensor, TemperatureSensor::Gpu);
+        assert_eq!(gpu.load_threshold_percent, Some(0));
+        assert_eq!(gpu.threshold_c, cpu.threshold_c);
+        assert!(app.draft.validate().is_ok());
+
+        click(&mut app, "内存占用率");
+        let ram = current_rule(&app);
+        assert_eq!(ram.ram_threshold_percent, Some(80));
+        assert_eq!(ram.load_threshold_percent, None);
         click(&mut app, "GPU 温度");
         assert_eq!(
             app.draft, with_alternate,
             "temperature threshold and prior asset are preserved"
+        );
+        assert!(
+            jobs.try_recv().is_err(),
+            "changing condition does not reload either slot"
         );
 
         image::RgbaImage::from_pixel(6, 11, image::Rgba([4, 80, 118, 255]))
@@ -1026,18 +1132,15 @@ mod tests {
             );
         }
         app.draft.cards[0].locked = true;
-        let locked = frame(&mut app, vec![]);
-        assert!(
-            !locked
-                .shapes
-                .iter()
-                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if matches!(t.galley.text(), "导入图片" | "重新导入图片")))
-        );
+        let locked = turn_wheel(&mut app, 850.);
+        assert!(locate(&locked, "图层已锁定；在图层选项中解锁后可编辑。").is_some());
+        assert!(locate(&locked, "导入图片").is_none());
+        assert!(locate(&locked, "重新导入图片").is_none());
         app.draft.cards[0].locked = false;
         app.state.as_mut().unwrap().config = app.draft.clone();
         // The active path may be the valid SVG (Windows) or the retained
         // GIF (Linux). Neither may leave a GIF binding on a new static PNG.
-        image::RgbaImage::from_pixel(3, 3, image::Rgba([10, 30, 55, 255]))
+        image::RgbaImage::from_pixel(360, 180, image::Rgba([10, 30, 55, 255]))
             .save(root.join("replacement.png"))
             .unwrap();
         run_import(&mut app, "replacement.png");
@@ -1045,6 +1148,34 @@ mod tests {
         assert_eq!(replacement.path, "replacement.png");
         assert_eq!(replacement.gif_speed_role, None);
         assert_eq!(replacement.gif_speed_bands, None);
+
+        // On both platforms a normal tall thumbnail can leave the backup
+        // import below the initial viewport, as the SVG thumbnail does.
+        assert_eq!(
+            app.image_import.main.preview.as_ref().unwrap().1.size(),
+            [360, 180],
+        );
+        if replacement.temperature_swap.is_some() {
+            click(&mut app, "按读数切换图片");
+        }
+        click(&mut app, "按读数切换图片");
+        let top = turn_wheel(&mut app, 850.);
+        assert!(locate(&top, "图片素材设置").is_some());
+        assert!(
+            locate(&top, "导入备用图").is_none(),
+            "fixture must require scrolling"
+        );
+        begin_slot_import(&mut app, ImageSlot::Alternate, "alternate.png");
+        settle(&mut app);
+        assert_eq!(
+            app.draft.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .source(ImageSlot::Alternate),
+            Some("alternate.png"),
+        );
+        assert!(jobs.try_recv().is_err(), "new path uses the draft pipeline");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

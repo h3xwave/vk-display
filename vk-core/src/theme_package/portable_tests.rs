@@ -312,17 +312,18 @@ fn temperature_pair_shares_only_explicit_static_assets_and_replays_both_states()
 fn unselected_unsupported_or_missing_backup_does_not_silently_change_the_package() {
     let (parent, source, clean) = profile_pair();
     png(&source.join("ordinary.png"), MAIN);
-    let preset = |alternate: &str, ram_threshold_percent| {
+    let preset = |alternate: &str, ram_threshold_percent, load_threshold_percent| {
         let mut cfg = template(vec![picture("ordinary.png", 50)]);
         cfg.cards[0].image.as_mut().unwrap().temperature_swap = Some(TemperatureSwap {
             alternate_path: alternate.into(),
             ram_threshold_percent,
+            load_threshold_percent,
             ..Default::default()
         });
         Preset::capture("Choice boundaries".into(), &cfg)
     };
     let output = parent.join("choice.vktheme");
-    let not_here = preset("missing.png", None);
+    let not_here = preset("missing.png", None, None);
     assert!(export(&output, &source, not_here.clone(), &[], &[0]).is_err());
     assert!(export(&output, &source, not_here.clone(), &[0], &[0]).is_err());
     assert!(!output.exists());
@@ -339,9 +340,10 @@ fn unselected_unsupported_or_missing_backup_does_not_silently_change_the_package
     png(&source.join("present.png"), BACKUP);
     let missing_output = parent.join("must-not-publish.vktheme");
     for (blocked, eligible) in [
-        (preset("present.png", Some(60)), false),
-        (preset("unavailable.gif", None), false),
-        (preset("missing.png", None), true),
+        (preset("present.png", Some(60), None), false),
+        (preset("present.png", None, Some(60)), false),
+        (preset("unavailable.gif", None, None), false),
+        (preset("missing.png", None, None), true),
     ] {
         assert_eq!(
             blocked.cards[0]
@@ -357,6 +359,34 @@ fn unselected_unsupported_or_missing_backup_does_not_silently_change_the_package
         assert!(export(&output, &source, blocked, &[0], &[0]).is_err());
         assert_eq!(fs::read(&output).unwrap(), incumbent);
     }
+
+    let load_primary = parent.join("load-primary-only.vktheme");
+    export(
+        &load_primary,
+        &source,
+        preset("present.png", None, Some(60)),
+        &[0],
+        &[],
+    )
+    .unwrap();
+    expected_private(
+        &fs::read(&load_primary).unwrap(),
+        &[
+            "ordinary.png",
+            "present.png",
+            "temperature_swap",
+            "load_threshold_percent",
+        ],
+    );
+    let layout = import(&load_primary).unwrap().prepare(&clean).unwrap().0;
+    assert!(
+        layout.cards[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .temperature_swap
+            .is_none()
+    );
     assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
     fs::remove_dir_all(parent).unwrap();
 }
