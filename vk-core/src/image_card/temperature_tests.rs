@@ -69,6 +69,55 @@ fn center(renderer: &mut Renderer, cfg: &Config, root: &Path, r: &Reading) -> [u
 }
 
 #[test]
+fn ellipse_clips_an_ordinary_rectangular_picture_and_its_backup_after_zoom() {
+    let root = workspace();
+    save(&root, "main.png", MAIN);
+    save(&root, "alternate.png", HOT);
+    let mut cfg = settings();
+    cfg.background.solid = Some([3, 7, 11]);
+    cfg.background.dim = 0;
+    let image = picture_mut(&mut cfg);
+    image.scale = 200;
+    image.opacity = 50;
+    let mut renderer = Renderer::new();
+    let cold = reading(Some(79), None);
+    let hot = reading(Some(80), None);
+    let frame = |renderer: &mut Renderer, cfg: &Config, read: &Reading| {
+        renderer.render(cfg, read, &root, 0).to_vec()
+    };
+    let pixel = |frame: &[u8], x, y| frame.as_chunks::<4>().0[y * WIDTH + x];
+    let base = [3, 7, 11, 255];
+    let uncut = frame(&mut renderer, &cfg, &cold);
+    picture_mut(&mut cfg).rounded_clip = true;
+    let rounded = frame(&mut renderer, &cfg, &cold);
+    assert_eq!(pixel(&rounded, 68, 60), pixel(&uncut, 68, 60));
+    picture_mut(&mut cfg).rounded_clip = false;
+    picture_mut(&mut cfg).ellipse_clip = true;
+    let clipped = frame(&mut renderer, &cfg, &cold);
+    let alternate = frame(&mut renderer, &cfg, &hot);
+    for (x, y) in [(50, 60), (68, 60), (209, 159), (191, 159)] {
+        assert_eq!(pixel(&clipped, x, y), base);
+        assert_eq!(pixel(&alternate, x, y), base);
+    }
+    assert_ne!(pixel(&clipped, 130, 110), base);
+    assert_eq!(pixel(&clipped, 130, 110), pixel(&uncut, 130, 110));
+    assert_ne!(pixel(&alternate, 130, 110), pixel(&clipped, 130, 110));
+    let tinted = picture_mut(&mut cfg);
+    tinted.tint = Some([20, 172, 87]);
+    let cold_tint = frame(&mut renderer, &cfg, &cold);
+    assert_eq!(frame(&mut renderer, &cfg, &hot), cold_tint);
+    assert_eq!(pixel(&cold_tint, 50, 60), base);
+    assert!(pixel(&cold_tint, 130, 110)[1] > base[1]);
+    assert_eq!(renderer.next_image_frame(), None);
+    picture_mut(&mut cfg).tint = None;
+    picture_mut(&mut cfg).ellipse_clip = false;
+    assert_eq!(frame(&mut renderer, &cfg, &cold), uncut);
+    picture_mut(&mut cfg).rounded_clip = true;
+    assert_eq!(frame(&mut renderer, &cfg, &cold), rounded);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn actual_static_pixels_follow_only_selected_temperature_including_boundary_and_missing() {
     let root = workspace();
     save(&root, "main.png", MAIN);
