@@ -1055,6 +1055,68 @@ mod tests {
     }
 
     #[test]
+    fn actual_device_memory_detail_is_a_read_only_snapshot() {
+        use crate::ui::tests::state;
+        use vk_core::config::Metric;
+
+        let mut board = BoardFixture::new();
+        board.app.draft.cards[0].metric = Metric::Memory;
+        board.app.draft.cards[0].locked = true;
+        let original = board.app.draft.clone();
+        let out = board.open();
+        let center = |out: &egui::FullOutput| board_pos(out, 470., 170.);
+        let check = |board: &BoardFixture, out: &egui::FullOutput, fields: &str| {
+            let expected = format!("内存 读数快照 · {fields}");
+            assert_eq!(board.app.touch_preview.pages.details().label(), expected);
+            label_pos(out, &expected);
+        };
+        let missing = "已用 -- · 总量 -- · 使用率 --";
+        let zero = "已用 0.0 GiB · 总量 16.0 GiB · 使用率 0%";
+        let newer = "已用 9.0 GiB · 总量 16.0 GiB · 使用率 56%";
+
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, missing);
+
+        let mut status = state("touch-ram", 1);
+        status.config = original.clone();
+        status.reading.ram_used = Some(0);
+        status.reading.ram_total = Some(16 << 30);
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, zero);
+
+        status.reading.ram_used = Some(9 << 30);
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, zero);
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, newer);
+
+        status.sample_stale = true;
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, missing);
+        status.sample_stale = false;
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, missing);
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, newer);
+
+        status.reading.ram_used = Some(10 << 30);
+        board.app.apply_status(status);
+        let out = board.lock(&out);
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, newer);
+        board.draw(0.1, click(label_pos(&out, "关闭触控测试")));
+        assert!(!board.app.touch_preview.is_open());
+        assert_eq!(board.app.draft, original);
+        assert_eq!(board.app.active, 0);
+        assert!(!board.app.history.available(false));
+        assert!(board.jobs.try_recv().is_err());
+    }
+
+    #[test]
     fn real_offline_wipe_lock_blocks_gestures_then_holds_at_physical_corner() {
         let mut f = BoardFixture::new();
         let original = f.app.draft.clone();

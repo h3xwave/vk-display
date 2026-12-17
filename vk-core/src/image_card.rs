@@ -79,6 +79,10 @@ impl ImageCard {
                     && rule.ram_threshold_percent.is_none_or(|threshold| {
                         TemperatureSwap::RAM_THRESHOLD_RANGE.contains(&threshold)
                     })
+                    && rule.load_threshold_percent.is_none_or(|threshold| {
+                        rule.ram_threshold_percent.is_none()
+                            && TemperatureSwap::LOAD_THRESHOLD_RANGE.contains(&threshold)
+                    })
                     && (rule.alternate_path.is_empty()
                         || local_format(&rule.alternate_path)
                             .is_some_and(Format::is_static_picture))
@@ -123,7 +127,7 @@ impl ImageCard {
     /// selection and successful canonicalization of both chosen files.
     pub fn shareable_temperature_backup(&self) -> Option<&TemperatureSwap> {
         let rule = self.temperature_swap.as_ref()?;
-        (rule.ram_threshold_percent.is_none()
+        (rule.is_temperature()
             && TemperatureWarning::RANGE_C.contains(&rule.threshold_c)
             && self.path != rule.alternate_path
             && packable_static(local_format(&self.path))
@@ -192,12 +196,22 @@ pub struct TemperatureSwap {
     /// setting; omit it entirely for the original local temperature rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_threshold_percent: Option<u8>,
+    /// If selected, compare the current load of the same CPU/GPU source.
+    /// The original temperature threshold remains available when switching back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_threshold_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alternate_path: String,
 }
 impl TemperatureSwap {
     pub const RAM_THRESHOLD_RANGE: std::ops::RangeInclusive<u8> = 0..=100;
     pub const DEFAULT_RAM_THRESHOLD_PERCENT: u8 = 80;
+    pub const LOAD_THRESHOLD_RANGE: std::ops::RangeInclusive<u8> = 0..=100;
+    pub const DEFAULT_LOAD_THRESHOLD_PERCENT: u8 = 80;
+
+    pub fn is_temperature(&self) -> bool {
+        self.ram_threshold_percent.is_none() && self.load_threshold_percent.is_none()
+    }
 
     fn threshold_met(&self, reading: &Reading) -> bool {
         if let Some(threshold) = self.ram_threshold_percent {
@@ -213,6 +227,13 @@ impl TemperatureSwap {
                         && u128::from(used) * 100 >= u128::from(total) * u128::from(threshold)
                 });
         }
+        if let Some(threshold) = self.load_threshold_percent {
+            return match self.sensor {
+                TemperatureSensor::Cpu => reading.cpu_pct,
+                TemperatureSensor::Gpu => reading.gpu_pct,
+            }
+            .is_some_and(|load| Self::LOAD_THRESHOLD_RANGE.contains(&load) && load >= threshold);
+        }
         match self.sensor {
             TemperatureSensor::Cpu => reading.cpu_temp,
             TemperatureSensor::Gpu => reading.gpu_temp,
@@ -227,6 +248,7 @@ impl Default for TemperatureSwap {
             sensor: TemperatureSensor::Cpu,
             threshold_c: TemperatureWarning::default().threshold_c,
             ram_threshold_percent: None,
+            load_threshold_percent: None,
             alternate_path: String::new(),
         }
     }

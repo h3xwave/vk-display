@@ -271,6 +271,105 @@ fn ram_switches_static_pixels_at_the_exact_percent_and_falls_back_for_invalid_re
 }
 
 #[test]
+fn cpu_gpu_load_switches_real_static_pixels_without_reusing_other_readings() {
+    let root = workspace();
+    save(&root, "main.png", MAIN);
+    save(&root, "alternate.png", HOT);
+    let mut cfg = settings();
+    let legacy = cfg.to_toml().unwrap();
+    assert!(!legacy.contains("load_threshold_percent"));
+    let loads = |cpu_pct, gpu_pct| Reading {
+        cpu_pct,
+        gpu_pct,
+        cpu_temp: Some(120),
+        gpu_temp: Some(120),
+        ram_used: Some(100),
+        ram_total: Some(100),
+        ..Reading::default()
+    };
+    let mut renderer = Renderer::new();
+    for sensor in [TemperatureSensor::Cpu, TemperatureSensor::Gpu] {
+        let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+        rule.sensor = sensor;
+        rule.load_threshold_percent = Some(80);
+        let snapshot = cfg.to_toml().unwrap();
+        assert!(snapshot.contains("load_threshold_percent = 80"));
+        assert_eq!(toml::from_str::<Config>(&snapshot).unwrap(), cfg);
+        // Heat, full RAM, and the other processor's load cannot trigger this rule.
+        let actual = |value| match sensor {
+            TemperatureSensor::Cpu => loads(value, Some(100)),
+            TemperatureSensor::Gpu => loads(Some(100), value),
+        };
+        for (value, expected) in [
+            (None, MAIN),
+            (Some(0), MAIN),
+            (Some(79), MAIN),
+            (Some(80), HOT),
+            (Some(100), HOT),
+            (Some(101), MAIN),
+        ] {
+            assert_eq!(center(&mut renderer, &cfg, &root, &actual(value)), expected);
+            assert_eq!(renderer.next_image_frame(), None);
+        }
+        assert!(!visible_reading_changed(
+            &cfg,
+            &actual(None),
+            &actual(Some(79))
+        ));
+        assert!(visible_reading_changed(
+            &cfg,
+            &actual(Some(79)),
+            &actual(Some(80))
+        ));
+        assert!(!visible_reading_changed(
+            &cfg,
+            &actual(Some(80)),
+            &actual(Some(100))
+        ));
+        assert!(visible_reading_changed(
+            &cfg,
+            &actual(Some(80)),
+            &actual(None)
+        ));
+        for edge in [0, 100] {
+            picture_mut(&mut cfg)
+                .temperature_swap
+                .as_mut()
+                .unwrap()
+                .load_threshold_percent = Some(edge);
+            cfg.validate().unwrap();
+            assert_eq!(center(&mut renderer, &cfg, &root, &actual(Some(edge))), HOT);
+            assert_eq!(center(&mut renderer, &cfg, &root, &actual(None)), MAIN);
+        }
+    }
+
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.load_threshold_percent = Some(101);
+    assert!(cfg.validate().is_err());
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.load_threshold_percent = Some(80);
+    rule.ram_threshold_percent = Some(80);
+    assert!(
+        cfg.validate().is_err(),
+        "two percentage sources cannot be active"
+    );
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.ram_threshold_percent = None;
+    rule.alternate_path = "unavailable.png".into();
+    assert_eq!(
+        center(&mut renderer, &cfg, &root, &loads(None, Some(100))),
+        MAIN,
+    );
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.load_threshold_percent = None;
+    rule.sensor = TemperatureSensor::Cpu;
+    rule.alternate_path = "alternate.png".into();
+    assert_eq!(cfg.to_toml().unwrap(), legacy);
+    assert_eq!(center(&mut renderer, &cfg, &root, &loads(None, None)), HOT);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
     let root = workspace();
     let old: ImageCard =
@@ -422,6 +521,21 @@ fn windows_mixed_static_slots_render_and_reload_through_the_existing_loader() {
     assert!(visible_reading_changed(&cfg, &cold, &hot));
     assert!(!visible_reading_changed(&cfg, &cold, &missing));
     assert_eq!(renderer.next_image_frame(), None);
+
+    // Changing the condition never changes the resolved PNG/SVG slot or cache.
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.load_threshold_percent = Some(80);
+    let loaded = Reading {
+        cpu_pct: Some(80),
+        ..Reading::default()
+    };
+    assert_eq!(center(&mut renderer, &cfg, &root, &loaded), HOT);
+    assert_eq!(center(&mut renderer, &cfg, &root, &hot), MAIN);
+    picture_mut(&mut cfg)
+        .temperature_swap
+        .as_mut()
+        .unwrap()
+        .load_threshold_percent = None;
 
     save_svg(&root, "alternate.svg", NEW);
     assert_eq!(center(&mut renderer, &cfg, &root, &hot), HOT);
