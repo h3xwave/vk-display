@@ -17,6 +17,49 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_vk-daemon");
 struct Mock {
     child: Child,
     root: PathBuf,
+    instance: String,
+}
+
+impl Mock {
+    fn launch(root: PathBuf, path: &Path) -> (Self, Endpoint, State) {
+        let instance = random_id().unwrap();
+        let child = Command::new(DAEMON)
+            .args(["serve", "--demo", "--no-tray", "--config"])
+            .arg(path)
+            .env(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV, &instance)
+            .env_remove(vk_core::managed_exit::OPT_IN_ENV)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mock = Self {
+            child,
+            root,
+            instance,
+        };
+        let (ep, first) = wait(|| {
+            let ep = Endpoint::client(path).ok()?;
+            let first = ep.send(Request::State).ok()?.state?;
+            Some((ep, first))
+        });
+        assert_eq!(first.instance, mock.instance);
+        assert!(first.mock && first.demo);
+        (mock, ep, first)
+    }
+
+    fn retire(mut self, ep: &Endpoint, saved: State) {
+        assert!(saved.mock && saved.persisted);
+        assert_eq!(saved.instance, self.instance);
+        assert!(self.child.try_wait().unwrap().is_none());
+        let reply = ep
+            .send(Request::QuitMockAt {
+                instance: saved.instance,
+                revision: saved.revision,
+            })
+            .unwrap();
+        assert!(reply.ok);
+        assert!(wait(|| self.child.try_wait().unwrap()).success());
+    }
 }
 
 impl Drop for Mock {
@@ -94,19 +137,7 @@ fn local_number_cli_uses_real_output_and_does_not_return_the_value() {
     cfg.presets = vec![saved];
     cfg.background.effect = Effect::Off;
     cfg.save(&path).unwrap();
-    let child = Command::new(DAEMON)
-        .args(["serve", "--demo", "--no-tray", "--config"])
-        .arg(&path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _mock = Mock { child, root };
-    let (ep, first) = wait(|| {
-        let ep = Endpoint::client(&path).ok()?;
-        let first = ep.send(Request::State).ok()?.state?;
-        Some((ep, first))
-    });
+    let (mock, ep, first) = Mock::launch(root, &path);
     let missing = wait(|| pixels(&ep));
     assert!(!first.number_input.unwrap().enabled);
     let denied = push(&path, "16.125");
@@ -150,13 +181,7 @@ fn local_number_cli_uses_real_output_and_does_not_return_the_value() {
     assert!(revoked.reading.local_number.is_none());
     assert_eq!(wait(|| pixels(&ep).filter(|p| *p == missing)), missing);
     assert!(!push(&path, "0").status.success());
-    assert!(
-        ep.send(Request::QuitMock {
-            instance: revoked.instance
-        })
-        .unwrap()
-        .ok
-    );
+    mock.retire(&ep, revoked);
 }
 
 #[test]
@@ -174,19 +199,7 @@ fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
     };
     cfg.background.effect = Effect::Off;
     cfg.save(&path).unwrap();
-    let child = Command::new(DAEMON)
-        .args(["serve", "--demo", "--no-tray", "--config"])
-        .arg(&path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _mock = Mock { child, root };
-    let (ep, first) = wait(|| {
-        let ep = Endpoint::client(&path).ok()?;
-        let first = ep.send(Request::State).ok()?.state?;
-        Some((ep, first))
-    });
+    let (mock, ep, first) = Mock::launch(root, &path);
     let missing = wait(|| pixels(&ep));
     let push_pair = |a: &str, b: &str| {
         Command::new(DAEMON)
@@ -249,11 +262,5 @@ fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
     assert_eq!(wait(|| pixels(&ep).filter(|p| *p == missing)), missing);
     assert!(!push_pair("0", "48152.375").status.success());
     assert!(push(&path, "0").status.success());
-    assert!(
-        ep.send(Request::QuitMock {
-            instance: revoked.instance
-        })
-        .unwrap()
-        .ok
-    );
+    mock.retire(&ep, revoked);
 }

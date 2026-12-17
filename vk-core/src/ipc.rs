@@ -132,9 +132,6 @@ pub enum Request {
     Black,
     Reconnect,
     Quit,
-    QuitMock {
-        instance: String,
-    },
     /// Retire a Studio-managed software daemon only if the confirmed revision is still saved.
     QuitMockAt {
         instance: String,
@@ -958,6 +955,16 @@ fn read_packet<T: DeserializeOwned>(input: &mut impl Read) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retiring_a_mock_requires_a_revision() {
+        for request in [
+            r#"{"op":"quit_mock","instance":"demo"}"#,
+            r#"{"op":"quit_mock_at","instance":"demo"}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(request).is_err());
+        }
+    }
+
     #[test]
     fn declared_size_must_be_bounded() {
         assert!(read_packet::<Envelope>(&mut &u32::MAX.to_le_bytes()[..]).is_err());

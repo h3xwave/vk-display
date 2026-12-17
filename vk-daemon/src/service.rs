@@ -1606,11 +1606,6 @@ pub fn run(
                     }
                     Err(e) => response = Response::err(e),
                 },
-                Request::QuitMock {
-                    instance: ref expected,
-                } if !mock_restart_allowed(opts.usb, &instance, expected) => {
-                    response = Response::err("只允许重启当前已确认的模拟后台");
-                }
                 Request::QuitMockAt {
                     instance: ref expected,
                     revision,
@@ -1625,7 +1620,7 @@ pub fn run(
                 {
                     response = Response::err("已保存的模拟后台或配置已变化，未切换模式");
                 }
-                Request::Quit | Request::QuitMock { .. } | Request::QuitMockAt { .. } => {
+                Request::Quit | Request::QuitMockAt { .. } => {
                     crate::managed_exit::disarm(exit_report.as_ref());
                     if let Err(e) = version.request_quit(&cfg, &p, &quit) {
                         response = Response::err(format!("退出前保存失败，后台仍在运行：{e}"));
@@ -2011,10 +2006,6 @@ fn rejects_unconfirmed_changed_and_demo_autostart_targets() {
     assert!(!autostart_confirmed(t, "A", &opts, Some(false), true));
 }
 
-fn mock_restart_allowed(usb: bool, current: &str, expected: &str) -> bool {
-    !usb && current == expected
-}
-
 fn managed_mock_instance(
     usb: bool,
     boot_profile: bool,
@@ -2036,7 +2027,8 @@ fn mock_mode_switch_allowed(
     revision: u64,
 ) -> bool {
     studio_managed
-        && mock_restart_allowed(usb, current, expected)
+        && !usb
+        && current == expected
         && version.number == revision
         && version.pending.is_none()
 }
@@ -2079,14 +2071,6 @@ fn only_a_software_daemon_can_use_a_well_formed_studio_launch_instance() {
     assert!(managed_mock_instance(false, true, Some(id)).is_none());
     assert!(managed_mock_instance(false, false, None).is_none());
     assert!(managed_mock_instance(false, false, Some("invalid".into())).is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn restart_cannot_stop_usb_or_a_replaced_instance() {
-    assert!(mock_restart_allowed(false, "same", "same"));
-    assert!(!mock_restart_allowed(true, "same", "same"));
-    assert!(!mock_restart_allowed(false, "new", "old"));
 }
 
 fn demo_doctor(mode: vk_core::ipc::DemoDoctor, count: u64) -> crate::sink::Health {

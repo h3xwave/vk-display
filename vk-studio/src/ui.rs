@@ -429,10 +429,7 @@ impl App {
         }
     }
     fn send(&mut self, r: Request) -> bool {
-        if matches!(
-            r,
-            Request::Quit | Request::QuitMock { .. } | Request::QuitMockAt { .. }
-        ) {
+        if matches!(r, Request::Quit | Request::QuitMockAt { .. }) {
             self.stop_demo_observation(StopReason::UserQuit);
         }
         if self.tx.try_send(Job::Request(r)).is_ok() {
