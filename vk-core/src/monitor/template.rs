@@ -7,6 +7,7 @@ type Field = (&'static str, &'static str, fn(&Reading) -> Option<String>);
 
 pub const CPU_GPU_WATTS_KEY: &str = "cpu_gpu_watts";
 pub const CPU_GPU_MAX_TEMP_KEY: &str = "cpu_gpu_max_temp";
+pub const CPU_GPU_MAX_LOAD_KEY: &str = "cpu_gpu_max_load";
 pub const SUM_KEY: &str = "sum";
 
 fn number(value: Option<impl Display>) -> Option<String> {
@@ -49,6 +50,9 @@ fn sum_value(sum: TextSum, r: &Reading) -> Option<String> {
 // the user chooses where (and whether) to place each unit in the text.
 const FIELDS: &[Field] = &[
     ("cpu_pct", "CPU 负载 (%)", |r| number(r.cpu_pct)),
+    (CPU_GPU_MAX_LOAD_KEY, "CPU / GPU 较高负载 (%)", |r| {
+        Some(r.cpu_pct?.max(r.gpu_pct?).to_string())
+    }),
     ("cpu_temp", "CPU 温度 (°C)", |r| number(r.cpu_temp)),
     (CPU_GPU_MAX_TEMP_KEY, "CPU / GPU 最高温 (°C)", |r| {
         // Use the same current, calibrated display values as the individual
@@ -603,6 +607,66 @@ mod tests {
             expand("#{ram_pct} #{disk_read_kib_s} #{fan_rpm} #{fan_pwm}", &r),
             "-- -- -- --"
         );
+    }
+
+    #[test]
+    fn cpu_gpu_max_load_compares_current_samples_and_requires_both_channels() {
+        for (cpu_pct, gpu_pct, expected) in [
+            (Some(81), Some(24), "81"),
+            (Some(13), Some(100), "100"),
+            (Some(58), Some(58), "58"),
+            (Some(0), Some(0), "0"),
+            (None, Some(0), "--"),
+            (Some(0), None, "--"),
+            (None, None, "--"),
+        ] {
+            let reading = Reading {
+                cpu_pct,
+                gpu_pct,
+                ..Reading::default()
+            };
+            assert_eq!(
+                expand("负载 #{cpu_gpu_max_load}%", &reading),
+                format!("负载 {expected}%")
+            );
+        }
+        assert!(
+            fields().any(
+                |(key, label)| key == CPU_GPU_MAX_LOAD_KEY && label == "CPU / GPU 较高负载 (%)"
+            )
+        );
+    }
+
+    #[test]
+    fn cpu_gpu_max_load_draws_the_current_max_and_ignores_unchanged_output() {
+        let cfg = Config {
+            cards: vec![Card {
+                text_template: "负载 #{cpu_gpu_max_load}%".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let reading = |cpu_pct, gpu_pct| Reading {
+            cpu_pct,
+            gpu_pct,
+            ..Reading::default()
+        };
+        let first = reading(Some(63), Some(20));
+        let same = reading(Some(41), Some(63));
+        let increased = reading(Some(41), Some(79));
+        let missing = reading(Some(41), None);
+        assert!(!visible_reading_changed(&cfg, &first, &same));
+        assert!(visible_reading_changed(&cfg, &same, &increased));
+        assert!(visible_reading_changed(&cfg, &increased, &missing));
+
+        let mut renderer = Renderer::new();
+        let mut literal = cfg.clone();
+        let root = Path::new(".");
+        for (sample, output) in [(&first, "63"), (&increased, "79"), (&missing, "--")] {
+            let actual = renderer.render(&cfg, sample, root, 0).to_vec();
+            literal.cards[0].text_template = format!("负载 {output}%");
+            assert_eq!(actual, renderer.render(&literal, sample, root, 0));
+        }
     }
 
     #[test]
