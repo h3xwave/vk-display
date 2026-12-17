@@ -35,8 +35,11 @@ def sha256(data):
 
 def check_pe(path):
     """Validate AMD64 GUI PE and reject a hard dependency on external CRT/USB DLLs."""
-    data = path.read_bytes()
+    return check_pe_data(path.read_bytes(), path.name)
 
+
+def check_pe_data(data, label):
+    """Perform the same static PE/ABI checks without staging a file."""
     def u16(off):
         return struct.unpack_from("<H", data, off)[0]
 
@@ -83,7 +86,7 @@ def check_pe(path):
         if not imports or external:
             raise ValueError(f"non-portable CRT or USB dependencies: {external}")
     except (struct.error, ValueError) as err:
-        raise ValueError(f"{path.name}: {err}") from err
+        raise ValueError(f"{label}: {err}") from err
     return data, sorted(imports)
 
 

@@ -26,3 +26,7 @@ py -3 -B -m unittest discover -s packaging/windows -p test_upgrade_preflight.py 
 ```
 
 Linux 可用 `python3` 替换 `py -3` 来运行合成夹具；原生 Win32 元数据和 CLI 测试只在 Windows 执行。
+
+## 已登记安装的升级计划
+
+若安装由包含 REL-3a 所有权登记的初装包创建，可另用 [REL-2c](UPGRADE_PLAN.md) 检查已安装文件和候选便携包，打印只读的升级／回滚计划。它不会执行这些操作。

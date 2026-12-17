@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build an unsigned Windows x64 first-install package from a trusted portable build."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 import re
@@ -28,6 +29,10 @@ MAX_ENTRIES = 2048
 MAX_OWNED_FILE = 64 * 1024 * 1024
 NOTICES = "SOURCE-AND-NOTICES.zip"
 NOTES = "INSTALLATION.txt"
+OWNED_PAYLOAD = (
+    ("DAEMON", EXES[0]), ("STUDIO", EXES[1]), ("LICENSE", "LICENSE"),
+    ("NOTICES", NOTICES), ("NOTES", NOTES),
+)
 
 
 def path_allowed(name):
@@ -69,8 +74,9 @@ def validate_entry_list(entries):
     return set(names)
 
 
-def stage_payload(portable, expected_revision, payload):
-    """Use the existing portable manifest without installing the portable marker."""
+@contextmanager
+def open_portable(portable, expected_revision, *, trusted_sha256=None):
+    """Validate the archive identity and manifest using one open read stream."""
     version = PORTABLE_NAME.fullmatch(portable.name)
     if version is None or not REVISION.fullmatch(expected_revision):
         raise ValueError("expected the project's portable ZIP name and an exact commit hash")
@@ -82,6 +88,10 @@ def stage_payload(portable, expected_revision, payload):
             raise ValueError("portable ZIP exceeds the staging limit")
         stream.seek(0)
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        # The plan may bind an independently trusted digest. Gate parsing
+        # before opening the ZIP or reading any internal metadata.
+        if trusted_sha256 is not None and digest != trusted_sha256:
+            raise ValueError("Candidate ZIP differs from the supplied trusted digest.")
         if expected.read(256) != f"{digest}  {portable.name}\n".encode("ascii"):
             raise ValueError("portable ZIP SHA-256 or sidecar filename does not match")
         stream.seek(0)
@@ -92,7 +102,9 @@ def stage_payload(portable, expected_revision, payload):
             checksums = manifest(source.read("SHA256SUMS.txt").decode("ascii"))
             if checksums.keys() != names - {"SHA256SUMS.txt"}:
                 raise ValueError("portable SHA-256 manifest does not name the exact payload")
-            build = source.read("BUILD.txt").decode("utf-8").splitlines()
+            if source.getinfo("BUILD.txt").file_size > 64 * 1024:
+                raise ValueError("portable build record is too large")
+            build = read_portable_member(source, "BUILD.txt", checksums["BUILD.txt"]).decode("utf-8").splitlines()
             if (not build or build[0] != f"VK Display {version} | Windows x64 portable"
                     or [row for row in build if row.startswith("Source commit: ")]
                         != [f"Source commit: {expected_revision}"]
@@ -100,24 +112,35 @@ def stage_payload(portable, expected_revision, payload):
                         [["Target: x86_64-pc-windows-msvc"], ["Target: x86_64-pc-windows-gnu"]]):
                 raise ValueError("portable build metadata does not match the requested Windows x64 build")
 
-            payload.mkdir()
-            with zipfile.ZipFile(payload / NOTICES, "w") as materials:
-                for name, sha in sorted(checksums.items()):
-                    data = source.read(name)
-                    if hashlib.sha256(data).hexdigest() != sha:
-                        raise ValueError(f"portable member SHA-256 mismatch: {name}")
-                    if name == "portable.flag" and data:
-                        raise ValueError("portable marker is not empty")
-                    if name in (*EXES, "LICENSE"):
-                        (payload / name).write_bytes(data)
-                    elif name.partition("/")[0] in MATERIAL_ROOTS or name == "BUILD.txt":
-                        entry = zipfile.ZipInfo(name, date_time=ZIP_TIME)
-                        entry.external_attr = 0o100644 << 16
-                        materials.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
-            for exe in EXES:
-                _, imports = check_pe(payload / exe)
-                if source.read(f"build-info/{exe}-imports.txt") != ("\n".join(imports) + "\n").encode("ascii"):
-                    raise ValueError(f"portable import manifest mismatch: {exe}")
+            yield source, checksums, version, digest
+
+
+def read_portable_member(source, name, digest):
+    data = source.read(name)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"portable member SHA-256 mismatch: {name}")
+    if name == "portable.flag" and data:
+        raise ValueError("portable marker is not empty")
+    return data
+
+
+def stage_payload(portable, expected_revision, payload):
+    """Use the existing portable manifest without installing the portable marker."""
+    with open_portable(portable, expected_revision) as (source, checksums, version, digest):
+        payload.mkdir()
+        with zipfile.ZipFile(payload / NOTICES, "w") as materials:
+            for name, sha in sorted(checksums.items()):
+                data = read_portable_member(source, name, sha)
+                if name in (*EXES, "LICENSE"):
+                    (payload / name).write_bytes(data)
+                elif name.partition("/")[0] in MATERIAL_ROOTS or name == "BUILD.txt":
+                    entry = zipfile.ZipInfo(name, date_time=ZIP_TIME)
+                    entry.external_attr = 0o100644 << 16
+                    materials.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
+        for exe in EXES:
+            _, imports = check_pe(payload / exe)
+            if source.read(f"build-info/{exe}-imports.txt") != ("\n".join(imports) + "\n").encode("ascii"):
+                raise ValueError(f"portable import manifest mismatch: {exe}")
 
     (payload / NOTES).write_text(
         f"VK Display {version} | unsigned Windows x64 per-user first install\n"
@@ -132,23 +155,23 @@ def stage_payload(portable, expected_revision, payload):
     return version
 
 
+def ownership_footprint(hashes):
+    line = "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
+    return hashlib.sha256(line.encode("ascii")).hexdigest()
+
+
 def write_ownership_include(work):
     """Bind the uninstaller's fixed file list to the exact staged build bytes."""
     hashes = {}
     rows = [f'!define OWNED_MAX_FILE_BYTES {MAX_OWNED_FILE}']
-    for key, name in (
-        ("DAEMON", EXES[0]), ("STUDIO", EXES[1]), ("LICENSE", "LICENSE"),
-        ("NOTICES", NOTICES), ("NOTES", NOTES),
-    ):
+    for key, name in OWNED_PAYLOAD:
         member = work / "payload" / name
         if not 1 <= member.stat().st_size <= MAX_OWNED_FILE:
             raise ValueError(f"installed member is empty or exceeds the ownership limit: {name}")
         with member.open("rb") as stream:
             hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
         rows.append(f'!define OWNED_{key} "{hashes[name]}"')
-    line = "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
-    footprint = hashlib.sha256(line.encode("ascii")).hexdigest()
-    rows.append(f'!define OWNED_FOOTPRINT "{footprint}"')
+    rows.append(f'!define OWNED_FOOTPRINT "{ownership_footprint(hashes)}"')
     (work / "owned-build.nsh").write_bytes(("\n".join(rows) + "\n").encode("ascii"))
 
 
