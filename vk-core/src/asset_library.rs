@@ -39,12 +39,8 @@ impl Kind {
             return None;
         }
         let p = Path::new(path);
-        if let Some(id) = path
-            .strip_prefix("vk-clip-")
-            .and_then(|s| s.strip_suffix(".vkwall"))
-        {
-            return (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then_some(Self::Clip);
+        if crate::video_wallpaper::is_cache_ref(path) {
+            return Some(Self::Clip);
         }
         if !p.is_absolute() || p.components().any(|part| part == Component::ParentDir) {
             return None;

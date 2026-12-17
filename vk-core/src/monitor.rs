@@ -719,6 +719,7 @@ pub struct Renderer {
     frame: Pixmap,
     image_cards: crate::image_card::Cache,
     wallpaper: Option<Pixmap>,
+    video: crate::video_wallpaper::Player,
     wallpaper_source: Option<Vec<u8>>,
     cached: Option<(PathBuf, Background)>,
     wallpaper_dim: Option<u8>,
@@ -745,6 +746,7 @@ impl Renderer {
             frame: Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap(),
             image_cards: Default::default(),
             wallpaper: None,
+            video: Default::default(),
             wallpaper_source: None,
             cached: None,
             wallpaper_dim: None,
@@ -842,9 +844,26 @@ impl Renderer {
     /// Immediate control redraws do not advance an animation.
     pub fn set_image_time(&mut self, elapsed: Duration, advance: bool) {
         self.image_cards.set_time(elapsed, advance);
+        if advance {
+            self.video.set_time(elapsed);
+        }
+    }
+
+    /// Avoid ticking a failed cache at the animation rate until an explicit reload.
+    pub fn video_failed(&self) -> bool {
+        self.video.failed()
+    }
+
+    pub fn loading_video(&self) -> bool {
+        self.cached
+            .as_ref()
+            .is_some_and(|(_, b)| crate::video_wallpaper::is_clip(&b.path))
+            && self.wallpaper_source.is_none()
+            && !self.video.failed()
     }
 
     fn update_wallpaper(&mut self, background: &Background, root: &Path) {
+        let video = crate::video_wallpaper::is_clip(&background.path);
         if self.cached.as_ref().is_none_or(|(cached_root, b)| {
             cached_root != root
                 || b.path != background.path
@@ -854,7 +873,12 @@ impl Renderer {
         }) {
             self.cached = Some((root.to_path_buf(), background.clone()));
             self.wallpaper_dim = None;
-            self.wallpaper_source = match read_wallpaper(background, root) {
+            self.video.reset();
+            self.wallpaper_source = match if video {
+                Ok(None)
+            } else {
+                read_wallpaper(background, root)
+            } {
                 Ok(pixels) => {
                     self.wallpaper_warning = None;
                     pixels
@@ -866,6 +890,21 @@ impl Renderer {
             };
             if self.wallpaper_source.is_none() {
                 self.wallpaper = None;
+            }
+        }
+        if video {
+            match self.video.update(background, root) {
+                Ok(Some(pixels)) => {
+                    self.wallpaper_source = Some(pixels);
+                    self.wallpaper_dim = None;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.wallpaper_warning =
+                        Some("动态壁纸暂不可用，请重新导入。已回退至首帧或底色。".into());
+                    self.wallpaper_source = self.video.fallback();
+                    self.wallpaper_dim = None;
+                }
             }
         }
         if let Some(source) = &self.wallpaper_source
@@ -1456,7 +1495,13 @@ pub fn fonts() -> Vec<PathBuf> {
     .to_vec()
 }
 pub fn wallpaper_thumbnail(name: &str, root: &Path) -> io::Result<(usize, usize, Vec<u8>)> {
-    let img = load_wallpaper(name, root)?.thumbnail(460, 180).to_rgba8();
+    let img = if crate::video_wallpaper::is_clip(name) {
+        crate::video_wallpaper::first(name, root)?
+    } else {
+        load_wallpaper(name, root)?
+    }
+    .thumbnail(460, 180)
+    .to_rgba8();
     Ok((img.width() as usize, img.height() as usize, img.into_raw()))
 }
 
@@ -1501,6 +1546,10 @@ fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let im = load_wallpaper(&b.path, root)?;
+    Ok(Some(fit_wallpaper(b, im)))
+}
+
+pub(crate) fn fit_wallpaper(b: &Background, im: image::DynamicImage) -> Vec<u8> {
     let (iw, ih) = (im.width(), im.height());
     let [x, y, w, h] = b.crop.map(u32::from);
     let (left, top) = (x * iw / 10000, y * ih / 10000);
@@ -1509,9 +1558,20 @@ fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
         (h * ih / 10000).max(1).min(ih - top),
     );
     let (width, height) = (WIDTH as u32, HEIGHT as u32);
-    let crop = im.crop_imm(left, top, w, h);
+    let video_cover =
+        b.wallpaper_fit == WallpaperFit::Cover && crate::video_wallpaper::is_clip(&b.path);
+    let crop = if video_cover {
+        // resize_to_fill upscales before cropping. For every video frame,
+        // limit that work to panel size even with a one-pixel selection.
+        let cw = ((h * width + height / 2) / height).clamp(1, w);
+        let ch = ((w * height + width / 2) / width).clamp(1, h);
+        im.crop_imm(left + (w - cw) / 2, top + (h - ch) / 2, cw, ch)
+    } else {
+        im.crop_imm(left, top, w, h)
+    };
     let triangle = image::imageops::FilterType::Triangle;
     let im = match b.wallpaper_fit {
+        WallpaperFit::Cover if video_cover => crop.resize_exact(width, height, triangle),
         WallpaperFit::Cover => crop.resize_to_fill(width, height, triangle),
         WallpaperFit::Contain => crop.resize(width, height, triangle),
     };
@@ -1521,7 +1581,7 @@ fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
         im.blur(f32::from(b.blur)).to_rgba8()
     };
     if im.dimensions() == (width, height) {
-        return Ok(Some(im.into_raw()));
+        return im.into_raw();
     }
     // Contain can leave bars. Place the blurred image in the existing cached
     // wallpaper source; transparent padding is flattened to black as before.
@@ -1529,7 +1589,7 @@ fn read_wallpaper(b: &Background, root: &Path) -> io::Result<Option<Vec<u8>>> {
     let left = i64::from((width - im.width()) / 2);
     let top = i64::from((height - im.height()) / 2);
     image::imageops::replace(&mut base, &im, left, top);
-    Ok(Some(base.into_raw()))
+    base.into_raw()
 }
 fn outline(p: &mut Pixmap, b: Tile, color: [u8; 4]) {
     for (x, y, w, h) in [
