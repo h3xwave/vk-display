@@ -1,4 +1,4 @@
-//! Versioned portable layouts with optional static graphics, never archive paths.
+//! Versioned portable layouts with optional graphics, never archive paths.
 mod assets;
 mod compatibility;
 mod portable;
@@ -6,6 +6,7 @@ mod portable;
 mod portable_tests;
 use crate::{
     config::Preset,
+    image_card::TemperatureSwap,
     monitor::{load_wallpaper, wallpaper_limits},
     theme_file::{local_theme_path, strip_local_bindings, strip_local_paths, verify_portable},
 };
@@ -53,15 +54,27 @@ pub fn export(path: &Path, root: &Path, mut theme: Preset) -> io::Result<()> {
     })
 }
 
-/// V2 is opt-in for a snapshot's selected static primary picture cards.
-/// An empty selection deliberately produces the exact V1 format.
+/// Existing primary-only export. An empty selection is the exact V1 format.
 pub fn export_with_components(
     path: &Path,
     root: &Path,
-    mut theme: Preset,
+    theme: Preset,
     selected: &[usize],
 ) -> io::Result<()> {
-    if selected.is_empty() {
+    export_with_artwork(path, root, theme, selected, &[])
+}
+
+/// V2 may include a separately selected static temperature backup, but only
+/// alongside its explicitly selected and validated static primary. No local
+/// path or running sensor value enters the package.
+pub fn export_with_artwork(
+    path: &Path,
+    root: &Path,
+    mut theme: Preset,
+    primary: &[usize],
+    backups: &[usize],
+) -> io::Result<()> {
+    if primary.is_empty() && backups.is_empty() {
         return export(path, root, theme);
     }
     local_theme_path(path, "vktheme")?;
@@ -73,7 +86,7 @@ pub fn export_with_components(
     if json.len() > MAX_LAYOUT {
         return Err(invalid("主题配置超过 64 KiB"));
     }
-    let artwork = portable::collect(root, &sources, selected)?;
+    let artwork = portable::collect(root, &sources, primary, backups)?;
     let png = if wallpaper.is_empty() {
         Vec::new()
     } else {
@@ -209,12 +222,26 @@ impl Package {
                 .path = assets.plan_file(root, "", "png", png, workspace)?;
         }
         for asset in artwork {
-            let path = assets.plan_file(root, "art-", asset.extension(), asset.bytes, true)?;
-            preset.cards[asset.card]
+            let image = preset.cards[asset.card]
                 .image
                 .as_mut()
-                .expect("card validated during import")
-                .path = path;
+                .expect("card validated during import");
+            let prefix = if asset.backup.is_some() {
+                "art-alt-"
+            } else {
+                "art-"
+            };
+            let path = assets.plan_file(root, prefix, asset.extension(), asset.bytes, true)?;
+            if let Some(rule) = asset.backup {
+                image.temperature_swap = Some(TemperatureSwap {
+                    sensor: rule.sensor,
+                    threshold_c: rule.threshold_c,
+                    alternate_path: path,
+                    ..Default::default()
+                });
+            } else {
+                image.path = path;
+            }
         }
         Ok((preset, assets.pending()))
     }

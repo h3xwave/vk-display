@@ -116,8 +116,19 @@ impl ImageCard {
 
     pub fn can_pack_main_image(&self) -> bool {
         let format = local_format(&self.path);
-        matches!(format, Some(Format::Png | Format::Gif))
-            || cfg!(windows) && format == Some(Format::Svg)
+        format == Some(Format::Gif) || packable_static(format)
+    }
+
+    /// Eligibility only: sharing a backup also requires a separate user
+    /// selection and successful canonicalization of both chosen files.
+    pub fn shareable_temperature_backup(&self) -> Option<&TemperatureSwap> {
+        let rule = self.temperature_swap.as_ref()?;
+        (rule.ram_threshold_percent.is_none()
+            && TemperatureWarning::RANGE_C.contains(&rule.threshold_c)
+            && self.path != rule.alternate_path
+            && packable_static(local_format(&self.path))
+            && packable_static(local_format(&rule.alternate_path)))
+        .then_some(rule)
     }
 
     pub fn supports_gif_speed(&self) -> bool {
@@ -232,6 +243,10 @@ impl Format {
     fn is_static_picture(self) -> bool {
         matches!(self, Self::Png | Self::Svg)
     }
+}
+
+fn packable_static(format: Option<Format>) -> bool {
+    format == Some(Format::Png) || cfg!(windows) && format == Some(Format::Svg)
 }
 
 fn local_format(name: &str) -> Option<Format> {

@@ -467,7 +467,7 @@ mod tests {
             let path = dir.join(format!("legacy-compatible.{extension}"));
             let preset = Preset::capture("兼容主题".into(), &app.draft);
             app.start_theme_file(
-                Action::Export(path.clone(), Box::new(preset), Vec::new()),
+                Action::Export(path.clone(), Box::new(preset), Default::default()),
                 &ctx,
             );
             let start = Instant::now();

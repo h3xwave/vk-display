@@ -191,6 +191,171 @@ fn only_marked_primary_png_roundtrips_on_clean_profile_not_spare_or_rule() {
 }
 
 #[test]
+fn temperature_pair_shares_only_explicit_static_assets_and_replays_both_states() {
+    use crate::image_card::TemperatureSensor;
+
+    let (parent, source, clean) = profile_pair();
+    let main = "private-static-primary.png";
+    let backup = "private-static-alternate.png";
+    png(&source.join(main), MAIN);
+    png(&source.join(backup), BACKUP);
+    let mut cfg = template(vec![
+        picture(main, 50),
+        picture("unselected-ordinary-image.png", 330),
+    ]);
+    cfg.cards[0].image.as_mut().unwrap().temperature_swap = Some(TemperatureSwap {
+        sensor: TemperatureSensor::Gpu,
+        threshold_c: 80,
+        alternate_path: backup.into(),
+        ..Default::default()
+    });
+    let profile = source.join("studio.toml");
+    cfg.save(&profile).unwrap();
+    let original = fs::read(&profile).unwrap();
+    let preset = Preset::capture("Share a pair".into(), &cfg);
+    let plain = parent.join("default.vktheme");
+    let primary_only = parent.join("primary-only.vktheme");
+    let explicit = parent.join("explicit-pair.vktheme");
+    export_with_artwork(&plain, &source, preset.clone(), &[], &[]).unwrap();
+    assert_eq!(&fs::read(plain).unwrap()[..8], b"VKTHEME1");
+    export_with_artwork(&primary_only, &source, preset.clone(), &[0], &[]).unwrap();
+    assert!(
+        import(&primary_only)
+            .unwrap()
+            .prepare(&clean)
+            .unwrap()
+            .0
+            .cards[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .temperature_swap
+            .is_none()
+    );
+    export_with_artwork(&explicit, &source, preset, &[0], &[0]).unwrap();
+    let raw = fs::read(&explicit).unwrap();
+    expected_private(
+        &raw,
+        &[
+            main,
+            backup,
+            "unselected-ordinary-image.png",
+            "sender-directory",
+            "ram_threshold_percent",
+            "alternate_path",
+            "temperature_swap",
+        ],
+    );
+    assert_eq!(fs::read(&profile).unwrap(), original);
+    fs::remove_dir_all(source).unwrap();
+
+    let (layout, files) = import(&explicit).unwrap().prepare(&clean).unwrap();
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    let restored = layout.cards[0].image.as_ref().unwrap();
+    let rule = restored.temperature_swap.as_ref().unwrap();
+    assert_eq!(rule.sensor, TemperatureSensor::Gpu);
+    assert_eq!(rule.threshold_c, 80);
+    assert!(rule.ram_threshold_percent.is_none());
+    assert!(restored.path.starts_with("vk-theme-art-"));
+    assert!(rule.alternate_path.starts_with("vk-theme-art-alt-"));
+    assert_ne!(restored.path, rule.alternate_path);
+    assert!(layout.cards[1].image.as_ref().unwrap().path.is_empty());
+    files.unwrap().save().unwrap().keep();
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 2);
+    let mut receiver = Config::default();
+    layout.apply(&mut receiver);
+    for (gpu, expected) in [
+        (None, MAIN),
+        (Some(79), MAIN),
+        (Some(80), BACKUP),
+        (Some(81), BACKUP),
+    ] {
+        assert_eq!(
+            pixels(
+                &receiver,
+                &clean,
+                &Reading {
+                    cpu_temp: Some(95),
+                    gpu_temp: gpu,
+                    ..Default::default()
+                }
+            )
+            .0,
+            expected
+        );
+    }
+    fs::remove_file(clean.join(&rule.alternate_path)).unwrap();
+    assert_eq!(
+        pixels(
+            &receiver,
+            &clean,
+            &Reading {
+                gpu_temp: Some(81),
+                ..Default::default()
+            }
+        )
+        .0,
+        MAIN
+    );
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn unselected_unsupported_or_missing_backup_does_not_silently_change_the_package() {
+    let (parent, source, clean) = profile_pair();
+    png(&source.join("ordinary.png"), MAIN);
+    let preset = |alternate: &str, ram_threshold_percent| {
+        let mut cfg = template(vec![picture("ordinary.png", 50)]);
+        cfg.cards[0].image.as_mut().unwrap().temperature_swap = Some(TemperatureSwap {
+            alternate_path: alternate.into(),
+            ram_threshold_percent,
+            ..Default::default()
+        });
+        Preset::capture("Choice boundaries".into(), &cfg)
+    };
+    let output = parent.join("choice.vktheme");
+    let not_here = preset("missing.png", None);
+    assert!(export_with_artwork(&output, &source, not_here.clone(), &[], &[0]).is_err());
+    assert!(export_with_artwork(&output, &source, not_here.clone(), &[0], &[0]).is_err());
+    assert!(!output.exists());
+    export_with_components(&output, &source, not_here, &[0]).unwrap();
+    assert!(
+        import(&output).unwrap().prepare(&clean).unwrap().0.cards[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .temperature_swap
+            .is_none()
+    );
+    let incumbent = fs::read(&output).unwrap();
+    png(&source.join("present.png"), BACKUP);
+    let missing_output = parent.join("must-not-publish.vktheme");
+    for (blocked, eligible) in [
+        (preset("present.png", Some(60)), false),
+        (preset("unavailable.gif", None), false),
+        (preset("missing.png", None), true),
+    ] {
+        assert_eq!(
+            blocked.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .shareable_temperature_backup()
+                .is_some(),
+            eligible
+        );
+        assert!(
+            export_with_artwork(&missing_output, &source, blocked.clone(), &[0], &[0]).is_err()
+        );
+        assert!(!missing_output.exists());
+        assert!(export_with_artwork(&output, &source, blocked, &[0], &[0]).is_err());
+        assert_eq!(fs::read(&output).unwrap(), incumbent);
+    }
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn only_selected_gif_main_roundtrips_without_source_and_plays_at_original_speed() {
     use crate::{config::FanRole, image_card::GifSpeedBands};
     use std::{borrow::Cow, time::Duration};

@@ -527,6 +527,7 @@ impl App {
                     self.theme_path.trim(),
                 ));
                 let chosen = &mut self.theme_io.selected_images;
+                let backups = &mut self.theme_io.selected_backups;
                 if package {
                     let candidates: Vec<_> = self
                         .draft
@@ -568,8 +569,59 @@ impl App {
                             }
                         });
                     }
+                    let available: Vec<_> = self
+                        .draft
+                        .cards
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, card)| card.metric == Metric::Image)
+                        .filter_map(|(index, card)| {
+                            let image = card.image.as_ref()?;
+                            let rule = image.shareable_temperature_backup()?;
+                            let main = image.path.clone();
+                            chosen.contains(&(index, main.clone())).then(|| {
+                                (index, main, rule.clone())
+                            })
+                        })
+                        .collect();
+                    // A new binding, path, source, threshold, or deselected
+                    // primary invalidates the previous backup consent.
+                    backups.retain(|choice| available.contains(choice));
+                    if !available.is_empty() {
+                        u.small("若还想分享温度切图，请另外勾选对应备用图；只选主图不会保留切图规则。");
+                        egui::ScrollArea::vertical()
+                            .id_salt("theme-temperature-backups")
+                            .max_height(105.)
+                            .show(u, |u| {
+                                for item in available {
+                                    let rule = &item.2;
+                                    let filename = std::path::Path::new(&rule.alternate_path)
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .unwrap_or("备用图片");
+                                    let sensor = match rule.sensor {
+                                        vk_core::image_card::TemperatureSensor::Cpu => "CPU",
+                                        vk_core::image_card::TemperatureSensor::Gpu => "GPU",
+                                    };
+                                    let label = format!(
+                                        "另带备用 {:02} · {filename} · {sensor} ≥ {}°C",
+                                        item.0 + 1,
+                                        rule.threshold_c,
+                                    );
+                                    let mut enabled = backups.contains(&item);
+                                    if u.checkbox(&mut enabled, label).changed() {
+                                        if enabled {
+                                            backups.push(item);
+                                        } else {
+                                            backups.retain(|choice| choice != &item);
+                                        }
+                                    }
+                                }
+                            });
+                    }
                 } else {
                     chosen.clear();
+                    backups.clear();
                 }
                 if self.theme_io.can_cancel_import() && u.button("取消导入").clicked() {
                     self.theme_io.cancel_import();
@@ -591,14 +643,24 @@ impl App {
                             .unwrap_or_else(|| "分享主题".to_owned());
                         let preset = Preset::capture(name, &self.draft);
                         let path = std::path::PathBuf::from(self.theme_path.trim());
-                        let mut selected: Vec<_> =
+                        let mut primary: Vec<_> =
                             std::mem::take(&mut self.theme_io.selected_images)
                                 .into_iter()
                                 .map(|(index, _)| index)
                                 .collect();
-                        selected.sort_unstable();
+                        let mut backups: Vec<_> =
+                            std::mem::take(&mut self.theme_io.selected_backups)
+                                .into_iter()
+                                .map(|(index, _, _)| index)
+                                .collect();
+                        primary.sort_unstable();
+                        backups.sort_unstable();
                         self.start_theme_file(
-                            super::theme_io::Action::Export(path, Box::new(preset), selected),
+                            super::theme_io::Action::Export(
+                                path,
+                                Box::new(preset),
+                                super::theme_io::ArtworkChoices { primary, backups },
+                            ),
                             u.ctx(),
                         );
                         u.close();
@@ -643,6 +705,7 @@ impl App {
             });
         if !menu_open {
             self.theme_io.selected_images.clear();
+            self.theme_io.selected_backups.clear();
         }
     }
     pub(super) fn themes(&mut self, ui: &mut egui::Ui, paint: Paint) {

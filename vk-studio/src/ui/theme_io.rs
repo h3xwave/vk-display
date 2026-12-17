@@ -6,11 +6,23 @@ use std::{
     sync::mpsc,
     thread,
 };
-use vk_core::{theme_file, theme_package};
+use vk_core::{image_card::TemperatureSwap, theme_file, theme_package};
+
+#[derive(Default)]
+pub(super) struct ArtworkChoices {
+    pub(super) primary: Vec<usize>,
+    pub(super) backups: Vec<usize>,
+}
+
+impl ArtworkChoices {
+    fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.backups.is_empty()
+    }
+}
 
 pub(super) enum Action {
     Import(PathBuf),
-    Export(PathBuf, Box<Preset>, Vec<usize>),
+    Export(PathBuf, Box<Preset>, ArtworkChoices),
     ExportCompatibleV1(PathBuf, Box<theme_package::CompatibleV1>),
 }
 
@@ -27,6 +39,7 @@ pub(super) struct ThemeIo {
     import_root: Option<PathBuf>,
     cancelled: bool,
     pub(super) selected_images: Vec<(usize, String)>,
+    pub(super) selected_backups: Vec<(usize, String, TemperatureSwap)>,
 }
 
 impl ThemeIo {
@@ -92,8 +105,14 @@ impl App {
                         theme_file::import(&path).map(Box::new).map(Finished::Json)
                     }
                     Action::Export(path, theme, selected) if theme_package::is_package(&path) => {
-                        theme_package::export_with_components(&path, &root, *theme, &selected)
-                            .map(|()| Finished::Exported)
+                        theme_package::export_with_artwork(
+                            &path,
+                            &root,
+                            *theme,
+                            &selected.primary,
+                            &selected.backups,
+                        )
+                        .map(|()| Finished::Exported)
                     }
                     Action::Export(path, theme, selected) if selected.is_empty() => {
                         theme_file::export(&path, *theme).map(|()| Finished::Exported)

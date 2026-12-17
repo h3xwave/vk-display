@@ -562,6 +562,94 @@ mod tests {
     }
 
     #[test]
+    fn theme_file_menu_reconfirms_a_temperature_backup_after_the_rule_changes() {
+        use vk_core::image_card::{ImageCard, TemperatureSwap};
+        let (mut app, ctx, _) = studio();
+        let root = app.path.parent().unwrap().to_owned();
+        std::fs::create_dir(&root).unwrap();
+        for (name, rgb) in [("main.png", [200, 31, 42]), ("warm.png", [35, 95, 211])] {
+            image::RgbImage::from_pixel(2, 1, image::Rgb(rgb))
+                .save(root.join(name))
+                .unwrap();
+        }
+        let mut initial = state("choose-backup", 12);
+        initial.config.cards = vec![Card {
+            image: Some(ImageCard {
+                path: "main.png".into(),
+                temperature_swap: Some(TemperatureSwap {
+                    threshold_c: 80,
+                    alternate_path: "warm.png".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Card::metric(Metric::Image)
+        }];
+        app.apply_status(initial);
+        let receiver = root.join("second-config");
+        std::fs::create_dir(&receiver).unwrap();
+        let save_to = root.join("rule-change.vktheme");
+        app.theme_path = save_to.to_str().unwrap().into();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        assert!(app.theme_io.selected_backups.is_empty());
+        click(&mut app, &ctx, DESKTOP, "打包组件 01 · main.png");
+        assert!(app.theme_io.selected_backups.is_empty());
+        click(
+            &mut app,
+            &ctx,
+            DESKTOP,
+            "另带备用 01 · warm.png · CPU ≥ 80°C",
+        );
+        assert_eq!(app.theme_io.selected_backups.len(), 1);
+
+        app.draft.cards[0]
+            .image
+            .as_mut()
+            .unwrap()
+            .temperature_swap
+            .as_mut()
+            .unwrap()
+            .threshold_c = 85;
+        draw(&mut app, &ctx, DESKTOP, vec![]);
+        assert!(app.theme_io.selected_backups.is_empty());
+        assert_eq!(app.theme_io.selected_images.len(), 1);
+        click(
+            &mut app,
+            &ctx,
+            DESKTOP,
+            "另带备用 01 · warm.png · CPU ≥ 85°C",
+        );
+        assert_eq!(app.theme_io.selected_backups.len(), 1);
+        let before = app.draft.clone();
+        click(&mut app, &ctx, DESKTOP, "导出当前主题");
+        let time = Instant::now();
+        while app.theme_io.busy() {
+            draw(&mut app, &ctx, DESKTOP, vec![]);
+            assert!(time.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+        assert!(app.theme_io.selected_backups.is_empty());
+        assert_eq!(app.draft, before);
+        let (preset, plan) = vk_core::theme_package::import(&save_to)
+            .unwrap()
+            .prepare(&receiver)
+            .unwrap();
+        let rule = preset.cards[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .temperature_swap
+            .as_ref()
+            .unwrap();
+        assert_eq!(rule.threshold_c, 85);
+        assert!(rule.alternate_path.starts_with("vk-theme-art-alt-"));
+        plan.unwrap().save().unwrap().keep();
+        assert_eq!(std::fs::read_dir(&receiver).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn theme_file_menu_requires_an_explicit_gif_asset_selection() {
         use vk_core::image_card::ImageCard;
         let (mut app, ctx, _) = studio();
