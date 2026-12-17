@@ -34,6 +34,7 @@ use vk_core::{
         ClockDate, Reading, Renderer, append_trends, has_animated_instruments,
         has_breathing_temperature_warnings, visible_reading_changed,
     },
+    usb_onboarding::{Blocker, Target, valid_instance},
 };
 
 #[derive(Default)]
@@ -50,12 +51,19 @@ impl AutomaticBlank {
     }
 }
 
+pub struct GuidedUsb {
+    pub target: Target,
+    pub instance: String,
+    pub issued_ms: u64,
+}
+
 pub struct Options {
     pub config: Option<PathBuf>,
     pub usb: bool,
     pub demo: bool,
     pub tray: bool,
     pub boot_profile: bool,
+    pub guided_usb: Option<GuidedUsb>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -65,7 +73,33 @@ impl Default for Options {
             demo: false,
             tray: true,
             boot_profile: false,
+            guided_usb: None,
         }
+    }
+}
+
+impl Options {
+    fn guided_deadline(&self) -> io::Result<Option<Instant>> {
+        let Some(approval) = &self.guided_usb else {
+            return Ok(None);
+        };
+        // A receipt binds only this guided foreground launch, never a mock,
+        // unattended boot profile, default-selected config or scheduled job.
+        if !self.usb
+            || self.demo
+            || self.boot_profile
+            || self.config.is_none()
+            || !valid_instance(&approval.instance)
+        {
+            return Err(io::Error::other(Blocker::RecheckRequired));
+        }
+        use vk_core::usb_onboarding::{launch_remaining, now_ms};
+        let now = now_ms().map_err(io::Error::other)?;
+        let remaining = launch_remaining(approval.issued_ms, now).map_err(io::Error::other)?;
+        if !cfg!(windows) {
+            return Err(io::Error::other(Blocker::Unsupported));
+        }
+        Ok(Some(Instant::now() + remaining))
     }
 }
 
@@ -481,6 +515,7 @@ pub fn run(
     mut opts: Options,
     exit_report: Option<crate::managed_exit::StopWitness>,
 ) -> io::Result<()> {
+    let guided_deadline = opts.guided_deadline()?;
     if opts.usb && opts.demo {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -513,7 +548,20 @@ pub fn run(
     let control = if opts.boot_profile {
         None
     } else {
-        Some(Endpoint::server(&p)?)
+        Some(Endpoint::server(&p).map_err(|error| {
+            if guided_deadline.is_none() {
+                return error;
+            }
+            let reason = if matches!(
+                error.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::AlreadyExists
+            ) {
+                Blocker::ProfileBusy
+            } else {
+                Blocker::ProfileUnknown
+            };
+            io::Error::other(reason)
+        })?)
     };
     if opts.boot_profile {
         event_log::record(profile_root, "protected boot profile started; IPC disabled");
@@ -524,13 +572,20 @@ pub fn run(
         std::env::var(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV).ok(),
     );
     let studio_managed = launch_instance.is_some();
-    let instance = launch_instance.map_or_else(random_id, Ok)?;
+    let instance = if let Some(approval) = &opts.guided_usb {
+        approval.instance.clone()
+    } else {
+        launch_instance.map_or_else(random_id, Ok)?
+    };
     // Freeze the binding to the actual startup profile, rather than relying
     // on a client having learned this instance through the shared endpoint.
     let diagnostic_profile = control
         .as_ref()
         .and_then(|(ep, _)| ep.diagnostic_profile(&instance));
-    let mut sink = Sink::new(opts.usb)?;
+    let mut sink = match (&opts.guided_usb, guided_deadline) {
+        (Some(approval), Some(deadline)) => Sink::new_usb_confirmed(approval.target, deadline)?,
+        _ => Sink::new(opts.usb)?,
+    };
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
     let exit_signal = exit_report.clone();
@@ -1997,6 +2052,42 @@ fn autostart_confirmed(
     !opts.demo
         && state == Some(!enable)
         && expected.is_some_and(|t| t.instance == instance && t.mock != opts.usb)
+}
+
+#[test]
+fn a_guided_receipt_never_selects_mock_boot_or_implicit_profiles() {
+    let reason = |opts: &Options| {
+        opts.guided_deadline()
+            .unwrap_err()
+            .into_inner()
+            .unwrap()
+            .downcast::<Blocker>()
+            .map(|reason| *reason)
+            .unwrap()
+    };
+    let mut options = Options::default();
+    assert_eq!(options.guided_deadline().unwrap(), None);
+    options.guided_usb = Some(GuidedUsb {
+        target: Target::from_hash(42),
+        instance: "ab".repeat(16),
+        issued_ms: vk_core::usb_onboarding::now_ms().unwrap(),
+    });
+    assert_eq!(reason(&options), Blocker::RecheckRequired);
+    options.usb = true;
+    assert_eq!(reason(&options), Blocker::RecheckRequired);
+    options.config = Some("fixture.toml".into());
+    options.demo = true;
+    assert_eq!(reason(&options), Blocker::RecheckRequired);
+    options.demo = false;
+    options.boot_profile = true;
+    assert_eq!(reason(&options), Blocker::RecheckRequired);
+    options.boot_profile = false;
+    #[cfg(windows)]
+    assert!(options.guided_deadline().unwrap().is_some());
+    #[cfg(not(windows))]
+    assert_eq!(reason(&options), Blocker::Unsupported);
+    options.guided_usb.as_mut().unwrap().issued_ms = 0;
+    assert_eq!(reason(&options), Blocker::RecheckRequired);
 }
 
 #[test]

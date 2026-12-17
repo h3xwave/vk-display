@@ -38,8 +38,12 @@ mod media;
 #[cfg(any(windows, test))]
 mod nvml;
 mod sink;
-use std::{env, error::Error, path::Path, process::ExitCode};
-use vk_core::{FRAME_BYTES, Rotation, config::Config};
+use std::{env, error::Error, ffi::OsString, io, path::Path, process::ExitCode};
+use vk_core::{
+    FRAME_BYTES, Rotation,
+    config::Config,
+    usb_onboarding::{Blocker, Check},
+};
 
 #[cfg(windows)]
 mod windows_usb;
@@ -73,6 +77,35 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     }
 }
+fn emit_check(result: Check) -> Result<(), Box<dyn Error>> {
+    use io::Write;
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &result)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn take_guided_usb(
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<service::GuidedUsb, Blocker> {
+    fn take(args: &mut impl Iterator<Item = OsString>) -> Result<String, Blocker> {
+        args.next()
+            .and_then(|value| value.into_string().ok())
+            .ok_or(Blocker::RecheckRequired)
+    }
+    let target = take(args)?.parse()?;
+    let instance = take(args)?;
+    let issued_ms = take(args)?.parse().map_err(|_| Blocker::RecheckRequired)?;
+    if !vk_core::usb_onboarding::valid_instance(&instance) {
+        return Err(Blocker::RecheckRequired);
+    }
+    Ok(service::GuidedUsb {
+        target,
+        instance,
+        issued_ms,
+    })
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     match args.next().as_deref().and_then(|x| x.to_str()) {
@@ -87,10 +120,27 @@ fn run() -> Result<(), Box<dyn Error>> {
                     Some("--demo") => options.demo = true,
                     Some("--no-tray") => options.tray = false,
                     Some("--boot-profile") => options.boot_profile = true,
+                    Some("--studio-usb-confirmed") if options.guided_usb.is_none() => {
+                        options.guided_usb = Some(take_guided_usb(&mut args)?);
+                    }
                     _ => return Err("unknown serve option".into()),
                 }
             }
-            managed_exit::run(options)?;
+            let guided = options.guided_usb.is_some();
+            if let Err(error) = managed_exit::run(options) {
+                if guided {
+                    // Studio reads only this bounded typed report, not setup/driver
+                    // strings, paths, or a best-effort parse of human logs.
+                    let reason = error
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::get_ref)
+                        .and_then(|e| e.downcast_ref::<Blocker>())
+                        .copied()
+                        .unwrap_or(Blocker::RecheckRequired);
+                    emit_check(Check::Blocked { reason })?;
+                }
+                return Err(error);
+            }
         }
         Some("ctl") => {
             use vk_core::ipc::{Endpoint, Request};
@@ -182,6 +232,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 FRAME_BYTES
             );
         }
+        Some("usb-preflight") if args.next().is_none() => {
+            #[cfg(windows)]
+            let result = windows_usb::first_connection_check();
+            #[cfg(not(windows))]
+            let result = Check::Blocked {
+                reason: Blocker::Unsupported,
+            };
+            emit_check(result)?;
+        }
         Some("probe") if args.next().is_none() => {
             #[cfg(windows)]
             windows_usb::probe()?;
@@ -200,7 +259,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Err("actual USB test only supports Windows".into());
         }
         None | Some("--help") => println!(
-            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  ctl [--config PATH] push-number VALUE\n  ctl [--config PATH] push-pair A B\n  render PREVIEW.bmp FRAME.bin [90|270]\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
+            "vk-daemon\n  serve [--config PATH] [--demo|--usb] [--no-tray]\n  ctl [--config PATH] status|probe|pause|resume|black|reconnect|save|quit\n  ctl [--config PATH] banner TEXT\n  ctl [--config PATH] push-number VALUE\n  ctl [--config PATH] push-pair A B\n  render PREVIEW.bmp FRAME.bin [90|270]\n  usb-preflight              Windows; read-only first-connection checks (JSON)\n  probe                      Windows; enumerate only\n  light-test SECONDS         Windows; explicit device write, 1..=30 seconds"
         ),
         _ => return Err("unknown invocation; use --help".into()),
     }
