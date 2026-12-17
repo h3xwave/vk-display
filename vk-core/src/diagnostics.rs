@@ -353,6 +353,8 @@ mod tests {
         host.doctor.bulk = "driver path DiagnoseMe".into();
         host.doctor.official = "program name DiagnoseMe".into();
         host.doctor.descriptor = "USB device serial DiagnoseMe".into();
+        host.doctor.connection_evidence =
+            Some(crate::ipc::ConnectionEvidence::OfficialProcessObserved);
         host.working_set = Some(12_345_678);
         host.cpu = Some(18.5);
         assert_eq!(

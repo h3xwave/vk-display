@@ -41,13 +41,13 @@ fn no_device_driver_unconfirmed_and_possible_generic_descriptor_are_distinct() {
 }
 
 #[test]
-fn positive_occupancy_has_a_specific_next_step_but_failed_scan_does_not() {
+fn process_evidence_is_independent_of_report_copy_and_cannot_turn_a_scan_error_into_a_match() {
     let mut s = reported(1, 1, 1, 1, 0);
     s.doctor.levels.official = CheckLevel::Blocked;
-    s.doctor.official = "官方进程冲突或无法核对：拒绝访问（合成）".into();
+    s.doctor.official = "官方进程冲突或无法核对：MythCool is running; stopped before further device writes。旧版文案。".into();
     assert_eq!(next_step(Some(&s)), NextStep::OfficialUnconfirmed);
-
-    s.doctor.official = "官方进程冲突或无法核对：MythCool is running; stopped before further device writes。关闭官方软件后重新检测；不要强制停止其他进程。".into();
+    s.doctor.connection_evidence = Some(ConnectionEvidence::OfficialProcessObserved);
+    s.doctor.official = "Synthetic localized display copy without a process name".into();
     assert_eq!(next_step(Some(&s)), NextStep::OfficialObserved);
     assert!(
         NextStep::OfficialObserved
@@ -55,10 +55,14 @@ fn positive_occupancy_has_a_specific_next_step_but_failed_scan_does_not() {
             .contains("是否仍在运行")
     );
 
-    s.doctor.official.clear();
+    s.doctor.levels.official = CheckLevel::Pending;
+    assert_eq!(next_step(Some(&s)), NextStep::Unknown);
     s.device_fault = Some("blocked".into());
-    s.device = "已暂停：MythCool is running; stopped before further device writes".into();
+    s.device = "Synthetic live guard summary without a process name".into();
     assert_eq!(next_step(Some(&s)), NextStep::OfficialObserved);
+    s.doctor.connection_evidence = None;
+    s.device = "已暂停：MythCool is running; stopped before further device writes".into();
+    assert_eq!(next_step(Some(&s)), NextStep::OfficialUnconfirmed);
 
     s.device_fault = Some("busy".into());
     assert_eq!(next_step(Some(&s)), NextStep::AnotherInstance);
@@ -67,6 +71,18 @@ fn positive_occupancy_has_a_specific_next_step_but_failed_scan_does_not() {
             .instruction()
             .contains("从其托盘正常退出")
     );
+}
+
+#[test]
+fn an_old_complete_empty_summary_cannot_be_promoted_to_no_device() {
+    let mut old = reported(0, 0, 0, 0, 0);
+    old.doctor.connection_evidence = None;
+    assert_eq!(next_step(Some(&old)), NextStep::Unknown);
+    old.doctor.connection_evidence = Some(ConnectionEvidence::Unknown);
+    assert_eq!(next_step(Some(&old)), NextStep::Unknown);
+    old.doctor.connection_evidence = Some(ConnectionEvidence::NoMatchingDevice);
+    old.doctor.usb = "Localized text made independent of the parsed status".into();
+    assert_eq!(next_step(Some(&old)), NextStep::NoDevice);
 }
 
 #[test]
@@ -249,6 +265,20 @@ fn open_guide_tracks_existing_reports_and_blocks_undo_and_extra_reads() {
         .ok()
         .unwrap();
     ui.expect(NextStep::DriverUnconfirmed);
+    let mut check = reported(1, 1, 1, 1, 0);
+    check.doctor.levels.official = CheckLevel::Blocked;
+    check.doctor.official = "readable summary; not a wire discriminator".into();
+    ui.backend
+        .try_send(Output::Ack(Box::new(check.clone())))
+        .ok()
+        .unwrap();
+    ui.expect(NextStep::OfficialUnconfirmed);
+    check.doctor.connection_evidence = Some(ConnectionEvidence::OfficialProcessObserved);
+    ui.backend
+        .try_send(Output::Ack(Box::new(check)))
+        .ok()
+        .unwrap();
+    ui.expect(NextStep::OfficialObserved);
     let mut conflict = reported(1, 1, 1, 1, 0);
     conflict.device_fault = Some("busy".into());
     ui.backend

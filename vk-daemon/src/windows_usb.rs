@@ -56,8 +56,21 @@ struct Inventory {
     libusb0: usize,
 }
 
-fn others() -> io::Error {
-    io::Error::other("MythCool is running; stopped before further device writes")
+#[derive(Debug)]
+struct OfficialProcessObserved;
+
+impl std::fmt::Display for OfficialProcessObserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MythCool is running; stopped before further device writes")
+    }
+}
+
+impl std::error::Error for OfficialProcessObserved {}
+
+fn official_process_observed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<OfficialProcessObserved>())
 }
 fn utf16(s: &[u16]) -> String {
     let n = s.iter().position(|x| *x == 0).unwrap_or(s.len());
@@ -80,7 +93,7 @@ fn guard() -> io::Result<()> {
     }
     loop {
         if is_official_process(&utf16(&p.szExeFile)) {
-            return Err(others());
+            return Err(io::Error::other(OfficialProcessObserved));
         }
         if unsafe { Process32NextW(h.0, &mut p) } == 0 {
             if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
@@ -374,7 +387,7 @@ pub fn light_test(secs: u64) -> io::Result<()> {
 }
 
 pub fn doctor() -> vk_core::ipc::Doctor {
-    use vk_core::ipc::{CheckLevel, DeviceCensus};
+    use vk_core::ipc::{CheckLevel, ConnectionEvidence, DeviceCensus};
     let mut q = vk_core::ipc::Doctor::default();
     match inventory_with_generic() {
         Ok((t, generic)) => q.census(DeviceCensus {
@@ -388,10 +401,17 @@ pub fn doctor() -> vk_core::ipc::Doctor {
     }
     (q.levels.official, q.official) = match guard() {
         Ok(()) => (CheckLevel::Ready, "未检测到官方进程".into()),
-        Err(e) => (
-            CheckLevel::Blocked,
-            format!("官方进程冲突或无法核对：{e}。关闭官方软件后重新检测；不要强制停止其他进程。"),
-        ),
+        Err(e) => {
+            if official_process_observed(&e) {
+                q.connection_evidence = Some(ConnectionEvidence::OfficialProcessObserved);
+            }
+            (
+                CheckLevel::Blocked,
+                format!(
+                    "官方进程冲突或无法核对：{e}。关闭官方软件后重新检测；不要强制停止其他进程。"
+                ),
+            )
+        }
     };
     q
 }
@@ -487,9 +507,10 @@ pub fn production(
                         let deadline = gate.release(&mut panel);
                         health.lock().unwrap().cooldown_until = Some(deadline);
                     }
-                    let mut h = health.lock().unwrap();
-                    h.fault = Some("blocked");
-                    h.desc = format!("已暂停：{e}");
+                    health
+                        .lock()
+                        .unwrap()
+                        .guard_blocked(format!("已暂停：{e}"), official_process_observed(&e));
                 }
             }
             check_due = now + Duration::from_millis(200);
@@ -569,5 +590,22 @@ pub fn production(
         ) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod connection_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn identically_worded_errors_do_not_count_as_an_observed_process() {
+        let observation = io::Error::other(OfficialProcessObserved);
+        let plain_text = io::Error::other(observation.to_string());
+        assert!(official_process_observed(&observation));
+        assert!(!official_process_observed(&plain_text));
+        assert!(!official_process_observed(&io::Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert_eq!(observation.kind(), plain_text.kind());
     }
 }

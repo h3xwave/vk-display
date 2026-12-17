@@ -6,7 +6,7 @@ use std::{
 };
 use vk_core::{
     RGBA_BYTES,
-    ipc::{Doctor, FrameStageTime},
+    ipc::{ConnectionEvidence, Doctor, FrameStageTime},
 };
 #[cfg(any(windows, test))]
 use {std::time::Duration, vk_core::recovery::KEEPALIVE};
@@ -18,6 +18,7 @@ pub struct Health {
     pub last_encode: Option<FrameStageTime>,
     pub fault: Option<&'static str>,
     pub cooldown_until: Option<Instant>,
+    official_process_observed: bool,
 }
 impl Default for Health {
     fn default() -> Self {
@@ -34,12 +35,44 @@ impl Default for Health {
             last_encode: None,
             fault: None,
             cooldown_until: None,
+            official_process_observed: false,
         }
+    }
+}
+
+impl Health {
+    pub(crate) fn simulated(count: u64) -> Self {
+        Self {
+            count,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn status_snapshot(&self) -> Self {
+        let mut h = self.clone();
+        if h.fault == Some("blocked") {
+            if h.official_process_observed {
+                h.doctor.connection_evidence = Some(ConnectionEvidence::OfficialProcessObserved);
+            } else if h.doctor.connection_evidence
+                == Some(ConnectionEvidence::OfficialProcessObserved)
+            {
+                // A more recent guard could not check; don't promote an old
+                // positive result into a claim about the current blocker.
+                h.doctor.connection_evidence = None;
+            }
+        }
+        h
     }
 }
 
 #[cfg(any(windows, test))]
 impl Health {
+    pub(crate) fn guard_blocked(&mut self, desc: String, process_observed: bool) {
+        self.fault = Some("blocked");
+        self.desc = desc;
+        self.official_process_observed = process_observed;
+    }
+
     pub fn set_cooldown(&mut self, deadline: Instant, desc: String) {
         self.desc = desc;
         self.fault = Some("cooldown");
@@ -650,5 +683,37 @@ mod shutdown_tests {
         let mut s = Sink::new(false).unwrap();
         assert_eq!(s.shutdown(true), ShutdownStatus::Simulated);
         assert_eq!(s.shutdown(false), ShutdownStatus::ClearDisabled);
+    }
+}
+
+#[cfg(test)]
+mod connection_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_positive_live_guard_supplies_process_evidence_without_changing_the_cached_probe() {
+        let mut h = Health::default();
+        h.doctor.connection_evidence = Some(ConnectionEvidence::NoMatchingDevice);
+        h.guard_blocked("new display copy; no user details".into(), true);
+        assert_eq!(
+            h.status_snapshot().doctor.connection_evidence,
+            Some(ConnectionEvidence::OfficialProcessObserved)
+        );
+        assert_eq!(
+            h.doctor.connection_evidence,
+            Some(ConnectionEvidence::NoMatchingDevice)
+        );
+        h.guard_blocked("failed scan".into(), false);
+        assert_eq!(
+            h.status_snapshot().doctor.connection_evidence,
+            Some(ConnectionEvidence::NoMatchingDevice)
+        );
+
+        h.doctor.connection_evidence = Some(ConnectionEvidence::OfficialProcessObserved);
+        assert_eq!(h.status_snapshot().doctor.connection_evidence, None);
+        h.guard_blocked("confirmed locally".into(), true);
+        h.doctor.connection_evidence = None;
+        h.set_cooldown(Instant::now() + KEEPALIVE, "cooldown".into());
+        assert_eq!(h.status_snapshot().doctor.connection_evidence, None);
     }
 }

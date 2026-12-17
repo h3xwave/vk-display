@@ -1686,7 +1686,7 @@ pub fn run(
                 }
             }
             if state {
-                let health = sink.health.lock().unwrap().clone();
+                let health = sink.health.lock().unwrap().status_snapshot();
                 if last_render.is_some() || health.last_encode.is_some() {
                     response.frame_timing = Some(FrameTiming {
                         render: last_render,
@@ -2081,10 +2081,7 @@ fn restart_cannot_stop_usb_or_a_replaced_instance() {
 
 fn demo_doctor(mode: vk_core::ipc::DemoDoctor, count: u64) -> crate::sink::Health {
     use vk_core::ipc::{CheckLevel, DemoDoctor};
-    let mut h = crate::sink::Health {
-        count,
-        ..Default::default()
-    };
+    let mut h = crate::sink::Health::simulated(count);
     match mode {
         DemoDoctor::Normal => {}
         DemoDoctor::Conflict => {

@@ -215,7 +215,21 @@ pub struct Doctor {
     pub levels: DoctorLevels,
     #[serde(default)]
     pub descriptor_anomaly: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_evidence: Option<ConnectionEvidence>,
 }
+
+/// Small, positive scan facts for the connection guide, not device identity
+/// or proof that an observed process is actually using the peripheral.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionEvidence {
+    NoMatchingDevice,
+    OfficialProcessObserved,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckLevel {
@@ -243,6 +257,8 @@ pub struct DeviceCensus {
 impl Doctor {
     pub fn census(&mut self, c: DeviceCensus) {
         use CheckLevel::{Attention, Blocked, Ready};
+        self.connection_evidence = (c.parents == 0 && c.hid == 0 && c.bulk == 0 && c.generic == 0)
+            .then_some(ConnectionEvidence::NoMatchingDevice);
         self.usb = format!(
             "匹配父设备 {} / MI_00 {} / MI_03 {}",
             c.parents, c.hid, c.bulk
@@ -279,6 +295,7 @@ impl Doctor {
         };
     }
     pub fn census_unavailable(&mut self, error: impl std::fmt::Display) {
+        self.connection_evidence = None;
         self.descriptor_anomaly = false;
         self.levels.usb = CheckLevel::Blocked;
         self.usb = format!("设备枚举失败：{error}；可重新检测。");
@@ -346,6 +363,77 @@ mod doctor_tests {
         .unwrap();
         assert_eq!(old.levels.usb, CheckLevel::Pending);
         assert_eq!(old.usb, "USB");
+        assert_eq!(old.connection_evidence, None);
+        let old_wire = serde_json::to_value(&old).unwrap();
+        assert!(old_wire.get("connection_evidence").is_none());
+    }
+
+    #[test]
+    fn compatible_connection_evidence_is_fixed_optional_and_does_not_change_older_fields() {
+        // Exactly the old Doctor wire projection. Like an old Studio, it
+        // reads the existing statuses and ignores additive field names.
+        #[derive(Deserialize)]
+        struct PreviousDoctor {
+            usb: String,
+            bulk: String,
+            official: String,
+            descriptor: String,
+            #[serde(default)]
+            levels: DoctorLevels,
+            #[serde(default)]
+            descriptor_anomaly: bool,
+        }
+
+        let mut d = Doctor::default();
+        d.census(DeviceCensus {
+            parents: 0,
+            hid: 0,
+            bulk: 0,
+            libusb0: 0,
+            generic: 0,
+        });
+        assert_eq!(
+            d.connection_evidence,
+            Some(ConnectionEvidence::NoMatchingDevice)
+        );
+        let mut value = serde_json::to_value(&d).unwrap();
+        assert_eq!(value["connection_evidence"], "no_matching_device");
+        let older: PreviousDoctor = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(older.usb, d.usb);
+        assert_eq!(older.bulk, d.bulk);
+        assert_eq!(older.official, d.official);
+        assert_eq!(older.descriptor, d.descriptor);
+        assert_eq!(older.levels.usb, d.levels.usb);
+        assert_eq!(older.descriptor_anomaly, d.descriptor_anomaly);
+        value["connection_evidence"] = serde_json::json!("future_evidence");
+        let newer: Doctor = serde_json::from_value(value).unwrap();
+        assert_eq!(newer.connection_evidence, Some(ConnectionEvidence::Unknown));
+
+        d.census(DeviceCensus {
+            parents: 0,
+            hid: 0,
+            bulk: 1,
+            libusb0: 0,
+            generic: 0,
+        });
+        assert_eq!(d.connection_evidence, None);
+        d.census(DeviceCensus {
+            parents: 0,
+            hid: 0,
+            bulk: 0,
+            libusb0: 0,
+            generic: 2,
+        });
+        assert_eq!(d.connection_evidence, None);
+        d.census(DeviceCensus {
+            parents: 0,
+            hid: 0,
+            bulk: 0,
+            libusb0: 0,
+            generic: 0,
+        });
+        d.census_unavailable("incomplete scan");
+        assert_eq!(d.connection_evidence, None);
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

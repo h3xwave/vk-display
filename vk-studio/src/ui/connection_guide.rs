@@ -1,7 +1,7 @@
 //! A Studio-only guide based on the daemon's existing observations. It has no
 //! command channel, does not trigger a scan and never renders raw backend text.
 use super::{Paint, egui, workspace};
-use vk_core::ipc::{CheckLevel, State};
+use vk_core::ipc::{CheckLevel, ConnectionEvidence, State};
 
 const OPEN: &str = "打开连接向导";
 const SKIP: &str = "暂时跳过";
@@ -30,7 +30,7 @@ impl NextStep {
             Self::DescriptorUnknown => "通用描述符不能确认副屏身份",
             Self::DriverUnconfirmed => "尚未确认 MI_03 驱动",
             Self::AnotherInstance => "后台报告另一个 VK Display 实例占用",
-            Self::OfficialObserved => "检查发现官方控制软件",
+            Self::OfficialObserved => "发现与官方软件匹配的进程",
             Self::OfficialUnconfirmed => "未能确认官方程序的状态",
             Self::ChecksReady => "已有软件检查通过",
             Self::Unknown => "现有状态不足以判断",
@@ -85,16 +85,12 @@ fn next_step(state: Option<&State>) -> NextStep {
 
     let doctor = &s.doctor;
     let checks = &doctor.levels;
-    // The legacy official Blocked state conflates a positive match with a
-    // failed scan. Recognize only the fixed positive reason; never echo raw text.
-    let recent_official = s.device_fault.as_deref() == Some("blocked")
-        && s.device == "已暂停：MythCool is running; stopped before further device writes"
-        && !s.mock;
-    let official_observed = checks.official == CheckLevel::Blocked
-        && doctor.official.starts_with(
-            "官方进程冲突或无法核对：MythCool is running; stopped before further device writes。",
-        );
-    if recent_official || official_observed {
+    // "Blocked" also covers a failed scan. Only a positive structured
+    // result can say that a matching process was observed.
+    let stopped_by_guard = !s.mock && s.device_fault.as_deref() == Some("blocked");
+    if doctor.connection_evidence == Some(ConnectionEvidence::OfficialProcessObserved)
+        && (checks.official == CheckLevel::Blocked || stopped_by_guard)
+    {
         return NextStep::OfficialObserved;
     }
     if doctor.descriptor_anomaly {
@@ -102,7 +98,7 @@ fn next_step(state: Option<&State>) -> NextStep {
     }
     if checks.usb == CheckLevel::Attention
         && checks.bulk == CheckLevel::Attention
-        && doctor.usb == "匹配父设备 0 / MI_00 0 / MI_03 0；请检查副屏供电与 USB 连接。"
+        && doctor.connection_evidence == Some(ConnectionEvidence::NoMatchingDevice)
     {
         return NextStep::NoDevice;
     }
@@ -111,7 +107,7 @@ fn next_step(state: Option<&State>) -> NextStep {
         // driver property. Tell the user what to verify, not to replace it.
         return NextStep::DriverUnconfirmed;
     }
-    if checks.official == CheckLevel::Blocked {
+    if checks.official == CheckLevel::Blocked || stopped_by_guard {
         return NextStep::OfficialUnconfirmed;
     }
     if checks.usb == CheckLevel::Ready
