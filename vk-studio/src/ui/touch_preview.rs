@@ -32,6 +32,7 @@ pub(super) struct Preview {
     wipe: wipe_lock::WipeLock,
     standby: standby::Standby,
     controls_open: bool,
+    brightness: quick_controls::Brightness,
 }
 
 impl Preview {
@@ -201,6 +202,10 @@ impl Preview {
                             self.flipped,
                         );
                     }
+                    // Leave a layer between the board and its controls. A level
+                    // selected this frame shades only board pixels, never the drawer.
+                    let shade = (!black && (self.controls_open || self.brightness.shade().is_some()))
+                        .then(|| painter.add(egui::Shape::Noop));
                     if self.wipe.locked() && corner.is_positive() {
                         let painter = ui.painter().with_clip_rect(corner);
                         painter.rect_filled(corner, 5., paint.control);
@@ -213,14 +218,26 @@ impl Preview {
                         );
                     }
                     if self.controls_open
-                        && let Some(action) = quick_controls::show(ui, paint, visible, controls_were_open)
+                        && let Some(action) = quick_controls::show(
+                            ui, paint, visible, controls_were_open, self.brightness,
+                        )
                     {
-                        self.controls_open = false;
-                        self.cancel();
-                        if let quick_controls::Action::Black = action {
-                            self.standby.toggle();
-                            paint_black();
+                        match action {
+                            quick_controls::Action::Brightness(level) => self.brightness = level,
+                            quick_controls::Action::Return | quick_controls::Action::Black => {
+                                self.controls_open = false;
+                                self.cancel();
+                                if let quick_controls::Action::Black = action {
+                                    self.standby.toggle();
+                                    paint_black();
+                                }
+                            }
                         }
+                    }
+                    if !self.standby.is_black()
+                        && let (Some(index), Some(color)) = (shade, self.brightness.shade())
+                    {
+                        painter.set(index, egui::Shape::rect_filled(rect, 0., color));
                     }
                     if self.standby.is_black() {
                         ui.add(egui::Label::new(STANDBY_HINT).truncate())
@@ -1706,6 +1723,81 @@ mod tests {
             GestureKind::Swipe(Direction::Down),
         );
         label_pos(&out, "离线预演页 1/2 · 工作画布");
+        assert_eq!(f.app.draft, original);
+        assert_eq!(f.app.preview_demand.load(Ordering::Relaxed), PREVIEW_OFF);
+        assert!(!f.app.history.available(false));
+        assert!(f.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn real_quick_brightness_only_dims_board_pixels_and_resets_on_exit() {
+        let mut f = BoardFixture::new();
+        let original = f.app.draft.clone();
+        let out = f.open();
+        let top = board_pos(&out, 460., 25.);
+        let inner = board_pos(&out, 460., 176.);
+        let probe = board_pos(&out, 105., 271.);
+        // Software-composite a flat board pixel from the actual clipped draw
+        // rectangles in order. The probe avoids guides, cards, and controls.
+        let pixel = |out: &egui::FullOutput| {
+            use egui::Color32;
+            let mut rgba = Color32::TRANSPARENT;
+            let mut board_seen = false;
+            for clipped in &out.shapes {
+                if let egui::Shape::Rect(r) = &clipped.shape
+                    && r.rect.width() > 650.
+                    && r.rect.height() > 220.
+                    && r.rect.contains(probe)
+                    && clipped.clip_rect.contains(probe)
+                {
+                    let [r, g, b, a] = r.fill.to_array();
+                    let over = |src: u8, dst: u8| {
+                        src.saturating_add(
+                            ((u16::from(dst) * u16::from(255 - a) + 127) / 255) as u8,
+                        )
+                    };
+                    let [dr, dg, db, da] = rgba.to_array();
+                    rgba = Color32::from_rgba_premultiplied(
+                        over(r, dr),
+                        over(g, dg),
+                        over(b, db),
+                        over(a, da),
+                    );
+                    board_seen = true;
+                }
+            }
+            assert!(board_seen);
+            rgba
+        };
+        let original_pixel = pixel(&out);
+        assert_ne!(original_pixel, egui::Color32::BLACK);
+        drag_board(&mut f, top, inner);
+        let out = f.draw(0.1, vec![]);
+        let out = f.draw(0.1, click(label_pos(&out, "50%")));
+        let half = pixel(&out);
+        let out = f.draw(0.1, click(label_pos(&out, "25%")));
+        let quarter = pixel(&out);
+        assert!(
+            0 < quarter.r() && quarter.r() < half.r() && half.r() < original_pixel.r(),
+            "25% {quarter:?}, 50% {half:?}, 100% {original_pixel:?}"
+        );
+        let out = f.draw(0.1, click(label_pos(&out, "100%")));
+        assert_eq!(pixel(&out), original_pixel);
+        let out = f.draw(0.1, click(label_pos(&out, "25%")));
+        let out = f.draw(0.1, click(label_pos(&out, quick_controls::BLACK)));
+        assert_eq!(pixel(&out), egui::Color32::BLACK);
+        let out = f.draw(0.1, vec![]);
+        assert_eq!(pixel(&out), egui::Color32::BLACK);
+        let out = f.draw(0.1, click(label_pos(&out, STANDBY_EXIT)));
+        assert_eq!(pixel(&out), quarter);
+        f.lock(&out);
+        let out = drag_board(&mut f, top, inner);
+        assert!(!f.app.touch_preview.controls_open);
+        assert_eq!(pixel(&out), quarter);
+        f.draw(0.1, click(label_pos(&out, "关闭触控测试")));
+        assert!(!f.app.touch_preview.is_open());
+        let out = f.open();
+        assert_eq!(pixel(&out), original_pixel);
         assert_eq!(f.app.draft, original);
         assert_eq!(f.app.preview_demand.load(Ordering::Relaxed), PREVIEW_OFF);
         assert!(!f.app.history.available(false));
