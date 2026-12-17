@@ -1117,6 +1117,101 @@ mod tests {
     }
 
     #[test]
+    fn actual_device_disk_detail_reads_only_the_tapped_volume() {
+        use crate::ui::tests::state;
+        use vk_core::{
+            config::{Card, CardPlacement, Metric},
+            disk_capacity::{DiskSpace, DiskVolume},
+        };
+
+        let mut board = BoardFixture::new();
+        board.app.draft.display.flip = false;
+        board.app.draft.cards[0].metric = Metric::Disk;
+        board.app.draft.cards[0].disk_letter = Some('D');
+        board.app.draft.cards[0].locked = true;
+        board.app.draft.cards.push(Card {
+            placement: Some(CardPlacement {
+                x: 100,
+                y: 115,
+                width: 150,
+                height: 135,
+            }),
+            ..Card::metric(Metric::Disk)
+        });
+        let original = board.app.draft.clone();
+        let out = board.open();
+        let explicit = |out: &egui::FullOutput| board_pos(out, 470., 170.);
+        let automatic = |out: &egui::FullOutput| board_pos(out, 170., 170.);
+        let check = |board: &BoardFixture, out: &egui::FullOutput, fields: &str| {
+            let expected = format!("磁盘容量 读数快照 · {fields}");
+            assert_eq!(board.app.touch_preview.pages.details().label(), expected);
+            label_pos(out, &expected);
+        };
+        let absent = "盘符 D: · 总量 -- · 可用 --";
+        let zero = "盘符 D: · 总量 32.0 GiB · 可用 0.0 GiB";
+        let newer = "盘符 D: · 总量 32.0 GiB · 可用 7.0 GiB";
+        let auto = "盘符 C: · 总量 64.0 GiB · 可用 4.0 GiB";
+
+        let out = board.draw(0.1, click(explicit(&out)));
+        check(&board, &out, absent);
+
+        let mut status = state("touch-disk", 1);
+        status.config = original.clone();
+        status.reading.disk_volumes = vec![
+            DiskVolume {
+                letter: 'C',
+                space: DiskSpace::new(64 << 30, 4 << 30),
+            },
+            DiskVolume {
+                letter: 'D',
+                space: DiskSpace::new(32 << 30, 0),
+            },
+        ];
+        status.reading.disk_read_bps = Some(0.);
+        status.reading.disk_write_bps = Some(1024.);
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, click(explicit(&out)));
+        check(&board, &out, zero);
+        status.reading.disk_volumes[1].space = DiskSpace::new(32 << 30, 7 << 30);
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, zero);
+        let out = board.draw(0.1, click(automatic(&out)));
+        check(&board, &out, auto);
+        let volume = status.reading.disk_volumes.pop().unwrap();
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, click(explicit(&out)));
+        check(&board, &out, absent);
+
+        status.reading.disk_volumes.push(volume);
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, absent);
+        let out = board.draw(0.1, click(explicit(&out)));
+        check(&board, &out, newer);
+        status.sample_stale = true;
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, absent);
+        status.sample_stale = false;
+        board.app.apply_status(status);
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, absent);
+        let out = board.draw(0.1, click(explicit(&out)));
+        check(&board, &out, newer);
+
+        let out = board.lock(&out);
+        let out = board.draw(0.1, click(automatic(&out)));
+        check(&board, &out, newer);
+        board.draw(0.1, click(label_pos(&out, "关闭触控测试")));
+        assert!(!board.app.touch_preview.is_open());
+        assert_eq!(board.app.draft, original);
+        assert_eq!(board.app.active, 0);
+        assert!(!board.app.history.available(false));
+        assert!(board.jobs.try_recv().is_err());
+    }
+
+    #[test]
     fn real_offline_wipe_lock_blocks_gestures_then_holds_at_physical_corner() {
         let mut f = BoardFixture::new();
         let original = f.app.draft.clone();
