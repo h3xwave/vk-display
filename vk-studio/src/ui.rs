@@ -33,6 +33,7 @@ mod theme_io;
 mod theme_preview;
 mod touch_preview;
 mod transient_banner;
+mod video_import;
 mod wallpaper;
 #[cfg(windows)]
 pub mod win;
@@ -324,6 +325,7 @@ struct App {
     confirm_start: Option<AutostartConfirmation>,
     descriptor_help: bool,
     wallpaper: wallpaper::CropPreview,
+    video_import: video_import::VideoImport,
     local_json_form: local_json::Form,
     text_font_path: String,
     #[cfg(windows)]
@@ -420,6 +422,7 @@ impl App {
             confirm_start: None,
             descriptor_help: false,
             wallpaper: wallpaper::CropPreview::default(),
+            video_import: video_import::VideoImport::default(),
             local_json_form: local_json::Form::default(),
             text_font_path: String::new(),
             #[cfg(windows)]
@@ -1156,6 +1159,8 @@ impl App {
                 u.separator();
                 u.add(egui::Slider::new(&mut b.effect_speed, 1..=10).text("速度"));
                 u.add(egui::Slider::new(&mut b.effect_opacity, 0..=100).text("透明度 %"));
+            }
+            if b.effect != Effect::Off || vk_core::video_wallpaper::is_clip(&b.path) {
                 u.add(egui::Slider::new(&mut b.effect_fps, 1..=15).text("动效 FPS"));
                 u.checkbox(&mut b.pause_fullscreen, "全屏时暂停动效");
             }
@@ -1179,11 +1184,12 @@ impl App {
         ui.add_space(2.);
         inspector::title(ui, "本地壁纸", paint);
         inspector::section(ui, paint, |ui| {
-            ui.label(eyebrow("使用本地图片作为底图。", paint));
+            self.video_import.show(ui, b, &self.path);
+            ui.label(eyebrow("静态图片或已导入的本地缓存", paint));
             ui.add(
                 egui::TextEdit::singleline(&mut b.path)
                     .desired_width((ui.available_width() - 2.).max(30.))
-                    .hint_text("本地图片路径"),
+                    .hint_text("本地图片路径；视频请在上方导入"),
             );
             ui.horizontal_wrapped(|u| {
                 #[cfg(windows)]

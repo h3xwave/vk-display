@@ -382,7 +382,8 @@ impl FrameMotion {
             return Self::default();
         }
         let motion = Self {
-            background: cfg.background.effect != Effect::Off,
+            background: cfg.background.effect != Effect::Off
+                || vk_core::video_wallpaper::is_clip(&cfg.background.path),
             instrument: has_animated_instruments(cfg, reading),
             temperature: has_breathing_temperature_warnings(cfg, reading),
             image: animated_image,
@@ -391,6 +392,10 @@ impl FrameMotion {
             return Self::default();
         }
         motion
+    }
+
+    fn picture_clock(&self, cfg: &Config) -> bool {
+        self.image || (self.background && vk_core::video_wallpaper::is_clip(&cfg.background.path))
     }
 
     fn active(&self) -> bool {
@@ -964,7 +969,7 @@ pub fn run(
                 image_page_changed,
                 controls_changed || resume_ready,
             );
-            let next_motion = FrameMotion::current(
+            let mut next_motion = FrameMotion::current(
                 output_cfg,
                 &reading,
                 animated_image,
@@ -980,11 +985,14 @@ pub fn run(
                     was_fullscreen
                 },
             );
+            if renderer.video_failed() && output_cfg.background.effect == Effect::Off {
+                next_motion.background = false;
+            }
             if motion.temperature && !next_motion.temperature {
                 renderer.hold_temperature_breathing();
             }
             motion = next_motion;
-            image_time = image_clock.at(Instant::now(), motion.image);
+            image_time = image_clock.at(Instant::now(), motion.picture_clock(output_cfg));
             if motion.image && std::mem::take(&mut gif_rates_dirty) {
                 renderer.update_gif_rates(output_cfg, &reading, profile_root, image_time);
                 if !image_page_changed {
@@ -999,6 +1007,7 @@ pub fn run(
                     || motion.instrument
                     || motion.temperature
                     || image_due
+                    || (renderer.loading_video() && !paused && !output_black)
                     || updated
                     || !cfg.display.dirty_check,
                 redraw_now,
@@ -1037,7 +1046,7 @@ pub fn run(
                     &mut published,
                     rotation.page(),
                 );
-                renderer.set_image_time(image_time, tick && motion.image);
+                renderer.set_image_time(image_time, tick && motion.picture_clock(output_cfg));
                 let started = Instant::now();
                 let pixels = renderer.render_live(
                     output_cfg,
@@ -4095,6 +4104,47 @@ mod tests {
             2,
             "preserve existing background motion rate"
         );
+    }
+
+    #[test]
+    fn video_uses_the_selected_motion_cadence_and_freezes_with_the_display_clock() {
+        let mut cfg = Config::default();
+        cfg.background.effect = Effect::Off;
+        cfg.background.path = "vk-clip-00000000000000000000000000000000.vkwall".into();
+        cfg.background.effect_fps = 11;
+        cfg.background.pause_fullscreen = true;
+        let motion = |paused, black, fullscreen| {
+            FrameMotion::current(&cfg, &Reading::default(), false, paused, black, || {
+                fullscreen
+            })
+        };
+        let running = motion(false, false, false);
+        assert!(running.background && running.picture_clock(&cfg));
+        assert_eq!(running.fps(&cfg), 11);
+        let mut clock = ImageTime::default();
+        let start = Instant::now();
+        assert_eq!(clock.at(start, running.picture_clock(&cfg)), Duration::ZERO);
+        for (i, suppressed) in [
+            motion(true, false, false),
+            motion(false, true, false),
+            motion(false, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!suppressed.active() && !suppressed.picture_clock(&cfg));
+            assert_eq!(
+                clock.at(start + Duration::from_secs(i as u64 + 1), false),
+                Duration::from_secs(1)
+            );
+        }
+        assert_eq!(
+            clock.at(start + Duration::from_secs(7), running.picture_clock(&cfg)),
+            Duration::from_secs(1)
+        );
+        cfg.background.path = "static.png".into();
+        let still = FrameMotion::current(&cfg, &Reading::default(), false, false, false, || false);
+        assert!(!still.background && !still.picture_clock(&cfg));
     }
 
     #[test]

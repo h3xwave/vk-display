@@ -58,6 +58,14 @@ pub fn choose_image() -> Option<String> {
     choose_with_filter("图像\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0\0")
 }
 
+pub fn choose_ffmpeg() -> Option<String> {
+    choose_with_filter("可信 FFmpeg 7.1+ 程序\0ffmpeg.exe\0\0")
+}
+
+pub fn choose_video() -> Option<String> {
+    choose_with_filter("本地 MP4 / WebM 视频\0*.mp4;*.webm\0\0")
+}
+
 pub fn choose_card_image(slot: vk_core::image_card::ImageSlot) -> Option<String> {
     use vk_core::image_card::ImageSlot;
     choose_with_filter(match slot {
