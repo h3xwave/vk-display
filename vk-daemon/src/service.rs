@@ -1419,27 +1419,21 @@ pub fn run(
                         }
                     }
                 }
-                Request::PushNumber {
-                    instance: req,
-                    base,
-                    generation,
-                    value,
-                } => {
+                request @ (Request::PushNumber { .. } | Request::PushBoundNumber { .. }) => {
                     state = false;
-                    if req != instance || base != version.number {
-                        response = Response::err("后台或配置已变更，请刷新后重试");
-                    } else if output_black
-                        || output_stopped(&cfg, &session_blank, sleep.asleep, paused, black)
+                    let active = local_number::SingleNumberContext {
+                        profile: config_identity,
+                        instance: &instance,
+                        revision: version.number,
+                        stopped: output_black
+                            || output_stopped(&cfg, &session_blank, sleep.asleep, paused, black),
+                    };
+                    match number_input.submit_single(request, active, Instant::now(), &mut reading)
                     {
-                        response = Response::err("输出已暂停或清黑，未接受本机数值");
-                    } else {
-                        match number_input.push(generation, value, Instant::now(), &mut reading) {
-                            Ok(changed) => {
-                                updated |=
-                                    changed && local_number::visible_on(rotation.output(&cfg));
-                            }
-                            Err(error) => response = Response::err(error),
+                        Ok(changed) => {
+                            updated |= changed && local_number::visible_on(rotation.output(&cfg));
                         }
+                        Err(error) => response = Response::err(error),
                     }
                 }
                 Request::SetNumberPairInput {

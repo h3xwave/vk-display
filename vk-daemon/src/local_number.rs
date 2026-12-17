@@ -2,12 +2,19 @@
 use std::time::{Duration, Instant};
 use vk_core::{
     config::{Config, Metric},
-    ipc::NumberInputStatus,
+    ipc::{ConfigIdentity, NumberInputStatus, Request},
     local_number::{Pair, Value},
     monitor::{Reading, template},
 };
 
 const LIVE_FOR: Duration = Duration::from_secs(15);
+
+pub(super) struct SingleNumberContext<'a> {
+    pub profile: Option<ConfigIdentity>,
+    pub instance: &'a str,
+    pub revision: u64,
+    pub stopped: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Source {
@@ -59,6 +66,41 @@ impl Source {
             self.expires = None;
         }
         Ok(cleared)
+    }
+
+    /// The service loop calls this for both single-value wire operations.
+    /// Check the frozen target before touching the one existing value source.
+    pub(super) fn submit_single(
+        &mut self,
+        request: Request,
+        active: SingleNumberContext<'_>,
+        now: Instant,
+        reading: &mut Reading,
+    ) -> Result<bool, &'static str> {
+        let (generation, value) = match request {
+            Request::PushNumber {
+                instance,
+                base,
+                generation,
+                value,
+            } => {
+                if instance != active.instance || base != active.revision {
+                    return Err("后台或配置已变更，请刷新后重试");
+                }
+                (generation, value)
+            }
+            Request::PushBoundNumber { target, value } => {
+                if !target.matches_current(active.profile, active.instance, active.revision) {
+                    return Err("后台或工作配置已变更，未接受绑定数值");
+                }
+                (target.generation(), value)
+            }
+            _ => unreachable!("only single-value requests use this handler"),
+        };
+        if active.stopped {
+            return Err("输出已暂停或清黑，未接受本机数值");
+        }
+        self.push(generation, value, now, reading)
     }
 
     pub(super) fn push(
@@ -130,6 +172,128 @@ pub(super) fn visible_on(cfg: &Config) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_single_number_checks_the_live_slot_instance_revision_and_existing_permission() {
+        use vk_core::ipc::BoundNumberTarget;
+
+        fn profile(byte: u8) -> ConfigIdentity {
+            serde_json::from_value(serde_json::to_value([byte; 16]).unwrap()).unwrap()
+        }
+
+        let a = profile(17);
+        let b = profile(18);
+        let run = "a".repeat(32);
+        let old_run = "b".repeat(32);
+        let context = |profile, instance, revision, stopped| SingleNumberContext {
+            profile,
+            instance,
+            revision,
+            stopped,
+        };
+        let current = || context(Some(a), &run, 8, false);
+        let mut source = Source::default();
+        let mut reading = Reading::default();
+        let now = Instant::now();
+        let zero = Value::try_from(0.).unwrap();
+        let seven = Value::try_from(7.).unwrap();
+
+        let bind = |generation| -> BoundNumberTarget {
+            serde_json::from_value(serde_json::json!({
+                "profile": a, "instance": run, "base": 8, "generation": generation,
+            }))
+            .unwrap()
+        };
+        let disabled = bind(0);
+        assert!(
+            source
+                .submit_single(disabled.request(zero), current(), now, &mut reading)
+                .is_err()
+        );
+        assert_eq!(source.status(), NumberInputStatus::default());
+        assert!(reading.local_number.is_none());
+
+        source.set_enabled(0, true, &mut reading).unwrap();
+        let first = source.status();
+        let pinned = bind(first.generation);
+        assert!(
+            source
+                .submit_single(pinned.request(zero), current(), now, &mut reading)
+                .unwrap()
+        );
+        assert_eq!(reading.local_number, Some(zero));
+        assert_eq!(source.status(), first);
+
+        let later = now + Duration::from_secs(1);
+        for invalid in [
+            context(Some(b), &run, 8, false),
+            context(None, &run, 8, false),
+            context(Some(a), &old_run, 8, false),
+            context(Some(a), &run, 9, false),
+            context(Some(a), &run, 8, true),
+        ] {
+            assert!(
+                source
+                    .submit_single(pinned.request(seven), invalid, later, &mut reading)
+                    .is_err()
+            );
+            assert_eq!(reading.local_number, Some(zero));
+            assert_eq!(source.status(), first);
+        }
+        // A denied request cannot refresh the original value. This is the
+        // display lifetime, not an authorization lease.
+        assert!(!source.expire(now + LIVE_FOR - Duration::from_millis(1), &mut reading));
+        assert!(source.expire(now + LIVE_FOR, &mut reading));
+        assert!(reading.local_number.is_none());
+        assert_eq!(source.status(), first);
+
+        let later = now + LIVE_FOR + Duration::from_secs(2);
+        assert!(
+            source
+                .submit_single(pinned.request(zero), current(), later, &mut reading)
+                .unwrap()
+        );
+        assert!(
+            source
+                .set_enabled(first.generation, false, &mut reading)
+                .unwrap()
+        );
+        assert!(reading.local_number.is_none());
+        assert!(
+            source
+                .submit_single(pinned.request(seven), current(), later, &mut reading)
+                .is_err()
+        );
+
+        source
+            .set_enabled(source.status().generation, true, &mut reading)
+            .unwrap();
+        let renewed = source.status();
+        // The unchanged legacy CLI may use its freshly-observed generation.
+        assert!(
+            source
+                .submit_single(
+                    Request::PushNumber {
+                        instance: run.clone(),
+                        base: 8,
+                        generation: renewed.generation,
+                        value: seven,
+                    },
+                    current(),
+                    later,
+                    &mut reading,
+                )
+                .unwrap()
+        );
+        // Even for the same profile and run, an old trusted pin is not refreshed.
+        assert!(
+            source
+                .submit_single(pinned.request(zero), current(), later, &mut reading)
+                .is_err()
+        );
+        assert_eq!(reading.local_number, Some(seven));
+        assert_eq!(source.status(), renewed);
+    }
 
     #[test]
     fn local_number_pair_requires_separate_permission_and_replaces_only_whole_payloads() {

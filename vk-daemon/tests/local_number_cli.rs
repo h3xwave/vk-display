@@ -258,6 +258,74 @@ fn local_number_cli_uses_real_output_and_does_not_return_the_value() {
 
 #[test]
 #[cfg_attr(not(windows), ignore = "uses native Windows named-pipe simulation")]
+fn bound_single_number_uses_the_saved_slot_and_never_rebinds_on_windows() {
+    use vk_core::local_number::Value;
+
+    let root = std::env::temp_dir().join(random_id().unwrap());
+    fs::create_dir(&root).unwrap();
+    let path = root.join("bound.toml");
+    let other = root.join("bound.backup");
+    let mut cfg = Config {
+        cards: vec![Card {
+            text_template: "BOUND #{cli.value}".into(),
+            ..Card::metric(Metric::Text)
+        }],
+        ..Config::default()
+    };
+    cfg.background.effect = Effect::Off;
+    cfg.save(&path).unwrap();
+    cfg.save(&other).unwrap();
+
+    let (mock, ep, first) = Mock::launch(root, &path);
+    let missing = wait(|| pixels(&ep));
+    let allowed = enable(&ep, first, true);
+    let consent = allowed.number_input.unwrap();
+    let pinned = ep
+        .pin_single_number(&allowed.instance, allowed.revision, consent)
+        .unwrap();
+    let zero = Value::try_from(0.).unwrap();
+    let ack = ep.send(pinned.request(zero)).unwrap();
+    assert!(ack.ok && ack.state.is_none() && ack.error.is_none());
+    let bound_zero = wait(|| pixels(&ep).filter(|pixels| *pixels != missing));
+
+    // Both files have the same transport key and address, but only one slot
+    // was used to start the fixture. No ordinary write should be substituted.
+    let other = Endpoint::client(&other).unwrap();
+    let wrong = other
+        .pin_single_number(&allowed.instance, allowed.revision, consent)
+        .unwrap();
+    let nonzero = Value::try_from(17.25).unwrap();
+    let denied = other.send(wrong.request(nonzero)).unwrap();
+    assert!(!denied.ok && denied.state.is_none());
+    assert!(denied.error.unwrap().contains("工作配置"));
+    assert_eq!(wait(|| pixels(&ep)), bound_zero);
+
+    let revoked = enable(&ep, allowed, false);
+    assert_eq!(
+        wait(|| pixels(&ep).filter(|pixels| *pixels == missing)),
+        missing
+    );
+    let renewed = enable(&ep, revoked, true);
+    assert_ne!(renewed.number_input, Some(consent));
+    let stale = ep.send(pinned.request(nonzero)).unwrap();
+    assert!(!stale.ok && stale.state.is_none());
+    assert!(stale.error.unwrap().contains("授权已变更"));
+    let after = ep.send(Request::State).unwrap().state.unwrap();
+    assert_eq!(after.number_input, renewed.number_input);
+    assert_eq!(wait(|| pixels(&ep)), missing);
+
+    // Compare the exact software zero image against an intentional legacy
+    // CLI write, not just a different frame or a successful acknowledgement.
+    assert!(push(&path, "0").status.success());
+    assert_eq!(
+        wait(|| pixels(&ep).filter(|pixels| *pixels != missing)),
+        bound_zero
+    );
+    mock.retire(&ep, after);
+}
+
+#[test]
+#[cfg_attr(not(windows), ignore = "uses native Windows named-pipe simulation")]
 fn local_number_pair_cli_uses_real_output_without_exposing_pair_values() {
     let root = std::env::temp_dir().join(random_id().unwrap());
     fs::create_dir(&root).unwrap();

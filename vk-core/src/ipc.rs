@@ -1,3 +1,4 @@
+mod bound_number;
 #[cfg(any(windows, target_os = "linux"))]
 mod config_identity_deadline;
 mod diagnostic_profile;
@@ -7,6 +8,7 @@ use crate::{
     diagnostics::context::RecentEventCounts,
     monitor::{HwinfoIssue, LhmIssue, Reading},
 };
+pub use bound_number::BoundNumberTarget;
 pub use diagnostic_profile::{ConfigIdentity, DiagnosticProfile};
 use interprocess::local_socket::{
     GenericNamespaced, Listener, ListenerNonblockingMode, ListenerOptions, Stream, prelude::*,
@@ -74,6 +76,11 @@ pub enum Request {
         instance: String,
         base: u64,
         generation: u64,
+        value: crate::local_number::Value,
+    },
+    /// Submit one value with a trusted caller's frozen startup profile and consent.
+    PushBoundNumber {
+        target: BoundNumberTarget,
         value: crate::local_number::Value,
     },
     /// Additional, explicit consent while the local number switch is enabled.
