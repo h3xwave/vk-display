@@ -159,6 +159,37 @@ fn local_number_pair_stdin_cli_checks_one_json_before_trying_local_control() {
 
 #[test]
 #[cfg_attr(not(windows), ignore = "uses native Windows named-pipe simulation")]
+fn config_identity_confirms_only_the_running_profile_without_changing_number_permission() {
+    let root = std::env::temp_dir().join(random_id().unwrap());
+    fs::create_dir(&root).unwrap();
+    let path = root.join("fixture.toml");
+    let other = root.join("fixture.backup");
+    let sample = Config::default().to_toml().unwrap();
+    fs::write(&path, &sample).unwrap();
+    fs::write(&other, &sample).unwrap();
+
+    let (_mock, ep, first) = Mock::launch(root, &path);
+    assert!(!first.number_input.unwrap().enabled);
+    assert!(ep.confirm_config_identity(&first.instance).unwrap());
+
+    let other = Endpoint::client(&other).unwrap();
+    // The legacy endpoint can address the same daemon, but it cannot attest
+    // that the daemon started with the other slot.
+    let legacy = other.send(Request::State).unwrap().state.unwrap();
+    assert_eq!(legacy.instance, first.instance);
+    assert!(!other.confirm_config_identity(&first.instance).unwrap());
+    assert!(!ep.confirm_config_identity(&random_id().unwrap()).unwrap());
+
+    let after = ep.send(Request::State).unwrap().state.unwrap();
+    assert_eq!(after.instance, first.instance);
+    assert_eq!(after.revision, first.revision);
+    assert_eq!(after.number_input, first.number_input);
+    assert_eq!(after.number_pair_input, first.number_pair_input);
+    assert_eq!(fs::read_to_string(path).unwrap(), sample);
+}
+
+#[test]
+#[cfg_attr(not(windows), ignore = "uses native Windows named-pipe simulation")]
 fn local_number_cli_uses_real_output_and_does_not_return_the_value() {
     let root = std::env::temp_dir().join(random_id().unwrap());
     fs::create_dir(&root).unwrap();

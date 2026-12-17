@@ -643,6 +643,9 @@ pub fn run(
     let diagnostic_profile = control
         .as_ref()
         .and_then(|(ep, _)| ep.diagnostic_profile(&instance));
+    let config_identity = control
+        .as_ref()
+        .and_then(|(ep, _)| ep.config_identity(&instance));
     let mut sink = match (&opts.guided_usb, guided_deadline) {
         (Some(approval), Some(deadline)) => Sink::new_usb_confirmed(approval.target, deadline)?,
         _ => Sink::new(opts.usb)?,
@@ -1331,6 +1334,15 @@ pub fn run(
             let mut live_preview_reply = false;
             match rq {
                 Request::State => {}
+                Request::CheckConfigIdentity { expected } => {
+                    let quitting = quit.load(Ordering::Relaxed);
+                    let actual = if quitting { None } else { config_identity };
+                    let _ = ep.reply_config_identity(&mut stream, actual, expected);
+                    if quitting {
+                        break;
+                    }
+                    continue;
+                }
                 Request::DiagnosticContext {
                     instance: requested,
                     profile: requested_profile,

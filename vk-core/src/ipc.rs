@@ -5,7 +5,7 @@ use crate::{
     diagnostics::context::RecentEventCounts,
     monitor::{HwinfoIssue, LhmIssue, Reading},
 };
-pub use diagnostic_profile::DiagnosticProfile;
+pub use diagnostic_profile::{ConfigIdentity, DiagnosticProfile};
 use interprocess::local_socket::{
     GenericNamespaced, Listener, ListenerNonblockingMode, ListenerOptions, Stream, prelude::*,
 };
@@ -37,6 +37,10 @@ pub struct Envelope {
 pub enum Request {
     State,
     Probe,
+    /// A read-only comparison with the resolved startup slot of this daemon.
+    CheckConfigIdentity {
+        expected: ConfigIdentity,
+    },
     ShowBanner {
         instance: String,
         base: u64,
@@ -681,6 +685,21 @@ struct DiagnosticContextReply {
     event_counts: Option<RecentEventCounts>,
 }
 
+// Unique reply: an old daemon's generic success or State must never match.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigIdentityReply {
+    config_identity_matches: bool,
+}
+
+impl ConfigIdentityReply {
+    fn compare(actual: Option<ConfigIdentity>, expected: ConfigIdentity) -> Self {
+        Self {
+            config_identity_matches: actual == Some(expected),
+        }
+    }
+}
+
 pub struct Endpoint {
     root: PathBuf,
     profile_name: Option<OsString>,
@@ -766,6 +785,18 @@ impl Endpoint {
     pub fn send(&self, cmd: Request) -> io::Result<Response> {
         self.transact(cmd)
     }
+    /// Check the selected config slot for a caller's already-known instance.
+    /// No config, status, or authorization data is requested or returned.
+    /// An older daemon or an I/O error cannot confirm a match.
+    pub fn confirm_config_identity(&self, instance: &str) -> io::Result<bool> {
+        let Some(expected) = self.config_identity(instance) else {
+            return Ok(false);
+        };
+        let reply: ConfigIdentityReply =
+            self.transact(Request::CheckConfigIdentity { expected })?;
+        Ok(reply.config_identity_matches)
+    }
+
     /// Only call on an explicit local opt-in. No capability probe or status
     /// poll calls this operation; legacy daemons may not recognize it.
     pub fn diagnostic_context(
@@ -839,6 +870,20 @@ impl Endpoint {
     }
     pub fn reply(&self, s: &mut Stream, r: &Response) -> io::Result<()> {
         write_packet(&mut Deadline::new(s, PACKET_TIMEOUT), r)
+    }
+
+    /// Reply to a dedicated identity request accepted by `request`. The
+    /// comparison is only against the daemon's resolved startup slot.
+    pub fn reply_config_identity(
+        &self,
+        s: &mut Stream,
+        actual: Option<ConfigIdentity>,
+        expected: ConfigIdentity,
+    ) -> io::Result<()> {
+        write_packet(
+            &mut Deadline::new(s, PACKET_TIMEOUT),
+            &ConfigIdentityReply::compare(actual, expected),
+        )
     }
 
     /// Reply only to the dedicated diagnostic request accepted by `request`.
@@ -996,6 +1041,97 @@ mod tests {
     fn declared_size_must_be_bounded() {
         assert!(read_packet::<Envelope>(&mut &u32::MAX.to_le_bytes()[..]).is_err());
         assert!(read_packet::<Envelope>(&mut &[0; 4][..]).is_err());
+    }
+
+    #[test]
+    fn config_identity_reply_is_boolean_only_and_rejects_legacy_replies() {
+        struct TimedOut;
+
+        impl Read for TimedOut {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(ErrorKind::TimedOut.into())
+            }
+        }
+
+        let expected: ConfigIdentity =
+            serde_json::from_value(serde_json::to_value([11; 16]).unwrap()).unwrap();
+        let other: ConfigIdentity =
+            serde_json::from_value(serde_json::to_value([12; 16]).unwrap()).unwrap();
+        for (actual, matches) in [(None, false), (Some(other), false), (Some(expected), true)] {
+            let reply = ConfigIdentityReply::compare(actual, expected);
+            assert_eq!(
+                serde_json::to_value(&reply).unwrap(),
+                serde_json::json!({"config_identity_matches": matches})
+            );
+            let mut frame = Vec::new();
+            write_packet(&mut frame, &reply).unwrap();
+            assert_eq!(
+                read_packet::<ConfigIdentityReply>(&mut &frame[..])
+                    .unwrap()
+                    .config_identity_matches,
+                matches
+            );
+        }
+        for legacy in [
+            serde_json::to_value(Response::ok()).unwrap(),
+            serde_json::json!({"event_counts": null}),
+            serde_json::json!({"config_identity_matches": true, "state": null}),
+        ] {
+            let mut frame = Vec::new();
+            write_packet(&mut frame, &legacy).unwrap();
+            assert!(read_packet::<ConfigIdentityReply>(&mut &frame[..]).is_err());
+        }
+        assert_eq!(
+            read_packet::<ConfigIdentityReply>(&mut TimedOut)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::TimedOut
+        );
+        assert_eq!(
+            serde_json::to_value(Request::State).unwrap(),
+            serde_json::json!({"op":"state"})
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn config_identity_client_handles_legacy_close_and_pipe_read_timeout() {
+        for timeout in [false, true] {
+            let dir = std::env::temp_dir().join(random_id().unwrap());
+            let config = dir.join("fixture.toml");
+            let (server, listener) = Endpoint::server(&config).unwrap();
+            fs::write(&config, Config::default().to_toml().unwrap()).unwrap();
+            let worker = std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok(stream) => break stream,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                            std::thread::sleep(Duration::from_millis(3));
+                        }
+                        Err(e) => panic!("unable to accept identity test connection: {e}"),
+                    }
+                };
+                assert!(matches!(
+                    server.request(&mut stream).unwrap(),
+                    Request::CheckConfigIdentity { .. }
+                ));
+                if timeout {
+                    std::thread::sleep(TIMEOUT + Duration::from_millis(250));
+                }
+                // A legacy server closes on an unknown op without issuing a reply.
+            });
+            let result = Endpoint::client(&config)
+                .unwrap()
+                .confirm_config_identity(&random_id().unwrap());
+            worker.join().unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            let error = result.expect_err("no reply cannot confirm an identity");
+            if timeout {
+                assert_eq!(error.kind(), ErrorKind::TimedOut);
+            }
+        }
     }
 
     #[cfg(windows)]
