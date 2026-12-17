@@ -227,7 +227,7 @@ impl App {
                 }
                 if let Some(rule) = &mut image.temperature_swap {
                     ui.horizontal_wrapped(|ui| {
-                        let temperature = rule.ram_threshold_percent.is_none();
+                        let temperature = rule.is_temperature();
                         for (sensor, label) in [
                             (TemperatureSensor::Cpu, "CPU 温度"),
                             (TemperatureSensor::Gpu, "GPU 温度"),
@@ -238,11 +238,33 @@ impl App {
                             {
                                 rule.sensor = sensor;
                                 rule.ram_threshold_percent = None;
+                                rule.load_threshold_percent = None;
                             }
                         }
-                        if ui.selectable_label(!temperature, "内存占用率").clicked() {
+                        for (sensor, label) in [
+                            (TemperatureSensor::Cpu, "CPU 负载"),
+                            (TemperatureSensor::Gpu, "GPU 负载"),
+                        ] {
+                            if ui
+                                .selectable_label(
+                                    rule.load_threshold_percent.is_some() && rule.sensor == sensor,
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                rule.sensor = sensor;
+                                rule.ram_threshold_percent = None;
+                                rule.load_threshold_percent
+                                    .get_or_insert(TemperatureSwap::DEFAULT_LOAD_THRESHOLD_PERCENT);
+                            }
+                        }
+                        if ui
+                            .selectable_label(rule.ram_threshold_percent.is_some(), "内存占用率")
+                            .clicked()
+                        {
                             rule.ram_threshold_percent
                                 .get_or_insert(TemperatureSwap::DEFAULT_RAM_THRESHOLD_PERCENT);
+                            rule.load_threshold_percent = None;
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
@@ -251,6 +273,12 @@ impl App {
                             ui.add(
                                 egui::DragValue::new(percent)
                                     .range(TemperatureSwap::RAM_THRESHOLD_RANGE)
+                                    .suffix(" %"),
+                            );
+                        } else if let Some(percent) = &mut rule.load_threshold_percent {
+                            ui.add(
+                                egui::DragValue::new(percent)
+                                    .range(TemperatureSwap::LOAD_THRESHOLD_RANGE)
                                     .suffix(" %"),
                             );
                         } else {
@@ -267,6 +295,8 @@ impl App {
                         ui.small(
                             "按未四舍五入的内存占用率判断。内存切图只在本机使用，不随主题分享。",
                         );
+                    } else if rule.load_threshold_percent.is_some() {
+                        ui.small("使用已有的当前负载读数。负载切图只在本机使用，不随主题分享。");
                     }
                     self.image_slot_controls(ui, ImageSlot::Alternate);
                 }
@@ -776,10 +806,49 @@ mod tests {
                 .ram_threshold_percent,
             Some(73)
         );
+        click(&mut app, "CPU 负载");
+        let current_rule = |app: &App| {
+            app.draft.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .temperature_swap
+                .clone()
+                .unwrap()
+        };
+        let cpu = current_rule(&app);
+        assert_eq!(cpu.sensor, TemperatureSensor::Cpu);
+        assert_eq!(cpu.load_threshold_percent, Some(80));
+        assert_eq!(cpu.ram_threshold_percent, None);
+        assert_eq!(cpu.alternate_path, "alternate.png");
+        click(&mut app, "80 %");
+        frame(
+            &mut app,
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text("0".into()),
+            ],
+        );
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        click(&mut app, "GPU 负载");
+        let gpu = current_rule(&app);
+        assert_eq!(gpu.sensor, TemperatureSensor::Gpu);
+        assert_eq!(gpu.load_threshold_percent, Some(0));
+        assert_eq!(gpu.threshold_c, cpu.threshold_c);
+        assert!(app.draft.validate().is_ok());
+
+        click(&mut app, "内存占用率");
+        let ram = current_rule(&app);
+        assert_eq!(ram.ram_threshold_percent, Some(80));
+        assert_eq!(ram.load_threshold_percent, None);
         click(&mut app, "GPU 温度");
         assert_eq!(
             app.draft, with_alternate,
             "temperature threshold and prior asset are preserved"
+        );
+        assert!(
+            jobs.try_recv().is_err(),
+            "changing condition does not reload either slot"
         );
 
         image::RgbaImage::from_pixel(6, 11, image::Rgba([4, 80, 118, 255]))
