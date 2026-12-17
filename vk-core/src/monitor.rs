@@ -189,6 +189,17 @@ pub enum HwinfoIssue {
     Unknown,
 }
 
+/// Proven outcomes of the existing, optional localhost LHM fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LhmIssue {
+    ConnectFailed,
+    ResponseUnusable,
+    NoUsableTemperature,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub cpu_name: String,
@@ -257,6 +268,9 @@ pub struct Reading {
     pub hwinfo_issue: Option<HwinfoIssue>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lhm: String,
+    /// Acquisition-only outcome; local Studio State carries a fixed category.
+    #[serde(skip)]
+    pub lhm_issue: Option<LhmIssue>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub adlx: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -338,6 +352,7 @@ impl Reading {
             hwinfo: self.hwinfo.clone(),
             hwinfo_issue: None,
             lhm: self.lhm.clone(),
+            lhm_issue: None,
             adlx: self.adlx.clone(),
             nvml: self.nvml.clone(),
             nvml_adapters: self.nvml_adapters.clone(),

@@ -3,7 +3,7 @@ mod shared;
 use crate::{
     config::{Config, MAX_CONFIG, random_id},
     diagnostics::context::RecentEventCounts,
-    monitor::{HwinfoIssue, Reading},
+    monitor::{HwinfoIssue, LhmIssue, Reading},
 };
 pub use diagnostic_profile::DiagnosticProfile;
 use interprocess::local_socket::{
@@ -528,6 +528,9 @@ pub struct State {
     /// Optional Studio-only guidance from an already acquired sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwinfo_issue: Option<HwinfoIssue>,
+    /// Local Studio guidance; never contains the endpoint or a sensor value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lhm_issue: Option<LhmIssue>,
     /// A bounded category, not a vendor error or a device identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_fault: Option<String>,

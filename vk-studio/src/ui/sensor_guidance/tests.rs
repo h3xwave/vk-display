@@ -53,20 +53,32 @@ fn the_actual_guidance_widget_renders_fixed_codes_for_synthetic_windows_readings
     let ctx = egui::Context::default();
     let paint = Paint::from(true, 0);
     let mut s = fresh();
-    for (issue, expected) in [
+    for (issue, lhm, expected) in [
         (
             Some(HwinfoIssue::MappingUnavailable),
+            None,
             Hint::HwinfoSharedMemory,
         ),
-        (Some(HwinfoIssue::SampleExpired), Hint::HwinfoStale),
+        (Some(HwinfoIssue::SampleExpired), None, Hint::HwinfoStale),
         (
             Some(HwinfoIssue::TimestampAhead),
+            None,
             Hint::HwinfoTimestampAhead,
         ),
-        (None, Hint::UnknownCause),
+        (None, Some(LhmIssue::ConnectFailed), Hint::LhmConnection),
+        (None, Some(LhmIssue::ResponseUnusable), Hint::LhmResponse),
+        (
+            None,
+            Some(LhmIssue::NoUsableTemperature),
+            Hint::LhmTemperatureMissing,
+        ),
+        (None, None, Hint::UnknownCause),
     ] {
         s.reading.hwinfo = "irrelevant legacy provider copy".into();
+        s.reading.lhm = "unrelated private provider description".into();
+        s.config.sensor.lhm_port = if lhm.is_some() { 8085 } else { 0 };
         s.hwinfo_issue = issue;
+        s.lhm_issue = lhm;
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_for_platform(ui, paint, &s, &s.config.sensor, true);
@@ -78,6 +90,7 @@ fn the_actual_guidance_widget_renders_fixed_codes_for_synthetic_windows_readings
         };
         assert!(has(expected.text()));
         assert!(!has("irrelevant legacy provider copy"));
+        assert!(!has("unrelated private provider description"));
         if issue != Some(HwinfoIssue::SampleExpired) {
             assert!(!has(Hint::HwinfoStale.text()));
         }
@@ -85,19 +98,36 @@ fn the_actual_guidance_widget_renders_fixed_codes_for_synthetic_windows_readings
 }
 
 #[test]
-fn configured_lhm_failure_gives_a_local_only_check() {
+fn lhm_connection_response_and_no_reading_do_not_prompt_the_same_action() {
     let mut s = fresh();
     s.reading.lhm = "LHM 本机读取失败：测试错误，不应复制到提示中".into();
+    s.hwinfo_issue = None;
+    s.lhm_issue = Some(LhmIssue::ConnectFailed);
     assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
     s.config.sensor.lhm_port = 8085;
-    assert_eq!(windows_hint(&s), Some(Hint::LhmConnection));
-    assert!(!Hint::LhmConnection.text().contains("测试错误"));
-
+    s.lhm_issue = None; // The legacy free-text error is not a definite diagnosis.
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    for (code, hint) in [
+        (LhmIssue::ConnectFailed, Hint::LhmConnection),
+        (LhmIssue::ResponseUnusable, Hint::LhmResponse),
+        (LhmIssue::NoUsableTemperature, Hint::LhmTemperatureMissing),
+        (LhmIssue::Unknown, Hint::UnknownCause),
+    ] {
+        s.lhm_issue = Some(code);
+        assert_eq!(windows_hint(&s), Some(hint));
+        assert!(!hint.text().contains("测试错误"));
+        assert!(!hint.text().contains("8085"));
+    }
     let mut draft = s.config.sensor.clone();
     draft.lhm_port += 1;
     assert_eq!(evaluate(&s, &draft, true), Some(Hint::SettingsUnconfirmed));
     s.config.sensor.source = SensorSource::Hwinfo;
+    s.lhm_issue = Some(LhmIssue::ConnectFailed);
     assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    s.config.sensor.source = SensorSource::Auto;
+    s.reading.cpu_temp = Some(0);
+    s.reading.gpu_temp = Some(0);
+    assert_eq!(windows_hint(&s), None);
 }
 
 #[test]

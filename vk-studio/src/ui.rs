@@ -2951,6 +2951,7 @@ mod tests {
             sample_age_ms: None,
             sample_stale: false,
             hwinfo_issue: None,
+            lhm_issue: None,
             device_fault: None,
             cooldown_ms: None,
             autostart: None,

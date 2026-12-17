@@ -7,15 +7,42 @@ use std::{
 };
 use vk_core::{
     config::lhm_id_valid,
-    monitor::{FanReading, Reading, ThermalChannel, ThermalOrigin, ThermalProvider},
+    monitor::{FanReading, LhmIssue, Reading, ThermalChannel, ThermalOrigin, ThermalProvider},
 };
 
 const HEADER_LIMIT: usize = 12 * 1024;
 const BODY_LIMIT: usize = 512 * 1024;
 const TIME_LIMIT: Duration = Duration::from_millis(350);
 
+#[derive(Debug)]
+enum FetchIssue {
+    Connect(io::Error),
+    Response(&'static str),
+}
+
+impl std::fmt::Display for FetchIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(error) => std::fmt::Display::fmt(error, f),
+            Self::Response(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for FetchIssue {}
+
 fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+    io::Error::new(io::ErrorKind::InvalidData, FetchIssue::Response(message))
+}
+
+fn unavailable(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), FetchIssue::Connect(error))
+}
+
+fn guidance_for_fetch(error: &io::Error) -> Option<LhmIssue> {
+    match error.get_ref()?.downcast_ref::<FetchIssue>()? {
+        FetchIssue::Connect(_) => Some(LhmIssue::ConnectFailed),
+        FetchIssue::Response(_) => Some(LhmIssue::ResponseUnusable),
+    }
 }
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -60,11 +87,12 @@ fn content_length(header: &[u8]) -> io::Result<usize> {
 
 fn fetch(port: u16) -> io::Result<Vec<u8>> {
     if port == 0 {
-        return Err(invalid("LHM 未启用"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "LHM 未启用"));
     }
     let deadline = Instant::now() + TIME_LIMIT;
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let mut stream = TcpStream::connect_timeout(&addr.into(), remaining(deadline)?)?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr.into(), remaining(deadline)?).map_err(unavailable)?;
     stream.set_write_timeout(Some(remaining(deadline)?))?;
     let request = format!(
         "GET /data.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n\r\n"
@@ -509,6 +537,10 @@ fn read_aux(tree: &Value, allow_power: bool, reading: &mut Reading) -> bool {
     multiple_psus
 }
 
+fn temperature_fallback_needed(reading: &Reading, allow_gpu: bool) -> (bool, bool) {
+    (needs_cpu(reading), allow_gpu && needs_gpu(reading))
+}
+
 pub(crate) fn apply_body_with_sources(
     body: &[u8],
     wanted: &str,
@@ -516,10 +548,14 @@ pub(crate) fn apply_body_with_sources(
     allow_power: bool,
     reading: &mut Reading,
 ) -> String {
+    reading.lhm_issue = None;
+    let (cpu_needed, gpu_needed) = temperature_fallback_needed(reading, allow_gpu);
     if body.len() > BODY_LIMIT {
+        reading.lhm_issue = (cpu_needed || gpu_needed).then_some(LhmIssue::ResponseUnusable);
         return "LHM 响应过大".into();
     }
     let Ok(tree) = serde_json::from_slice::<Value>(body) else {
+        reading.lhm_issue = (cpu_needed || gpu_needed).then_some(LhmIssue::ResponseUnusable);
         return "LHM JSON 无效".into();
     };
     let power = if read_aux(&tree, allow_power, reading) {
@@ -539,6 +575,13 @@ pub(crate) fn apply_body_with_sources(
     } else {
         "GPU 保留高优先级来源".into()
     };
+    if (cpu_needed && reading.cpu_temp.is_none()) || (gpu_needed && reading.gpu_temp.is_none()) {
+        reading.lhm_issue = Some(if tree["Children"].is_array() {
+            LhmIssue::NoUsableTemperature
+        } else {
+            LhmIssue::ResponseUnusable
+        });
+    }
     format!("{cpu}；{gpu}{power}")
 }
 
@@ -554,6 +597,7 @@ pub fn fetch_into(
     allow_power: bool,
     reading: &mut Reading,
 ) -> String {
+    reading.lhm_issue = None;
     if !needs_cpu(reading)
         && (((!allow_power || reading.system_watts.is_some()) && !reading.fans.is_empty())
             || port == 0)
@@ -567,7 +611,13 @@ pub fn fetch_into(
     }
     match fetch(port) {
         Ok(body) => apply_body_with_sources(&body, wanted, allow_gpu, allow_power, reading),
-        Err(e) => format!("LHM 本机读取失败：{e}"),
+        Err(e) => {
+            let (cpu_needed, gpu_needed) = temperature_fallback_needed(reading, allow_gpu);
+            if port != 0 && (cpu_needed || gpu_needed) {
+                reading.lhm_issue = guidance_for_fetch(&e);
+            }
+            format!("LHM 本机读取失败：{e}")
+        }
     }
 }
 
@@ -576,6 +626,67 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{io::BufRead, net::TcpListener, thread};
+
+    #[test]
+    fn lhm_issue_distinguishes_connect_response_and_unconfirmed_io_without_probing() {
+        let refused = unavailable(io::Error::new(io::ErrorKind::ConnectionRefused, "fixture"));
+        assert_eq!(guidance_for_fetch(&refused), Some(LhmIssue::ConnectFailed));
+        assert_eq!(
+            guidance_for_fetch(&invalid("fixture")),
+            Some(LhmIssue::ResponseUnusable)
+        );
+        assert_eq!(
+            guidance_for_fetch(&io::Error::other(refused.to_string())),
+            None
+        );
+        assert_eq!(
+            guidance_for_fetch(&io::Error::new(io::ErrorKind::TimedOut, "fixture")),
+            None
+        );
+        let mut disabled = Reading {
+            lhm_issue: Some(LhmIssue::ConnectFailed),
+            ..Reading::default()
+        };
+        fetch_into(0, "", true, false, &mut disabled);
+        assert_eq!(
+            disabled.lhm_issue, None,
+            "a disabled fallback is not a connection failure"
+        );
+    }
+
+    #[test]
+    fn lhm_issue_is_scoped_to_an_attempted_missing_temperature_and_never_contains_provider_data() {
+        let mut reading = Reading::default();
+        for bytes in [
+            b"not json".as_slice(),
+            br#"{"unrelated":"data"}"#.as_slice(),
+        ] {
+            apply_body_with_sources(bytes, "", true, true, &mut reading);
+            assert_eq!(reading.lhm_issue, Some(LhmIssue::ResponseUnusable));
+        }
+        apply_body_with_sources(br#"{"Children":[]}"#, "", true, true, &mut reading);
+        assert_eq!(reading.lhm_issue, Some(LhmIssue::NoUsableTemperature));
+        assert!(
+            serde_json::to_value(&reading)
+                .unwrap()
+                .get("lhm_issue")
+                .is_none()
+        );
+        assert!(reading.for_status().lhm_issue.is_none());
+        apply_body_with_sources(&fixture(), "/gpu-amd/0", true, true, &mut reading);
+        assert_eq!((reading.cpu_temp, reading.gpu_temp), (Some(61), Some(63)));
+        assert_eq!(reading.lhm_issue, None);
+
+        let mut pinned = Reading {
+            cpu_watts: Some(12),
+            ..Reading::default()
+        };
+        // LHM must not supply anything for the explicitly excluded GPU,
+        // nor mix CPU package temperature into a higher-priority CPU source.
+        apply_body_with_sources(br#"{"Children":[]}"#, "", false, true, &mut pinned);
+        assert_eq!(pinned.lhm_issue, None);
+        assert_eq!((pinned.cpu_temp, pinned.gpu_temp), (None, None));
+    }
 
     fn sensor(id: &str, kind: &str, label: &str, value: Value) -> Value {
         json!({"SensorId":id,"Type":kind,"Text":label,"RawValue":value})

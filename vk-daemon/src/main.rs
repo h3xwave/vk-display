@@ -231,6 +231,7 @@ fn format_ctl_reply(reply: &mut vk_core::ipc::Response) -> serde_json::Result<St
     if let Some(state) = &mut reply.state {
         state.doctor.connection_evidence = None;
         state.hwinfo_issue = None;
+        state.lhm_issue = None;
         state.number_pair_input = None;
         redact_ctl_config(&mut state.config);
     }
@@ -266,10 +267,10 @@ mod cli_tests {
     };
 
     #[test]
-    fn public_ctl_removes_three_local_hints_without_altering_the_authenticated_reply() {
+    fn public_ctl_removes_local_hints_without_altering_the_authenticated_reply() {
         use vk_core::{
             ipc::{CheckLevel, ConnectionEvidence, Doctor, DoctorLevels, Response, State},
-            monitor::{HwinfoIssue, Reading},
+            monitor::{HwinfoIssue, LhmIssue, Reading},
         };
         let legacy = serde_json::json!({
             "instance": "sample-instance", "revision": 0, "persisted": true,
@@ -287,12 +288,14 @@ mod cli_tests {
         });
         let mut model: State = serde_json::from_value(legacy).unwrap();
         assert_eq!(model.hwinfo_issue, None);
+        assert_eq!(model.lhm_issue, None);
         let mut reply = Response::ok();
         reply.state = Some(model.clone());
         let public_baseline = serde_json::to_string_pretty(&reply).unwrap();
 
         model.doctor.connection_evidence = Some(ConnectionEvidence::NoMatchingDevice);
         model.hwinfo_issue = Some(HwinfoIssue::TimestampAhead);
+        model.lhm_issue = Some(LhmIssue::NoUsableTemperature);
         model.number_pair_input = Some(true);
         reply.state = Some(model);
         let studio = serde_json::to_value(&reply).unwrap();
@@ -301,14 +304,17 @@ mod cli_tests {
             "no_matching_device"
         );
         assert_eq!(studio["state"]["hwinfo_issue"], "timestamp_ahead");
+        assert_eq!(studio["state"]["lhm_issue"], "no_usable_temperature");
         assert_eq!(studio["state"]["number_pair_input"], true);
         let mut future = studio.clone();
         future["state"]["hwinfo_issue"] = serde_json::json!("future_issue");
+        future["state"]["lhm_issue"] = serde_json::json!("future_lhm_issue");
         let forward: Response = serde_json::from_value(future).unwrap();
         assert_eq!(
-            forward.state.unwrap().hwinfo_issue,
+            forward.state.as_ref().unwrap().hwinfo_issue,
             Some(HwinfoIssue::Unknown)
         );
+        assert_eq!(forward.state.unwrap().lhm_issue, Some(LhmIssue::Unknown));
 
         let public_json = format_ctl_reply(&mut reply).unwrap();
         assert_eq!(public_json, public_baseline);
@@ -319,6 +325,7 @@ mod cli_tests {
                 .is_none()
         );
         assert!(public["state"].get("hwinfo_issue").is_none());
+        assert!(public["state"].get("lhm_issue").is_none());
         assert!(public["state"].get("number_pair_input").is_none());
         assert_eq!(public["state"]["number_input"]["enabled"], true);
         assert_eq!(public["state"]["doctor"]["levels"]["usb"], "attention");

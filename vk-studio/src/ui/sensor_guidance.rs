@@ -4,7 +4,7 @@ use super::{Paint, egui};
 use vk_core::{
     config::{SensorSource, Sensors},
     ipc::State,
-    monitor::HwinfoIssue,
+    monitor::{HwinfoIssue, LhmIssue},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,8 @@ enum Hint {
     OtherPlatform,
     BasicSource,
     LhmConnection,
+    LhmResponse,
+    LhmTemperatureMissing,
     HwinfoSharedMemory,
     HwinfoStale,
     HwinfoTimestampAhead,
@@ -34,7 +36,13 @@ impl Hint {
             Self::OtherPlatform => "此系统的基础采集不提供这些温度。可在 Windows 上使用增强来源。",
             Self::BasicSource => "基础采集不读取 CPU／GPU 温度。需要温度时，请在上方选择「自动」。",
             Self::LhmConnection => {
-                "后台未能读取已配置的 LHM 本机备援。请在 LibreHardwareMonitor 检查 Web 服务已开启、端口与上方一致，并仅绑定本机。"
+                "未能连接已配置的本机 LHM 备援。若要使用，请先在 LibreHardwareMonitor 核对 Web 服务是否正在本机运行。"
+            }
+            Self::LhmResponse => {
+                "已连接本机接口，但没有收到可用的 LHM 数据。请先核对该服务是否确实是 LibreHardwareMonitor，再刷新状态。"
+            }
+            Self::LhmTemperatureMissing => {
+                "本机 LHM 接口有响应，但未提供当前缺值项的可用温度。请在 LibreHardwareMonitor 核对目标硬件的温度项。"
             }
             Self::HwinfoSharedMemory => {
                 "后台未能打开 HWiNFO 共享内存。若正在使用 HWiNFO，请在 Sensors 设置中核对 Shared Memory Support；暂不能确认未开启。"
@@ -80,15 +88,16 @@ fn evaluate(state: &State, draft: &Sensors, windows: bool) -> Option<Hint> {
         return Some(Hint::OtherPlatform);
     }
 
-    // Other providers still use their narrow legacy conditions. HWiNFO
-    // carries an explicit proven issue; display text cannot establish it.
+    // HWiNFO and LHM use explicit evidence. GPU adapter choices retain
+    // their narrow legacy predicates until those paths are updated.
     match sensor.source {
         SensorSource::Basic => return Some(Hint::BasicSource),
-        SensorSource::Auto
-            if sensor.lhm_port != 0 && reading.lhm.starts_with("LHM 本机读取失败：") =>
-        {
-            return Some(Hint::LhmConnection);
-        }
+        SensorSource::Auto if sensor.lhm_port != 0 => match state.lhm_issue {
+            Some(LhmIssue::ConnectFailed) => return Some(Hint::LhmConnection),
+            Some(LhmIssue::ResponseUnusable) => return Some(Hint::LhmResponse),
+            Some(LhmIssue::NoUsableTemperature) => return Some(Hint::LhmTemperatureMissing),
+            _ => {}
+        },
         SensorSource::Nvml
             if gpu_missing
                 && sensor.nvml_gpu_uuid.is_empty()

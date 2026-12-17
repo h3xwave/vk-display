@@ -1737,6 +1737,11 @@ pub fn run(
                     } else {
                         reading.hwinfo_issue
                     },
+                    lhm_issue: if sampling.stale || opts.demo || opts.boot_profile {
+                        None
+                    } else {
+                        reading.lhm_issue
+                    },
                     device_fault: health.fault.map(str::to_owned),
                     cooldown_ms: health
                         .cooldown_until

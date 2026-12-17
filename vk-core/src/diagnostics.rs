@@ -285,6 +285,7 @@ mod tests {
             sample_age_ms: Some(18),
             sample_stale: false,
             hwinfo_issue: None,
+            lhm_issue: None,
             device_fault: None,
             cooldown_ms: None,
             autostart: None,
@@ -357,6 +358,7 @@ mod tests {
         host.doctor.connection_evidence =
             Some(crate::ipc::ConnectionEvidence::OfficialProcessObserved);
         host.hwinfo_issue = Some(crate::monitor::HwinfoIssue::SampleExpired);
+        host.lhm_issue = Some(crate::monitor::LhmIssue::ResponseUnusable);
         host.working_set = Some(12_345_678);
         host.cpu = Some(18.5);
         assert_eq!(
