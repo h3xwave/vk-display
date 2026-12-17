@@ -1,9 +1,12 @@
-//! Widen only ASCII numeric tokens with known units after shaping the whole line.
+//! Fix numeric cell widths for supported number/unit tokens after whole-line shaping.
 use cosmic_text::{
     FontSystem, LayoutGlyph, LayoutRun, PhysicalGlyph,
     ttf_parser::{self, GlyphId},
 };
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
+
+const ASCII_DIGITS: RangeInclusive<char> = '0'..='9';
+const FULLWIDTH_DIGITS: RangeInclusive<char> = '０'..='９';
 
 const UNITS: &[&str] = &[
     "°C", "°F", "℃", "℉", "%", "W", "kW", "mW", "RPM", "Hz", "MHz", "GHz", "GiB", "MiB", "B/s",
@@ -67,7 +70,13 @@ pub(super) fn tokens(text: &str) -> Option<Vec<Range<usize>>> {
     {
         return None;
     }
-    delimited_tokens(text).or_else(|| tight_east_asian_token(text).map(|span| vec![span]))
+    if text.contains(fullwidth_digit) {
+        // A fullwidth reading has exactly one compact integer. Do not apply
+        // the ASCII path to only part of a line that mixes the two widths.
+        return tight_east_asian_token(text, FULLWIDTH_DIGITS).map(|span| vec![span]);
+    }
+    delimited_tokens(text)
+        .or_else(|| tight_east_asian_token(text, ASCII_DIGITS).map(|span| vec![span]))
 }
 
 fn unit_tail(text: &str) -> Option<&str> {
@@ -119,8 +128,12 @@ fn han_or_kana(ch: char) -> bool {
         | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー')
 }
 
-fn tight_east_asian_token(text: &str) -> Option<Range<usize>> {
-    let start = text.find(|ch: char| ch.is_ascii_digit())?;
+fn fullwidth_digit(ch: char) -> bool {
+    FULLWIDTH_DIGITS.contains(&ch)
+}
+
+fn tight_east_asian_token(text: &str, digits: RangeInclusive<char>) -> Option<Range<usize>> {
+    let start = text.find(|ch| digits.contains(&ch))?;
     let label = &text[..start];
     if !label.ends_with(han_or_kana)
         || !label
@@ -131,7 +144,9 @@ fn tight_east_asian_token(text: &str) -> Option<Range<usize>> {
     }
     // This fallback only adds one adjoining unsigned integer. Signed, decimal
     // and multiple readings still require the standard leading separators.
-    let end = start + text[start..].bytes().take_while(u8::is_ascii_digit).count();
+    let end = text[start..]
+        .find(|ch| !digits.contains(&ch))
+        .map_or(text.len(), |len| start + len);
     let tail = unit_tail(&text[end..])?;
     (!tail.chars().any(char::is_numeric)).then_some(start..end)
 }
@@ -174,24 +189,33 @@ pub(super) fn place(
         let selected = font.get_font(first.font_id)?;
         let face: &ttf_parser::Face<'_> = selected.rustybuzz();
         let scale = first.font_size / f32::from(face.units_per_em());
-        let step = ('0'..='9').try_fold(0.0_f32, |width, ch| {
+        let number = run.text.get(span.clone())?;
+        let digits = if number.starts_with(fullwidth_digit) {
+            FULLWIDTH_DIGITS
+        } else {
+            ASCII_DIGITS
+        };
+        // Use nominal metrics for this set, but paint the original glyphs
+        // from the whole line. In particular, never fold fullwidth to ASCII.
+        let step = digits.clone().try_fold(0.0_f32, |width, ch| {
             let advance = f32::from(face.glyph_hor_advance(face.glyph_index(ch)?)?) * scale;
             Some(width.max(advance))
         })?;
         if !step.is_finite() || step <= 0.0 {
             return None;
         }
-        for (at, ch) in span.clone().zip(run.text.get(span.clone())?.bytes()) {
+        for (offset, ch) in number.char_indices() {
+            let at = span.start + offset;
             let glyph = glyphs.next()?;
             if glyph.start != at
-                || glyph.end != at + 1
+                || glyph.end != at + ch.len_utf8()
                 || glyph.font_id != first.font_id
                 || glyph.font_size != first.font_size
             {
                 return None; // No splitting combined glyphs or changing the face in a token.
             }
             let advance = f32::from(face.glyph_hor_advance(GlyphId(glyph.glyph_id))?) * scale;
-            let (cell, center) = if ch.is_ascii_digit() {
+            let (cell, center) = if digits.contains(&ch) {
                 if advance > step {
                     return None;
                 }
@@ -237,11 +261,44 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_only_one_unmixed_fullwidth_integer_against_a_compact_label() {
+        for (line, expected) in [
+            ("温度４８°C，正常", "４８"),
+            ("GPU温度０℃", "０"),
+            ("パワー３１ W。", "３１"),
+            ("ふぁん１２３４ RPM", "１２３４"),
+        ] {
+            let spans = tokens(line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(spans.len(), 1, "{line}");
+            assert_eq!(&line[spans[0].clone()], expected, "{line}");
+        }
+        for line in [
+            "４８°C",
+            "GPU４８°C",
+            "温度 ４８°C",
+            "温度：４８°C",
+            "温度-４８°C",
+            "温度＋４８°C",
+            "温度４８．５°C",
+            "温度４８.5°C",
+            "温度٤٨°C",
+            "温度４8°C",
+            "温度4８°C",
+            "温度４８°C，GPU 5 W",
+            "GPU 5 W，温度４８°C",
+            "温度４８°C，負荷１２%",
+            "温度４８ X",
+            "温度４８°C\u{202e}",
+        ] {
+            assert!(tokens(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
     fn leaves_ambiguous_or_unsupported_compact_labels_on_the_ordinary_path() {
         for line in [
             "CPU11°C",
             "온도11°C",
-            "温度１１°C",
             "温度-11°C",
             "温度+11°C",
             "温度11.5°C",
