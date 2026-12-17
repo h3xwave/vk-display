@@ -5,7 +5,7 @@ use super::{
 use std::{io, path::Path, sync::mpsc, thread};
 use vk_core::{
     config::{FanRole, TemperatureWarning},
-    image_card::{ImageSlot, TemperatureSensor, TemperatureSwap},
+    image_card::{GifSpeedBands, ImageSlot, TemperatureSensor, TemperatureSwap},
     ipc::Request,
 };
 
@@ -107,6 +107,7 @@ impl App {
                 picture.path.clone_from(&pending.path);
                 if !picture.supports_gif_speed() {
                     picture.gif_speed_role = None;
+                    picture.gif_speed_bands = None;
                 }
                 if !picture.supports_temperature_swap() {
                     picture.temperature_swap = None;
@@ -172,7 +173,34 @@ impl App {
                     }
                 });
                 if image.gif_speed_role.is_some() {
-                    ui.small("沿用本页风扇卡的角色分配：低于 1000 RPM 为 0.5 倍，2000 RPM 起为 2 倍，其余为原速。缺测、角色冲突或同文件设置不同也用原速。");
+                    let defaults = GifSpeedBands::default();
+                    let before = image.gif_speed_bands.unwrap_or_default();
+                    let mut bands = before;
+                    let reset = ui
+                        .horizontal_wrapped(|ui| {
+                            ui.label("低于 1000 RPM");
+                            ui.add(
+                                egui::DragValue::new(&mut bands.low_percent)
+                                    .range(GifSpeedBands::LOW_RANGE)
+                                    .suffix("%"),
+                            );
+                            ui.label("2000 RPM 起");
+                            ui.add(
+                                egui::DragValue::new(&mut bands.high_percent)
+                                    .range(GifSpeedBands::HIGH_RANGE)
+                                    .suffix("%"),
+                            );
+                            ui.small_button("恢复默认倍速").clicked()
+                        })
+                        .inner;
+                    if reset {
+                        image.gif_speed_bands = None;
+                    } else if bands != before {
+                        image.gif_speed_bands = (bands != defaults).then_some(bands);
+                    }
+                    ui.small("1000–1999 RPM 保持原速；缺测、角色冲突或同一 GIF 设置不同也用原速。");
+                } else {
+                    image.gif_speed_bands = None;
                 }
             }
             if image.supports_temperature_swap() {
@@ -450,8 +478,38 @@ mod tests {
         assert_eq!(role(&app), Some(FanRole::Cpu));
         click(&mut app, "重做");
         assert_eq!(role(&app), Some(FanRole::Gpu));
+        let bands = |app: &App| app.draft.cards[0].image.as_ref().unwrap().gif_speed_bands;
+        let slow = find_text(&mut app, "50%").expect("default low band");
+        let fast = find_text(&mut app, "200%").expect("default high band");
+        let drag_band = |app: &mut App, from, delta| {
+            draw(
+                app,
+                vec![egui::Event::PointerMoved(from), button(from, true)],
+            );
+            let to = from + egui::vec2(delta, 0.);
+            draw(app, vec![egui::Event::PointerMoved(to)]);
+            draw(app, vec![button(to, false)]);
+        };
+        assert_eq!(bands(&app), None);
+        drag_band(&mut app, slow, -300.);
+        assert_eq!(bands(&app).unwrap().low_percent, 25);
+        drag_band(&mut app, fast, 1200.);
+        let custom = bands(&app).unwrap();
+        assert_eq!(
+            custom,
+            GifSpeedBands {
+                low_percent: 25,
+                high_percent: 400
+            }
+        );
+        click(&mut app, "恢复默认倍速");
+        assert_eq!(bands(&app), None);
+        click(&mut app, "撤销");
+        assert_eq!(bands(&app), Some(custom));
         click(&mut app, "不跟随");
         assert_eq!(role(&app), None);
+        assert_eq!(bands(&app), None);
+        assert!(find_text(&mut app, "恢复默认倍速").is_none());
         app.draft.cards[0].locked = true;
         assert!(find_text(&mut app, "单色着色").is_none());
         assert!(find_text(&mut app, "圆角裁切").is_none());
@@ -718,6 +776,11 @@ mod tests {
             jobs.try_recv().is_err(),
             "new GIF path uses the draft pipeline"
         );
+        let custom = GifSpeedBands {
+            low_percent: 40,
+            high_percent: 300,
+        };
+        app.draft.cards[0].image.as_mut().unwrap().gif_speed_bands = Some(custom);
         app.state.as_mut().unwrap().config = app.draft.clone();
         // A valid first frame does not mean the whole file may replace a good import.
         std::fs::write(root.join("moving.gif"), &gif[..gif.len() - 1]).unwrap();
@@ -738,6 +801,10 @@ mod tests {
                 .unwrap()
                 .starts_with("图片未导入")
         );
+        assert_eq!(
+            app.draft.cards[0].image.as_ref().unwrap().gif_speed_bands,
+            Some(custom)
+        );
         #[cfg(windows)]
         {
             let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
@@ -751,6 +818,10 @@ mod tests {
             );
             assert_eq!(
                 app.draft.cards[0].image.as_ref().unwrap().gif_speed_role,
+                None
+            );
+            assert_eq!(
+                app.draft.cards[0].image.as_ref().unwrap().gif_speed_bands,
                 None
             );
             let svg_preview = &app.image_import.main.preview.as_ref().unwrap().1;
@@ -875,6 +946,7 @@ mod tests {
         let replacement = app.draft.cards[0].image.as_ref().unwrap();
         assert_eq!(replacement.path, "replacement.png");
         assert_eq!(replacement.gif_speed_role, None);
+        assert_eq!(replacement.gif_speed_bands, None);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

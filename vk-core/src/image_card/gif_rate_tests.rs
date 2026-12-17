@@ -72,21 +72,8 @@ fn sample(cpu: Option<u32>, gpu: Option<u32>) -> Reading {
 }
 
 #[test]
-fn gif_rate_bands_distinguish_true_zero_and_reject_ambiguous_roles() {
+fn gif_rate_rejects_ambiguous_roles_without_treating_zero_as_missing() {
     use FanRole::{Cpu, Gpu};
-    use Rate::{Double, Half, Original};
-    for (rpm, rate) in [
-        (None, Original),
-        (Some(0), Half),
-        (Some(999), Half),
-        (Some(1000), Original),
-        (Some(1999), Original),
-        (Some(2000), Double),
-        (Some(u32::MAX), Double),
-    ] {
-        assert_eq!(Rate::for_rpm(rpm), rate);
-    }
-
     let same_role = [
         fan("known-a", Cpu),
         fan("known-a", Cpu),
@@ -134,6 +121,10 @@ fn gif_rate_real_pixels_share_one_timeline_without_reading_the_source_again() {
     renderer.update_gif_rates(&config, &fast, &root, ms(0));
     assert_eq!(pixels(&mut renderer, &config, &fast), [RED; 2]);
     assert_eq!(renderer.next_image_frame(), Some(ms(150)));
+    config.cards[1].image.as_mut().unwrap().gif_speed_bands = Some(GifSpeedBands::default());
+    renderer.update_gif_rates(&config, &fast, &root, ms(10));
+    assert_eq!(renderer.next_image_frame(), Some(ms(150)));
+    config.cards[1].image.as_mut().unwrap().gif_speed_bands = None;
     std::fs::remove_file(path).unwrap();
 
     // Same underlying asset but different settings must not depend on draw order.
@@ -187,8 +178,12 @@ fn gif_rate_bound_still_does_not_schedule_frames_and_share_removes_local_binding
         ],
         ..Default::default()
     };
+    config.cards[0].image.as_mut().unwrap().gif_speed_bands = Some(GifSpeedBands {
+        low_percent: 25,
+        high_percent: 400,
+    });
     let legacy = ImageCard::default();
-    assert!(legacy.gif_speed_role.is_none());
+    assert!(legacy.gif_speed_role.is_none() && legacy.gif_speed_bands.is_none());
     assert!(
         !serde_json::to_string(&legacy)
             .unwrap()
@@ -198,10 +193,10 @@ fn gif_rate_bound_still_does_not_schedule_frames_and_share_removes_local_binding
     config.presets = vec![preset.clone()];
     let saved = config.to_toml().unwrap();
     assert!(saved.contains("gif_speed_role = \"cpu\""));
-    assert_eq!(
-        toml::from_str::<Config>(&saved).unwrap().presets[0].cards,
-        preset.cards
-    );
+    let reloaded = toml::from_str::<Config>(&saved).unwrap();
+    assert_eq!(reloaded.cards, config.cards);
+    assert_eq!(reloaded.presets[0].cards, preset.cards);
+    assert!(reloaded.validate().is_ok());
     let fast = sample(Some(2100), None);
     let mut renderer = Renderer::new();
     renderer.update_gif_rates(&config, &fast, &root, Duration::ZERO);
@@ -225,7 +220,9 @@ fn gif_rate_bound_still_does_not_schedule_frames_and_share_removes_local_binding
     for file in [&json, &v1, &v2] {
         let bytes = std::fs::read(file).unwrap();
         assert!(!bytes.windows(name.len()).any(|p| p == name.as_bytes()));
-        assert!(!bytes.windows(14).any(|p| p == b"gif_speed_role"));
+        for field in [b"gif_speed_role".as_slice(), b"gif_speed_bands"] {
+            assert!(!bytes.windows(field.len()).any(|p| p == field));
+        }
     }
     for imported in [
         theme_file::import(&json).unwrap(),
@@ -241,12 +238,109 @@ fn gif_rate_bound_still_does_not_schedule_frames_and_share_removes_local_binding
             .0,
     ] {
         let image = imported.cards[0].image.as_ref().unwrap();
-        assert!(image.path.is_empty() && image.gif_speed_role.is_none());
+        assert!(
+            image.path.is_empty()
+                && image.gif_speed_role.is_none()
+                && image.gif_speed_bands.is_none()
+        );
     }
     config.cards[0].image.as_mut().unwrap().path = "normal.png".into();
     assert!(
         config.validate().is_err(),
         "static art cannot carry a GIF binding"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn gif_rate_custom_bands_are_bounded_and_old_configs_do_not_need_a_field() {
+    let mut cfg = Config {
+        cards: vec![image("moving.gif", 50, Some(FanRole::Cpu))],
+        ..Default::default()
+    };
+    let raw = cfg.to_toml().unwrap();
+    assert!(!raw.contains("gif_speed_bands"));
+    let legacy = toml::from_str::<Config>(&raw).unwrap();
+    assert!(legacy.validate().is_ok());
+    assert_eq!(legacy, cfg);
+    for (low_percent, high_percent, valid) in [
+        (25, 100, true),
+        (100, 400, true),
+        (24, 100, false),
+        (101, 200, false),
+        (50, 99, false),
+        (50, 401, false),
+        (0, 0, false),
+    ] {
+        cfg.cards[0].image.as_mut().unwrap().gif_speed_bands = Some(GifSpeedBands {
+            low_percent,
+            high_percent,
+        });
+        assert_eq!(cfg.validate().is_ok(), valid);
+    }
+    let root = root();
+    let config_path = root.join("profile.toml");
+    std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
+    assert!(Config::load(&config_path).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+
+    let gif = cfg.cards[0].image.as_mut().unwrap();
+    gif.gif_speed_role = None;
+    gif.gif_speed_bands = Some(GifSpeedBands::default());
+    assert!(
+        cfg.validate().is_err(),
+        "an override needs an explicit fan role"
+    );
+}
+
+#[test]
+fn gif_rate_custom_bands_preserve_progress_and_conflicts_fall_back_to_original() {
+    let root = root();
+    let name = "custom-bands.gif";
+    gif(&root.join(name), false);
+    let mut cfg = Config {
+        cards: vec![
+            image(name, 50, Some(FanRole::Cpu)),
+            image(name, 330, Some(FanRole::Cpu)),
+            fan("known-a", FanRole::Cpu),
+        ],
+        ..Default::default()
+    };
+    let bands = GifSpeedBands {
+        low_percent: 75,
+        high_percent: 250,
+    };
+    for card in &mut cfg.cards[..2] {
+        card.image.as_mut().unwrap().gif_speed_bands = Some(bands);
+    }
+    assert!(cfg.validate().is_ok());
+    let ms = Duration::from_millis;
+    let high = sample(Some(2000), None);
+    let low = sample(Some(0), None);
+    let missing = sample(None, None);
+    let mut renderer = Renderer::new();
+    let render = |renderer: &mut Renderer, cfg: &Config, reading: &Reading| {
+        let frame = renderer.render(cfg, reading, &root, 0).as_chunks::<4>().0;
+        [frame[110 * WIDTH + 130], frame[110 * WIDTH + 410]]
+    };
+    renderer.update_gif_rates(&cfg, &high, &root, ms(0));
+    assert_eq!(render(&mut renderer, &cfg, &high), [RED; 2]);
+    assert_eq!(renderer.next_image_frame(), Some(ms(120)));
+
+    cfg.cards[1].image.as_mut().unwrap().gif_speed_bands = None;
+    renderer.update_gif_rates(&cfg, &high, &root, ms(40));
+    assert_eq!(renderer.next_image_frame(), Some(ms(240)));
+    assert_eq!(render(&mut renderer, &cfg, &high), [RED; 2]);
+
+    cfg.cards[1].image.as_mut().unwrap().gif_speed_bands = Some(bands);
+    renderer.update_gif_rates(&cfg, &low, &root, ms(90));
+    assert_eq!(renderer.next_image_frame(), Some(ms(290)));
+    renderer.update_gif_rates(&cfg, &missing, &root, ms(110));
+    assert_eq!(renderer.next_image_frame(), Some(ms(245)));
+    renderer.set_image_time(ms(245), false);
+    assert_eq!(render(&mut renderer, &cfg, &missing), [RED; 2]);
+    renderer.set_image_time(ms(245), true);
+    assert_eq!(render(&mut renderer, &cfg, &missing), [BLUE; 2]);
+    assert_eq!(renderer.next_image_frame(), None);
     std::fs::remove_dir_all(root).unwrap();
 }

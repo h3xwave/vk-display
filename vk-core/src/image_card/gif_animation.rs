@@ -1,4 +1,5 @@
 //! A bounded local GIF decode and playback. Only pixel data and GIF timing are used.
+use super::GifSpeedBands;
 use gif::{ColorOutput, DecodeOptions, DisposalMethod, MemoryLimit, Repeat};
 use image::RgbaImage;
 use std::{io, num::NonZeroU64, time::Duration};
@@ -21,29 +22,31 @@ pub(super) struct Animation {
     rate: Rate,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Rate {
-    Half,
-    #[default]
-    Original,
-    Double,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rate(u32);
+
+impl Default for Rate {
+    fn default() -> Self {
+        Self::ORIGINAL
+    }
 }
 
 impl Rate {
-    pub(super) fn for_rpm(rpm: Option<u32>) -> Self {
+    pub(super) const ORIGINAL: Self = Self(100);
+
+    pub(super) fn for_rpm(rpm: Option<u32>, bands: GifSpeedBands) -> Self {
+        if !bands.valid() {
+            return Self::ORIGINAL;
+        }
         match rpm {
-            Some(..1000) => Self::Half,
-            Some(2000..) => Self::Double,
-            _ => Self::Original,
+            Some(..1000) => Self(u32::from(bands.low_percent)),
+            Some(2000..) => Self(u32::from(bands.high_percent)),
+            _ => Self::ORIGINAL,
         }
     }
 
     fn units(self) -> u32 {
-        match self {
-            Self::Half => 1,
-            Self::Original => 2,
-            Self::Double => 4,
-        }
+        self.0
     }
 }
 
@@ -117,7 +120,7 @@ pub(super) fn decode(reader: impl io::Read) -> io::Result<Animation> {
         repeat: decoder.repeat(),
         current: 0,
         next: None,
-        rate: Rate::Original,
+        rate: Rate::ORIGINAL,
     })
 }
 
@@ -175,7 +178,7 @@ impl Animation {
             .then(|| {
                 let delay = self.frames[self.current]
                     .delay
-                    .saturating_mul(Rate::Original.units())
+                    .saturating_mul(Rate::ORIGINAL.units())
                     / self.rate.units();
                 now.saturating_add(delay)
             });
@@ -186,6 +189,34 @@ impl Animation {
 mod tests {
     use super::*;
     use gif::{Encoder, Frame as GifFrame};
+
+    #[test]
+    fn gif_rate_rpm_boundaries_keep_legacy_defaults_and_missing_is_always_original() {
+        for (rpm, percent) in [
+            (None, 100),
+            (Some(0), 50),
+            (Some(999), 50),
+            (Some(1000), 100),
+            (Some(1999), 100),
+            (Some(2000), 200),
+            (Some(u32::MAX), 200),
+        ] {
+            assert_eq!(Rate::for_rpm(rpm, GifSpeedBands::default()), Rate(percent));
+        }
+        let custom = GifSpeedBands {
+            low_percent: 25,
+            high_percent: 400,
+        };
+        assert_eq!(Rate::for_rpm(Some(0), custom), Rate(25));
+        assert_eq!(Rate::for_rpm(Some(2000), custom), Rate(400));
+        assert_eq!(Rate::for_rpm(None, custom), Rate::ORIGINAL);
+        assert_eq!(Rate::for_rpm(Some(1000), custom), Rate::ORIGINAL);
+        let invalid = GifSpeedBands {
+            low_percent: 0,
+            ..custom
+        };
+        assert_eq!(Rate::for_rpm(Some(0), invalid), Rate::ORIGINAL);
+    }
     use std::borrow::Cow;
 
     const PALETTE: &[u8] = &[0, 0, 0, 251, 2, 3, 3, 2, 251, 2, 251, 3];
@@ -279,21 +310,21 @@ mod tests {
         let ms = Duration::from_millis;
         assert_eq!(animation.pixels(ms(0)).get_pixel(0, 0).0, RED);
         assert_eq!(animation.next_frame(), Some(ms(300)));
-        animation.set_rate(ms(100), Rate::Double);
+        animation.set_rate(ms(100), Rate(200));
         assert_eq!(animation.next_frame(), Some(ms(200)));
-        animation.set_rate(ms(150), Rate::Half);
+        animation.set_rate(ms(150), Rate(50));
         assert_eq!(animation.next_frame(), Some(ms(350)));
-        animation.set_rate(ms(250), Rate::Original);
+        animation.set_rate(ms(250), Rate::ORIGINAL);
         assert_eq!(animation.next_frame(), Some(ms(300)));
         animation.advance(ms(299));
         assert_eq!(animation.pixels(ms(299)).get_pixel(0, 0).0, RED);
-        animation.set_rate(ms(310), Rate::Double);
+        animation.set_rate(ms(310), Rate(200));
         assert!(animation.next_frame().unwrap() <= ms(310));
         assert_eq!(animation.pixels(ms(310)).get_pixel(0, 0).0, RED);
         animation.advance(ms(310));
         assert_eq!(animation.pixels(ms(310)).get_pixel(0, 0).0, BLUE);
         assert_eq!(animation.next_frame(), None);
-        animation.set_rate(ms(500), Rate::Half);
+        animation.set_rate(ms(500), Rate(50));
         assert_eq!(animation.next_frame(), None);
     }
 

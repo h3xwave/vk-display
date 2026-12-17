@@ -42,6 +42,9 @@ pub struct ImageCard {
     /// Use an explicitly assigned local fan role for GIF playback only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gif_speed_role: Option<FanRole>,
+    /// Optional local override for the low and high RPM playback bands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gif_speed_bands: Option<GifSpeedBands>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature_swap: Option<TemperatureSwap>,
 }
@@ -55,6 +58,7 @@ impl Default for ImageCard {
             tint: None,
             rounded_clip: false,
             gif_speed_role: None,
+            gif_speed_bands: None,
             temperature_swap: None,
         }
     }
@@ -66,6 +70,9 @@ impl ImageCard {
             && self.opacity <= 100
             && (self.path.is_empty() || local_format(&self.path).is_some())
             && (self.gif_speed_role.is_none() || self.supports_gif_speed())
+            && self
+                .gif_speed_bands
+                .is_none_or(|bands| self.gif_speed_role.is_some() && bands.valid())
             && self.temperature_swap.as_ref().is_none_or(|rule| {
                 self.supports_temperature_swap()
                     && TemperatureWarning::RANGE_C.contains(&rule.threshold_c)
@@ -105,6 +112,7 @@ impl ImageCard {
         self.path.clear();
         self.temperature_swap = None;
         self.gif_speed_role = None;
+        self.gif_speed_bands = None;
     }
 
     pub fn can_pack_main_image(&self) -> bool {
@@ -118,6 +126,29 @@ impl ImageCard {
 
     pub fn shows_gif(&self) -> bool {
         self.opacity != 0 && self.supports_gif_speed()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GifSpeedBands {
+    pub low_percent: u16,
+    pub high_percent: u16,
+}
+impl GifSpeedBands {
+    pub const LOW_RANGE: std::ops::RangeInclusive<u16> = 25..=100;
+    pub const HIGH_RANGE: std::ops::RangeInclusive<u16> = 100..=400;
+
+    fn valid(self) -> bool {
+        Self::LOW_RANGE.contains(&self.low_percent) && Self::HIGH_RANGE.contains(&self.high_percent)
+    }
+}
+impl Default for GifSpeedBands {
+    fn default() -> Self {
+        Self {
+            low_percent: 50,
+            high_percent: 200,
+        }
     }
 }
 
@@ -426,30 +457,32 @@ impl Cache {
         for image in images {
             // A GIF has one existing timeline per pathname. Conflicting
             // settings (including a disabled copy) all keep the original rate.
-            let role = image.gif_speed_role;
+            let binding = image
+                .gif_speed_role
+                .map(|role| (role, image.gif_speed_bands.unwrap_or_default()));
             bindings
                 .entry(root.join(&image.path))
                 .and_modify(|active| {
-                    if *active != role {
+                    if *active != binding {
                         *active = None;
                     }
                 })
-                .or_insert(role);
+                .or_insert(binding);
         }
-        let cpu = Rate::for_rpm(role_rpm(FanRole::Cpu, cards, reading));
-        let gpu = Rate::for_rpm(role_rpm(FanRole::Gpu, cards, reading));
-        for (path, role) in bindings {
-            let rate = match role {
-                Some(FanRole::Cpu) => cpu,
-                Some(FanRole::Gpu) => gpu,
-                None => Rate::Original,
+        let cpu = role_rpm(FanRole::Cpu, cards, reading);
+        let gpu = role_rpm(FanRole::Gpu, cards, reading);
+        for (path, binding) in bindings {
+            let rate = match binding {
+                Some((FanRole::Cpu, bands)) => Rate::for_rpm(cpu, bands),
+                Some((FanRole::Gpu, bands)) => Rate::for_rpm(gpu, bands),
+                None => Rate::ORIGINAL,
             };
             if let Some(Some(Asset::Gif(animation))) =
                 self.items.get_mut(&(path.clone(), ImageSlot::Main))
             {
                 animation.set_rate(now, rate);
             }
-            if rate != Rate::Original {
+            if rate != Rate::ORIGINAL {
                 self.gif_rates.insert(path, rate);
             }
         }
