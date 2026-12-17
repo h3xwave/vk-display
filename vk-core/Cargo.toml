@@ -33,3 +33,7 @@ epaint_default_fonts = "=0.32.3"
 resvg = { version = "0.50", default-features = false }
 usvg = { version = "0.50", default-features = false, features = ["writer"] }
 roxmltree = "0.21.1"
+
+[[test]]
+name = "windows_handle_handoff"
+harness = false
