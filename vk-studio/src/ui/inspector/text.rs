@@ -36,6 +36,10 @@ pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>
                     button.on_hover_text(format!(
                         "{token}\n取 CPU 和 GPU 当前显示温度中较高的一项，单位 °C；两路缺一显示 --，不用于温度警告。"
                     ))
+                } else if key == template::CPU_GPU_MAX_LOAD_KEY {
+                    button.on_hover_text(format!(
+                        "{token}\n取 CPU 和 GPU 当前负载中较高的一项，单位 %；两路缺一显示 --，不是历史峰值。"
+                    ))
                 } else {
                     button.on_hover_text(&token)
                 };
@@ -115,6 +119,7 @@ mod tests {
             ..Card::metric(Metric::Text)
         }];
         state.reading.cpu_pct = Some(12);
+        state.reading.gpu_pct = Some(76);
         state.reading.cpu_temp = Some(51);
         state.reading.gpu_temp = Some(69);
         state.reading.cpu_watts = Some(47);
@@ -207,6 +212,22 @@ mod tests {
         state.reading.gpu_temp = Some(69);
         state.sample_stale = true;
         assert!(locate(&mut app, "预览：较高 69").is_none());
+        app.state.as_mut().unwrap().sample_stale = false;
+        click(&mut app, "较高 #{cpu_gpu_max_temp}");
+        frame(
+            &mut app,
+            vec![select_all(), egui::Event::Text("负载 ".into())],
+        );
+        click(&mut app, "追加指标");
+        click(&mut app, "CPU / GPU 较高负载 (%)");
+        assert_eq!(app.draft.cards[0].text_template, "负载 #{cpu_gpu_max_load}");
+        assert!(locate(&mut app, "预览：负载 76").is_some());
+        let reading = &mut app.state.as_mut().unwrap().reading;
+        reading.cpu_pct = Some(0);
+        reading.gpu_pct = Some(0);
+        assert!(locate(&mut app, "预览：负载 0").is_some());
+        app.state.as_mut().unwrap().reading.gpu_pct = None;
+        assert!(locate(&mut app, "预览：负载 --").is_some());
         assert!(app.draft.validate().is_ok());
         assert!(jobs.try_recv().is_err());
         app.draft.cards[0].locked = true;
