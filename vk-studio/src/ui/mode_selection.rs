@@ -423,6 +423,28 @@ impl App {
         }
     }
 
+    /// The first-connection fallback never retires a running daemon. Use the
+    /// ordinary guarded software-mode queue and verify its own spawned instance.
+    pub(super) fn start_guide_demo(&mut self) -> bool {
+        if self.online {
+            return self.state.as_ref().is_some_and(|s| s.mock && s.demo);
+        }
+        if self.software_mode_dialog.is_some() || !matches!(self.close, super::close::Close::Open) {
+            return false;
+        }
+        let mode = Mode::Demo;
+        let plan = Plan {
+            source: Origin::Offline,
+            mode,
+            watch: None,
+        };
+        if self.tx.try_send(Job::SwitchSoftwareMode(plan)).is_err() {
+            return false;
+        }
+        self.software_mode_dialog = Some(Dialog(Page::Waiting(mode), Intent::Select, false));
+        true
+    }
+
     pub(super) fn open_software_mode(&mut self) {
         if self.software_mode_dialog.is_none() {
             self.software_mode_dialog = Some(Dialog(

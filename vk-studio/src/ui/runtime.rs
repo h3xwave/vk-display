@@ -325,19 +325,11 @@ pub(super) fn launch_managed_mock_at(
     cmd.spawn()
 }
 
-fn mock_command(
-    daemon: &std::path::Path,
-    path: &std::path::Path,
-    demo: bool,
-) -> std::process::Command {
+fn daemon_command(daemon: &std::path::Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(daemon);
-    cmd.arg("serve").arg("--config").arg(path);
     // A window launched by an already managed daemon must not reuse its marker.
     cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
         .env_remove(vk_core::managed_exit::OPT_IN_ENV);
-    if demo {
-        cmd.arg("--demo");
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -346,9 +338,299 @@ fn mock_command(
     cmd
 }
 
+fn mock_command(
+    daemon: &std::path::Path,
+    path: &std::path::Path,
+    demo: bool,
+) -> std::process::Command {
+    let mut cmd = daemon_command(daemon);
+    cmd.arg("serve").arg("--config").arg(path);
+    if demo {
+        cmd.arg("--demo");
+    }
+    cmd
+}
+
+use vk_core::usb_onboarding::{Blocker, Check, Target};
+
+#[cfg(any(windows, test))]
+fn guided_usb_command(
+    daemon: &std::path::Path,
+    profile: &std::path::Path,
+    target: Target,
+    instance: &str,
+    issued_ms: u64,
+) -> std::process::Command {
+    let mut cmd = daemon_command(daemon);
+    cmd.arg("serve")
+        .arg("--config")
+        .arg(profile)
+        .arg("--usb")
+        .arg("--studio-usb-confirmed")
+        .arg(target.to_string())
+        .arg(instance)
+        .arg(issued_ms.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
+#[cfg(windows)]
+fn profile_state(path: &std::path::Path) -> Result<Option<Box<State>>, Blocker> {
+    use std::io::ErrorKind;
+    let ep = match Endpoint::client(path) {
+        Ok(ep) => ep,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Blocker::ProfileUnknown),
+    };
+    match ep.try_state() {
+        Ok(reply) if reply.ok => reply
+            .state
+            .map(Box::new)
+            .map(Some)
+            .ok_or(Blocker::ProfileUnknown),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            Ok(None)
+        }
+        _ => Err(Blocker::ProfileUnknown),
+    }
+}
+
+#[cfg(windows)]
+fn vacant_profile(path: &std::path::Path) -> Result<(), Blocker> {
+    if profile_state(path)?.is_some() {
+        return Err(Blocker::ProfileBusy);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_usb(path: &std::path::Path) -> Result<Check, Blocker> {
+    use std::{process::Stdio, thread, time::Duration};
+    vacant_profile(path)?;
+    let daemon = neighboring_daemon().map_err(|_| Blocker::RecheckRequired)?;
+    let mut child = daemon_command(&daemon)
+        .arg("usb-preflight")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Blocker::RecheckRequired)?;
+    let limit = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|_| Blocker::RecheckRequired)? {
+            if !status.success() {
+                return Err(Blocker::RecheckRequired);
+            }
+            return vk_core::usb_onboarding::read_check(
+                child.stdout.take().ok_or(Blocker::RecheckRequired)?,
+            );
+        }
+        if Instant::now() >= limit {
+            // Only this read-only helper we spawned; never stop a backend or
+            // user process. A timeout cannot produce Ready.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Blocker::RecheckRequired);
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+pub(super) fn check_usb_at(_profile: &std::path::Path) -> Check {
+    #[cfg(windows)]
+    return check_usb(_profile).unwrap_or_else(|reason| Check::Blocked { reason });
+    #[cfg(not(windows))]
+    return Check::Blocked {
+        reason: Blocker::Unsupported,
+    };
+}
+
+#[cfg(any(windows, test))]
+fn confirm_usb_state(expected: &str, state: &State) -> Result<(), Blocker> {
+    if state.instance != expected {
+        // A different actor bound the profile between check and spawn.
+        // Never send that actor an operation or claim it.
+        return Err(Blocker::ProfileBusy);
+    }
+    if state.mock || state.demo || !state.persisted || state.device_fault.is_some() {
+        return Err(Blocker::RecheckRequired);
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn guided_issue(
+    current: impl Fn() -> bool,
+    clock: impl Fn() -> Result<u64, Blocker>,
+    check_profile: impl FnOnce() -> Result<(), Blocker>,
+) -> Result<u64, Blocker> {
+    let issued = clock()?;
+    if !current() {
+        return Err(Blocker::RecheckRequired);
+    }
+    check_profile()?;
+    if !current() {
+        return Err(Blocker::RecheckRequired);
+    }
+    vk_core::usb_onboarding::launch_remaining(issued, clock()?)?;
+    Ok(issued)
+}
+
+pub(super) fn start_usb_at(
+    _profile: &std::path::Path,
+    _target: Target,
+    _still_confirmed: impl Fn() -> bool,
+) -> Result<Box<State>, Blocker> {
+    #[cfg(not(windows))]
+    return Err(Blocker::Unsupported);
+    #[cfg(windows)]
+    {
+        use std::{thread, time::Duration};
+        use vk_core::usb_onboarding::{LAUNCH_WINDOW, now_ms};
+        let deadline = Instant::now() + LAUNCH_WINDOW;
+        let issued_ms = guided_issue(&_still_confirmed, now_ms, || vacant_profile(_profile))?;
+        let daemon = neighboring_daemon().map_err(|_| Blocker::RecheckRequired)?;
+        let instance = vk_core::config::random_id().map_err(|_| Blocker::RecheckRequired)?;
+        if !_still_confirmed() || Instant::now() >= deadline {
+            return Err(Blocker::RecheckRequired);
+        }
+        let wait_until = deadline + Duration::from_secs(2);
+        let mut child = guided_usb_command(&daemon, _profile, _target, &instance, issued_ms)
+            .spawn()
+            .map_err(|_| Blocker::RecheckRequired)?;
+        loop {
+            if child
+                .try_wait()
+                .map_err(|_| Blocker::RecheckRequired)?
+                .is_some()
+            {
+                return match vk_core::usb_onboarding::read_check(
+                    child.stdout.take().ok_or(Blocker::RecheckRequired)?,
+                )? {
+                    Check::Blocked { reason } => Err(reason),
+                    Check::Ready { .. } => Err(Blocker::RecheckRequired),
+                };
+            }
+            if let Ok(Some(state)) = profile_state(_profile) {
+                confirm_usb_state(&instance, &state)?;
+                return Ok(state);
+            }
+            if Instant::now() >= wait_until {
+                // No success claim without the child's own fresh State. A
+                // late initial attempt is also ineligible at the USB worker.
+                return Err(Blocker::RecheckRequired);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_usb_launch_is_separate_and_cannot_use_the_mock_or_boot_arguments() {
+        use std::path::Path;
+        let instance = "abcdefabcdefabcdefabcdefabcdef12";
+        let cmd = guided_usb_command(
+            Path::new("adjacent/vk-daemon.exe"),
+            Path::new("my profile.toml"),
+            Target::from_hash(0x1234),
+            instance,
+            64,
+        );
+        assert_eq!(cmd.get_program(), "adjacent/vk-daemon.exe");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "serve",
+                "--config",
+                "my profile.toml",
+                "--usb",
+                "--studio-usb-confirmed",
+                "0000000000001234",
+                instance,
+                "64"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_delayed_profile_check_cannot_refresh_the_usb_consent() {
+        use std::cell::Cell;
+        let now = Cell::new(1000);
+        assert_eq!(
+            guided_issue(
+                || true,
+                || Ok(now.get()),
+                || {
+                    now.set(4000);
+                    Ok(())
+                }
+            ),
+            Ok(1000)
+        );
+        assert_eq!(
+            guided_issue(
+                || true,
+                || Ok(now.get()),
+                || {
+                    now.set(16_000);
+                    Ok(())
+                }
+            ),
+            Err(Blocker::RecheckRequired)
+        );
+        let current = Cell::new(true);
+        assert_eq!(
+            guided_issue(
+                || current.get(),
+                || Ok(now.get()),
+                || {
+                    current.set(false);
+                    Ok(())
+                }
+            ),
+            Err(Blocker::RecheckRequired)
+        );
+    }
+
+    #[test]
+    fn only_matching_ready_real_daemon_acknowledges_the_guided_spawn() {
+        let mut reply = super::super::tests::state("our-child", 1);
+        assert_eq!(
+            confirm_usb_state("another", &reply),
+            Err(Blocker::ProfileBusy)
+        );
+        reply.mock = true;
+        assert_eq!(
+            confirm_usb_state("our-child", &reply),
+            Err(Blocker::RecheckRequired)
+        );
+        reply.mock = false;
+        reply.demo = true;
+        assert_eq!(
+            confirm_usb_state("our-child", &reply),
+            Err(Blocker::RecheckRequired)
+        );
+        reply.demo = false;
+        reply.persisted = false;
+        assert_eq!(
+            confirm_usb_state("our-child", &reply),
+            Err(Blocker::RecheckRequired)
+        );
+        reply.persisted = true;
+        reply.device_fault = Some("busy".into());
+        assert_eq!(
+            confirm_usb_state("our-child", &reply),
+            Err(Blocker::RecheckRequired)
+        );
+        reply.device_fault = None;
+        assert_eq!(confirm_usb_state("our-child", &reply), Ok(()));
+    }
 
     #[test]
     fn software_choices_use_the_existing_mock_command_without_usb_or_boot_flags() {

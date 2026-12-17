@@ -786,8 +786,29 @@ impl Endpoint {
         }
         Ok(reply.event_counts)
     }
+    /// The first-connection guide must not wait for a busy backend to go
+    /// away. Connect without waiting, then use the same authorized State
+    /// request and bounded I/O as an ordinary status poll.
+    #[cfg(windows)]
+    pub fn try_state(&self) -> io::Result<Response> {
+        use interprocess::{
+            ConnectWaitMode,
+            os::windows::named_pipe::{DuplexPipeStream, pipe_mode::Bytes},
+        };
+        let path = format!(r"\\.\pipe\{}", self.name());
+        let pipe = DuplexPipeStream::<Bytes>::connect_by_path_with_wait_mode(
+            path.as_str(),
+            ConnectWaitMode::Timeout(Duration::ZERO),
+        )?;
+        self.transact_on(Stream::NamedPipe(pipe.into()), Request::State)
+    }
+
     fn transact<T: DeserializeOwned>(&self, cmd: Request) -> io::Result<T> {
-        let mut f = Stream::connect(self.name().to_ns_name::<GenericNamespaced>()?)?;
+        let stream = Stream::connect(self.name().to_ns_name::<GenericNamespaced>()?)?;
+        self.transact_on(stream, cmd)
+    }
+
+    fn transact_on<T: DeserializeOwned>(&self, mut f: Stream, cmd: Request) -> io::Result<T> {
         f.set_nonblocking(true)?;
         let mut f = Deadline::new(&mut f, TIMEOUT);
         write_packet(
