@@ -195,6 +195,7 @@ mod tests {
         let (tx, jobs) = mpsc::sync_channel(16);
         let (_backend, rx) = mpsc::sync_channel(4);
         let mut app = App::new(tx, rx, Default::default(), PathBuf::new(), None);
+        app.power_plan = Some(crate::ui::power_plan::test_panel());
         let mut state = state("orientation-device", 9);
         // A connected, stale snapshot shows the operational sections without polling for sensor rows.
         state.sample_stale = true;

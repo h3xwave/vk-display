@@ -22,6 +22,8 @@ mod panels;
 #[cfg(test)]
 mod placement_input_tests;
 mod placement_keys;
+#[cfg(any(windows, test))]
+mod power_plan;
 mod preview_mailbox;
 mod resize;
 mod runtime;
@@ -231,6 +233,10 @@ pub fn launch(cfg: PathBuf, smoke: Option<PathBuf>, monitor: bool) -> eframe::Re
             let p = cfg.clone();
             let mut app = App::new(tx, read, preview, cfg, smoke);
             app.monitor = monitor;
+            #[cfg(windows)]
+            if !monitor && app.smoke.is_none() {
+                app.power_plan = power_plan::Panel::new(ctx);
+            }
             app.clean = monitor;
             app.output_mode.store(monitor, Ordering::Relaxed);
             let mode = app.output_mode.clone();
@@ -332,6 +338,8 @@ struct App {
     text_font_path: String,
     #[cfg(windows)]
     lhm_gpu_entry: Option<String>,
+    #[cfg(any(windows, test))]
+    power_plan: Option<power_plan::Panel>,
 }
 impl App {
     fn new(
@@ -429,6 +437,8 @@ impl App {
             text_font_path: String::new(),
             #[cfg(windows)]
             lhm_gpu_entry: None,
+            #[cfg(any(windows, test))]
+            power_plan: None,
         }
     }
     fn stop_demo_observation(&mut self, reason: StopReason) {
@@ -530,6 +540,8 @@ impl App {
                     }
                 }
                 Output::Offline => {
+                    #[cfg(any(windows, test))]
+                    self.hide_power_plan();
                     if let Some(preview) = &mut self.diagnostic_preview {
                         preview.context_offline();
                     }
@@ -1797,6 +1809,8 @@ impl App {
             self.stop_demo_observation(StopReason::StudioExit);
         }
         if matches!(self.close, close::Close::Discard) {
+            #[cfg(any(windows, test))]
+            self.hide_power_plan();
             return;
         }
         self.poll(ctx);
@@ -2250,16 +2264,25 @@ impl App {
                                         self.touch_preview.entry(ui, paint, &self.draft);
                                         self.alert_controls(ui, paint);
                                         // Do not issue live sensor-page requests behind these local dialogs.
-                                        if self.online
+                                        let device_controls_visible = self.online
                                             && !self.safe_canvas.is_open()
                                             && !self.touch_preview.is_open()
-                                            && !self.connection_guide.is_open()
-                                        {
+                                            && !self.connection_guide.is_open();
+                                        if device_controls_visible {
                                             self.device(ui, paint);
                                         }
                                         // Keep the optional reference below the existing operating controls.
                                         panels::orientation_reference::show(ui);
                                         self.output_route_banner_setting(ui, paint);
+                                        // Keep this optional system action below all existing controls.
+                                        #[cfg(any(windows, test))]
+                                        if let Some(panel) = &mut self.power_plan {
+                                            if device_controls_visible {
+                                                panel.draw(ui);
+                                            } else {
+                                                panel.hide();
+                                            }
+                                        }
                                     }
                                     _ => unreachable!(),
                                 });
@@ -2416,9 +2439,18 @@ impl App {
         self.schedule_workspace(ctx);
     }
 
+    #[cfg(any(windows, test))]
+    fn hide_power_plan(&mut self) {
+        if let Some(panel) = &mut self.power_plan {
+            panel.hide();
+        }
+    }
+
     fn schedule_workspace(&mut self, ctx: &egui::Context) {
         if self.view != View::Device || self.monitor {
             panels::orientation_reference::leave(ctx);
+            #[cfg(any(windows, test))]
+            self.hide_power_plan();
         }
         if self.local_banner_blocked(ctx).is_some() {
             self.local_banner.hide();

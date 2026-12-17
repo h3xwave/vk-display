@@ -3197,6 +3197,7 @@ dependencies = [
  "eframe",
  "image",
  "libc",
+ "raw-window-handle",
  "vk-core",
  "windows-sys 0.61.2",
 ]
