@@ -32,6 +32,10 @@ pub(super) fn edit(ui: &mut egui::Ui, card: &mut Card, reading: Option<&Reading>
                     button.on_hover_text(format!(
                         "{token}\n只加总 CPU 和 GPU 的当前显示功耗，不含其他部件，不是插座实测。"
                     ))
+                } else if key == template::CPU_GPU_MAX_TEMP_KEY {
+                    button.on_hover_text(format!(
+                        "{token}\n取 CPU 和 GPU 当前显示温度中较高的一项，单位 °C；两路缺一显示 --，不用于温度警告。"
+                    ))
                 } else {
                     button.on_hover_text(&token)
                 };
@@ -112,6 +116,7 @@ mod tests {
         }];
         state.reading.cpu_pct = Some(12);
         state.reading.cpu_temp = Some(51);
+        state.reading.gpu_temp = Some(69);
         state.reading.cpu_watts = Some(47);
         state.reading.gpu_watts = Some(137);
         state.reading.system_watts = Some(298);
@@ -186,6 +191,22 @@ mod tests {
         click(&mut app, "CPU + GPU 功耗估算 (W)");
         assert_eq!(app.draft.cards[0].text_template, "估算 #{cpu_gpu_watts}");
         assert!(locate(&mut app, "预览：估算 184").is_some());
+
+        click(&mut app, "估算 #{cpu_gpu_watts}");
+        frame(
+            &mut app,
+            vec![select_all(), egui::Event::Text("较高 ".into())],
+        );
+        click(&mut app, "追加指标");
+        click(&mut app, "CPU / GPU 最高温 (°C)");
+        assert_eq!(app.draft.cards[0].text_template, "较高 #{cpu_gpu_max_temp}");
+        assert!(locate(&mut app, "预览：较高 69").is_some());
+        app.state.as_mut().unwrap().reading.gpu_temp = None;
+        assert!(locate(&mut app, "预览：较高 --").is_some());
+        let state = app.state.as_mut().unwrap();
+        state.reading.gpu_temp = Some(69);
+        state.sample_stale = true;
+        assert!(locate(&mut app, "预览：较高 69").is_none());
         assert!(app.draft.validate().is_ok());
         assert!(jobs.try_recv().is_err());
         app.draft.cards[0].locked = true;

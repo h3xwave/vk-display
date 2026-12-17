@@ -4445,6 +4445,59 @@ mod tests {
     }
 
     #[test]
+    fn cpu_gpu_max_temp_uses_calibrated_display_values_then_expires_with_the_sample() {
+        use vk_core::{
+            calibration::{Channel, Linear},
+            config::{Card, Metric},
+            monitor::template::expand_card,
+        };
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "最高温 #{cpu_gpu_max_temp} °C".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        cfg.sensor.calibration.insert(
+            Channel::CpuTemp,
+            Linear::from_coefficients(1., -20.).unwrap(),
+        );
+        cfg.sensor.calibration.insert(
+            Channel::GpuTemp,
+            Linear::from_coefficients(1., 12.).unwrap(),
+        );
+        let mut plan = SamplingPlan::new(&cfg);
+        let begin = plan.waiting_since;
+        let mut shown = Reading::default();
+        let sample = Reading {
+            cpu_temp: Some(76),
+            gpu_temp: Some(60),
+            ..Reading::default()
+        };
+        let txt = |r: &Reading| expand_card(&cfg.cards[0], r);
+        assert!(plan.apply(plan.epoch, sample.clone(), &mut shown, &cfg, begin, begin));
+        // Calibrated GPU becomes the higher display value, despite lower raw value.
+        assert_eq!((shown.cpu_temp, shown.gpu_temp), (Some(56), Some(72)));
+        assert_eq!(txt(&shown), "最高温 72 °C");
+        assert_eq!(txt(&plan.status_reading(&shown)), "最高温 72 °C");
+        let expired = begin + plan.timeout();
+        assert!(plan.expire(expired, &mut shown));
+        assert_eq!(txt(&shown), "最高温 -- °C");
+        assert!(!plan.apply(plan.epoch, sample, &mut shown, &cfg, begin, expired));
+        assert_eq!(txt(&shown), "最高温 -- °C");
+        assert!(plan.stale);
+        assert_eq!((shown.cpu_temp, shown.gpu_temp), (None, None));
+        let recovered = Reading {
+            cpu_temp: Some(80),
+            ..Reading::default()
+        };
+        plan.apply(plan.epoch, recovered, &mut shown, &cfg, expired, expired);
+        assert!(!plan.stale);
+        assert_eq!(shown.cpu_temp, Some(60));
+        assert_eq!(txt(&shown), "最高温 -- °C");
+    }
+
+    #[test]
     fn stale_values_are_cleared_once_then_fresh_data_recovers() {
         let mut cfg = Config::default();
         cfg.sensor.interval_ms = 1000;

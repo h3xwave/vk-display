@@ -1194,6 +1194,37 @@ fn apply_hw(r: &mut Reading, h: &[HwReading], allow_gpu: bool) -> (bool, bool) {
 }
 #[cfg(test)]
 #[test]
+fn cpu_gpu_max_temp_never_turns_nonfinite_adapter_temperatures_into_zero() {
+    use vk_core::monitor::template::expand;
+    let row = |group_id: u32, group: &str, label: &str, value| HwReading {
+        group_id,
+        sensor_id: u64::from(group_id).to_le_bytes(),
+        reading_id: 1,
+        group: group.into(),
+        label: label.into(),
+        unit: "°C".into(),
+        value,
+    };
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (cpu, gpu) in [(invalid, 0.), (0., invalid)] {
+            let mut reading = Reading::default();
+            apply_hw(
+                &mut reading,
+                &[
+                    row(1, "CPU fixture", "CPU Package", cpu),
+                    row(2, "GPU fixture", "GPU Temperature", gpu),
+                ],
+                true,
+            );
+            assert_eq!(reading.cpu_temp, cpu.is_finite().then_some(0));
+            assert_eq!(reading.gpu_temp, gpu.is_finite().then_some(0));
+            assert_eq!(expand("#{cpu_gpu_max_temp}", &reading), "--");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn hwinfo_extrema_follows_channel_selection_not_group_index() {
     use crate::sensor_extrema::RunExtrema;
     use vk_core::monitor::SensorBound;

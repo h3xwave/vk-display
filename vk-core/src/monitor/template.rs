@@ -6,6 +6,7 @@ use std::fmt::Display;
 type Field = (&'static str, &'static str, fn(&Reading) -> Option<String>);
 
 pub const CPU_GPU_WATTS_KEY: &str = "cpu_gpu_watts";
+pub const CPU_GPU_MAX_TEMP_KEY: &str = "cpu_gpu_max_temp";
 pub const SUM_KEY: &str = "sum";
 
 fn number(value: Option<impl Display>) -> Option<String> {
@@ -49,6 +50,11 @@ fn sum_value(sum: TextSum, r: &Reading) -> Option<String> {
 const FIELDS: &[Field] = &[
     ("cpu_pct", "CPU 负载 (%)", |r| number(r.cpu_pct)),
     ("cpu_temp", "CPU 温度 (°C)", |r| number(r.cpu_temp)),
+    (CPU_GPU_MAX_TEMP_KEY, "CPU / GPU 最高温 (°C)", |r| {
+        // Use the same current, calibrated display values as the individual
+        // bindings. Neither historical extrema nor raw alerts are inputs.
+        Some(r.cpu_temp?.max(r.gpu_temp?).to_string())
+    }),
     ("cpu_watts", "CPU 功耗 (W)", |r| number(r.cpu_watts)),
     (CPU_GPU_WATTS_KEY, "CPU + GPU 功耗估算 (W)", |r| {
         number(cpu_gpu_watts(r))
@@ -525,6 +531,121 @@ mod tests {
             expand("#{ram_pct} #{disk_read_kib_s} #{fan_rpm} #{fan_pwm}", &r),
             "-- -- -- --"
         );
+    }
+
+    #[test]
+    fn cpu_gpu_max_temp_keeps_valid_celsius_values_and_requires_both_channels() {
+        let text = "较高 #{cpu_gpu_max_temp} °C / #{max(cpu_temp,gpu_temp)}";
+        for (cpu_temp, gpu_temp, expected) in [
+            (Some(77), Some(61), "77"),
+            (Some(33), Some(68), "68"),
+            (Some(54), Some(54), "54"),
+            (Some(-11), Some(-7), "-7"),
+            (Some(0), Some(-9), "0"),
+            (Some(0), Some(0), "0"),
+            (None, Some(92), "--"),
+            (Some(95), None, "--"),
+            (None, None, "--"),
+        ] {
+            let current = Reading {
+                cpu_temp,
+                gpu_temp,
+                // Raw warning values are intentionally not candidate readings.
+                alert_raw_temperatures: Some(crate::monitor::AlertTemperatures {
+                    cpu: Some(99),
+                    gpu: Some(128),
+                }),
+                ..Reading::default()
+            };
+            assert_eq!(expand(text, &current), format!("较高 {expected} °C / --"));
+        }
+        assert!(fields().any(|(key, label)|
+            key == CPU_GPU_MAX_TEMP_KEY && label == "CPU / GPU 最高温 (°C)"
+        ));
+    }
+
+    #[test]
+    fn cpu_gpu_max_temp_matches_literal_frames_and_tracks_only_its_visible_value() {
+        let cfg = Config {
+            cards: vec![Card {
+                text_template: "最高温 #{cpu_gpu_max_temp} °C".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let reading = |cpu_temp, gpu_temp| Reading {
+            cpu_temp,
+            gpu_temp,
+            ..Reading::default()
+        };
+        let first = reading(Some(70), Some(51));
+        let same = reading(Some(48), Some(70));
+        let higher = reading(Some(48), Some(75));
+        let missing = reading(None, Some(75));
+        let zero = reading(Some(0), Some(-5));
+        let negative = reading(Some(-7), Some(-3));
+        assert!(!visible_reading_changed(&cfg, &first, &same));
+        assert!(visible_reading_changed(&cfg, &same, &higher));
+        assert!(visible_reading_changed(&cfg, &higher, &missing));
+        assert!(visible_reading_changed(&cfg, &missing, &zero));
+
+        let mut renderer = Renderer::new();
+        let root = Path::new(".");
+        let mut literal = cfg.clone();
+        for (sample, output) in [
+            (&first, "70"),
+            (&same, "70"),
+            (&higher, "75"),
+            (&missing, "--"),
+            (&zero, "0"),
+            (&negative, "-3"),
+        ] {
+            let actual = renderer.render(&cfg, sample, root, 0).to_vec();
+            literal.cards[0].text_template = format!("最高温 {output} °C");
+            assert_eq!(
+                actual,
+                renderer.render(&literal, sample, root, 0),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_gpu_max_temp_round_trips_existing_config_and_theme_formats() {
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let token = "较高 #{cpu_gpu_max_temp} °C";
+        let card = Card {
+            text_template: token.into(),
+            ..Card::metric(Metric::Text)
+        };
+        let cfg = Config {
+            cards: vec![card.clone()],
+            ..Config::default()
+        };
+        let toml = cfg.to_toml().unwrap();
+        assert!(!toml.contains("text_sum"));
+        assert_eq!(toml.matches("cpu_gpu_max_temp").count(), 1);
+        assert_eq!(toml::from_str::<Config>(&toml).unwrap(), cfg);
+
+        let legacy = root.join("local-theme.json");
+        let package = root.join("local-theme.vktheme");
+        let preset = Preset::capture("较高显示温度".into(), &cfg);
+        crate::theme_file::export(&legacy, preset.clone()).unwrap();
+        crate::theme_package::export(&package, &root, preset).unwrap();
+        let (packed, asset) = crate::theme_package::import(&package)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(asset.is_none());
+        for preset in [crate::theme_file::import(&legacy).unwrap(), packed] {
+            assert_eq!(preset.cards[0], card);
+            assert_eq!(
+                expand_card(&preset.cards[0], &Reading::default()),
+                "较高 -- °C"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
