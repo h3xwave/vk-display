@@ -765,3 +765,231 @@ mod local_output {
         fs::remove_dir_all(parent).unwrap();
     }
 }
+
+fn with_text() -> Preset {
+    let cfg = template(vec![Card {
+        text_template: "CPU 12345".into(),
+        ..Card::metric(Metric::Text)
+    }]);
+    Preset::capture("Display".into(), &cfg)
+}
+
+#[test]
+fn font_opt_in_is_transactional_and_reopens_without_the_source() {
+    let (parent, source, clean) = profile_pair();
+    let path = parent.join("selected.vktheme");
+    let original = source.join("sender-private-face-name.ttf");
+    let data = epaint_default_fonts::HACK_REGULAR;
+    fs::write(&original, data).unwrap();
+    let preset = with_text();
+    export_with_font(
+        &path,
+        &source,
+        preset.clone(),
+        &[],
+        &[],
+        Some(FontSource::Local(original.clone())),
+    )
+    .unwrap();
+    let packed = fs::read(&path).unwrap();
+    assert!(packed.starts_with(&MAGIC));
+    assert!(packed.ends_with(data));
+    expected_private(
+        &packed,
+        &[
+            "sender-directory",
+            "sender-private-face-name.ttf",
+            "theme_font",
+        ],
+    );
+    fs::remove_file(&original).unwrap();
+    let (restored, pending) = import(&path).unwrap().prepare(&clean).unwrap();
+    assert_ne!(restored, preset);
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    let mut applied = Config::default();
+    restored.apply(&mut applied);
+    let id = applied.theme_font.unwrap();
+    let held = pending.unwrap().save().unwrap();
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 1);
+    drop(held);
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    let (again, pending) = import(&path).unwrap().prepare(&clean).unwrap();
+    assert_eq!(restored, again);
+    pending.unwrap().save().unwrap().keep();
+
+    let (same, reuse) = import(&path).unwrap().prepare(&clean).unwrap();
+    assert_eq!(same, restored);
+    if let Some(files) = reuse {
+        files.save().unwrap().keep();
+    }
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 1);
+    assert!(verify_portable(&restored).is_err());
+    assert!(
+        export_with_font(
+            &parent.join("stale.vktheme"),
+            &clean,
+            preset.clone(),
+            &[],
+            &[],
+            Some(FontSource::Current(id))
+        )
+        .is_err()
+    );
+    applied.presets = vec![restored.clone()];
+    let cfg_path = clean.join("settings.toml");
+    fs::write(&cfg_path, applied.to_toml().unwrap()).unwrap();
+    let reopened = Config::load(&cfg_path).unwrap();
+    assert_eq!(reopened, applied);
+    assert_eq!(Preset::capture("Display".into(), &reopened), restored);
+    let mut renderer = Renderer::new();
+    let reading = Reading::default();
+    let default = renderer.render(&reopened, &reading, &clean, 0).to_vec();
+    let font = reopened
+        .theme_font
+        .unwrap()
+        .load(&clean, renderer.text_font_locale().into())
+        .unwrap();
+    renderer.set_theme_font(Some((id, font)));
+    assert_ne!(renderer.render(&reopened, &reading, &clean, 0), default);
+    let mut without = reopened.clone();
+    without.theme_font = None;
+    assert_eq!(renderer.render(&without, &reading, &clean, 0), default);
+    let resend = parent.join("reshared.vktheme");
+    export_with_font(
+        &resend,
+        &clean,
+        restored.clone(),
+        &[],
+        &[],
+        Some(FontSource::Current(id)),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&resend).unwrap(), packed);
+
+    // A dangling managed reference must not make layout-only export read
+    // any local file, nor let a replacement become the earlier font.
+    let font = fs::read_dir(&clean)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().unwrap() == "ttf")
+        .unwrap();
+    fs::write(&font, epaint_default_fonts::UBUNTU_LIGHT).unwrap();
+    assert!(id.load(&clean, "en".into()).is_err());
+    assert!(import(&path).unwrap().prepare(&clean).is_err());
+    assert_eq!(fs::read(&font).unwrap(), epaint_default_fonts::UBUNTU_LIGHT);
+    let plain = parent.join("plain.vktheme");
+    export(&plain, &clean, restored, &[], &[]).unwrap();
+    let (layout, assets) = import(&plain).unwrap().prepare(&clean).unwrap();
+    assert!(assets.is_none());
+    assert_eq!(layout, preset);
+    assert!(!fs::read(&plain).unwrap().ends_with(data));
+    layout.apply(&mut applied);
+    assert!(applied.theme_font.is_none());
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn theme_font_and_images_share_a_single_commit_or_rollback() {
+    let (parent, source, clean) = profile_pair();
+    let path = parent.join("mixed.vktheme");
+    let font = source.join("face.ttf");
+    fs::write(&font, epaint_default_fonts::HACK_REGULAR).unwrap();
+    png(&source.join("wallpaper.png"), BACKUP);
+    png(&source.join("badge.png"), MAIN);
+    let mut cfg = template(vec![
+        picture("badge.png", 50),
+        Card {
+            text_template: "CPU 12345".into(),
+            ..Card::metric(Metric::Text)
+        },
+    ]);
+    cfg.background.path = "wallpaper.png".into();
+    export_with_font(
+        &path,
+        &source,
+        Preset::capture("mixed".into(), &cfg),
+        &[0],
+        &[],
+        Some(FontSource::Local(font)),
+    )
+    .unwrap();
+    let (mixed, files) = import(&path).unwrap().prepare(&clean).unwrap();
+    let saved = files.unwrap().save().unwrap();
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 3);
+    drop(saved);
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    let (same, files) = import(&path).unwrap().prepare(&clean).unwrap();
+    assert_eq!(mixed, same);
+    files.unwrap().save().unwrap().keep();
+    let mut applied = Config::default();
+    mixed.apply(&mut applied);
+    assert!(
+        applied
+            .theme_font
+            .unwrap()
+            .load(&clean, "en".into())
+            .is_ok()
+    );
+    assert!(clean.join(applied.background.path).is_file());
+    assert!(
+        clean
+            .join(&applied.cards[0].image.as_ref().unwrap().path)
+            .is_file()
+    );
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn shareable_font_requires_outline_installable_permission_and_a_text_card() {
+    let (parent, source, clean) = profile_pair();
+    let path = parent.join("font.vktheme");
+    let original = source.join("font.ttf");
+    let preset = with_text();
+    let export_face = |p| {
+        export_with_font(
+            &path,
+            &source,
+            p,
+            &[],
+            &[],
+            Some(FontSource::Local(original.clone())),
+        )
+    };
+    let data = epaint_default_fonts::HACK_REGULAR;
+    let os2 = cosmic_text::ttf_parser::Face::parse(data, 0)
+        .unwrap()
+        .raw_face()
+        .table(cosmic_text::ttf_parser::Tag::from_bytes(b"OS/2"))
+        .unwrap();
+    let offset = os2.as_ptr() as usize - data.as_ptr() as usize + 8;
+    let mut bytes = data.to_vec();
+    for flags in [2u16, 4, 8, 0x0200, 0x0102, 0x1000] {
+        bytes[offset..offset + 2].copy_from_slice(&flags.to_be_bytes());
+        fs::write(&original, &bytes).unwrap();
+        assert!(export_face(preset.clone()).is_err());
+        assert!(!path.exists());
+    }
+    fs::write(&original, b"not a font").unwrap();
+    assert!(export_face(preset.clone()).is_err());
+    fs::write(&original, data).unwrap();
+    assert!(export_face(Preset::midnight_aurora()).is_err());
+    export_face(preset).unwrap();
+    let pristine = fs::read(&path).unwrap();
+    let mut raw = pristine.clone();
+    let start = raw.len() - data.len();
+    // Import validates the same gate before any local stage can be reserved.
+    raw[start + offset + 1] = 4;
+    fs::write(&path, &raw).unwrap();
+    assert!(import(&path).is_err());
+    let mut raw = pristine.clone();
+    raw[start - 4..start].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(&path, &raw).unwrap();
+    assert!(import(&path).is_err());
+    let mut raw = pristine.clone();
+    raw[start - 7] = 2;
+    raw.extend_from_slice(&pristine[start - 6..]);
+    fs::write(&path, &raw).unwrap();
+    assert!(import(&path).is_err());
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    fs::remove_dir_all(parent).unwrap();
+}

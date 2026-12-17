@@ -15,6 +15,8 @@ use std::{
 
 const MAX_CARDS: usize = 9;
 const MAX_ARTWORK: usize = MAX_CARDS * 2;
+// A single global record, not a file binding on an image card.
+const TEXT_FONT: [u8; 2] = [u8::MAX, 4];
 const TEMPERATURE_BACKUP: u8 = 0x80;
 const MAX_PNG: usize = 4 * 1024 * 1024;
 const MAX_SVG: usize = 512 * 1024;
@@ -253,10 +255,15 @@ pub(super) fn commit_export(
     })
 }
 
-pub(super) fn write(file: &mut File, png: &[u8], artwork: &[Artwork]) -> io::Result<()> {
+pub(super) fn write(
+    file: &mut File,
+    png: &[u8],
+    artwork: &[Artwork],
+    font: Option<&[u8]>,
+) -> io::Result<()> {
     file.write_all(&(png.len() as u32).to_le_bytes())?;
     file.write_all(png)?;
-    file.write_all(&[artwork.len() as u8])?;
+    file.write_all(&[artwork.len() as u8 + u8::from(font.is_some())])?;
     for asset in artwork {
         let kind = asset.kind as u8;
         if let Some(rule) = asset.backup.as_ref() {
@@ -273,17 +280,36 @@ pub(super) fn write(file: &mut File, png: &[u8], artwork: &[Artwork]) -> io::Res
         file.write_all(&(asset.bytes.len() as u32).to_le_bytes())?;
         file.write_all(&asset.bytes)?;
     }
+    if let Some(bytes) = font {
+        file.write_all(&TEXT_FONT)?;
+        file.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        file.write_all(bytes)?;
+    }
     Ok(())
 }
 
-pub(super) fn read(mut file: File, theme: &Preset) -> io::Result<(Vec<u8>, Vec<Artwork>)> {
+pub(super) struct Payload {
+    pub png: Vec<u8>,
+    pub artwork: Vec<Artwork>,
+    pub font: Option<Vec<u8>>,
+}
+
+pub(super) fn require_text(theme: &Preset) -> io::Result<()> {
+    if theme.visual.is_none() || !theme.cards.iter().any(|c| c.metric == Metric::Text) {
+        return Err(invalid("仅带文字卡的视觉主题可以附带字体"));
+    }
+    Ok(())
+}
+
+pub(super) fn read(mut file: File, theme: &Preset) -> io::Result<Payload> {
     let wallpaper = read_part(&mut file, MAX_IMAGE)?;
     let mut count = [0];
     file.read_exact(&mut count)?;
-    if usize::from(count[0]) > MAX_ARTWORK {
+    if usize::from(count[0]) > MAX_ARTWORK + 1 {
         return Err(invalid("主题素材数量无效"));
     }
     let mut artwork = Vec::with_capacity(usize::from(count[0]));
+    let mut font = None;
     let mut main = [None; MAX_CARDS];
     let mut seen_backup = [false; MAX_CARDS];
     let mut remaining = MAX_COMPONENT_BYTES;
@@ -291,6 +317,16 @@ pub(super) fn read(mut file: File, theme: &Preset) -> io::Result<(Vec<u8>, Vec<A
     for _ in 0..count[0] {
         let mut head = [0; 2];
         file.read_exact(&mut head)?;
+        if head == TEXT_FONT {
+            require_text(theme)?;
+            if font.is_some() {
+                return Err(invalid("一个主题只能携带一个字体"));
+            }
+            let bytes = read_part(&mut file, crate::text_font::MAX_BYTES as usize)?;
+            super::font::validate(&bytes)?;
+            font = Some(bytes);
+            continue;
+        }
         let card = usize::from(head[0]);
         if card >= MAX_CARDS
             || !theme
@@ -351,7 +387,11 @@ pub(super) fn read(mut file: File, theme: &Preset) -> io::Result<(Vec<u8>, Vec<A
     if file.read(&mut [0])? != 0 {
         return Err(invalid("主题包末尾有多余数据"));
     }
-    Ok((wallpaper, artwork))
+    Ok(Payload {
+        png: wallpaper,
+        artwork,
+        font,
+    })
 }
 
 fn read_part(file: &mut File, max: usize) -> io::Result<Vec<u8>> {

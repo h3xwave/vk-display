@@ -1,5 +1,7 @@
-//! Portable layouts with optional graphics, never archive paths.
+//! Portable layouts with optional graphics and a text face, never archive paths.
 mod assets;
+mod font;
+pub use font::{FontSource, ThemeFont};
 mod portable;
 #[cfg(test)]
 mod portable_tests;
@@ -47,11 +49,29 @@ fn local_theme_path(path: &Path) -> io::Result<()> {
 pub fn export(
     path: &Path,
     root: &Path,
-    mut theme: Preset,
+    theme: Preset,
     primary: &[usize],
     backups: &[usize],
 ) -> io::Result<()> {
+    export_with_font(path, root, theme, primary, backups, None)
+}
+
+/// Attach the font only after the sender explicitly approves this export.
+pub fn export_with_font(
+    path: &Path,
+    root: &Path,
+    mut theme: Preset,
+    primary: &[usize],
+    backups: &[usize],
+    font: Option<FontSource>,
+) -> io::Result<()> {
     local_theme_path(path)?;
+    let font = font
+        .map(|source| {
+            portable::require_text(&theme)?;
+            source.collect(root, theme.visual.as_ref().and_then(|v| v.theme_font))
+        })
+        .transpose()?;
     let sources = theme.clone();
     let wallpaper = strip_local_paths(&mut theme);
     verify_portable(&theme)?;
@@ -69,7 +89,7 @@ pub fn export(
         file.write_all(&MAGIC)?;
         file.write_all(&(json.len() as u32).to_le_bytes())?;
         file.write_all(&json)?;
-        portable::write(file, &png, &artwork)
+        portable::write(file, &png, &artwork, font.as_deref())
     })
 }
 
@@ -121,6 +141,7 @@ pub struct Package {
     theme: Preset,
     png: Vec<u8>,
     artwork: Vec<portable::Artwork>,
+    font: Option<Vec<u8>>,
 }
 
 pub fn import(path: &Path) -> io::Result<Package> {
@@ -145,7 +166,11 @@ pub fn import(path: &Path) -> io::Result<Package> {
     let mut theme: Preset = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     verify_portable(&theme)?;
     strip_local_bindings(&mut theme);
-    let (mut png, artwork) = portable::read(file, &theme)?;
+    let portable::Payload {
+        mut png,
+        artwork,
+        font,
+    } = portable::read(file, &theme)?;
     if !png.is_empty() {
         if theme.visual.is_none() {
             return Err(invalid("主题包带有背景，但缺少视觉配置"));
@@ -159,6 +184,7 @@ pub fn import(path: &Path) -> io::Result<Package> {
         theme,
         png,
         artwork,
+        font,
     })
 }
 
@@ -170,8 +196,9 @@ impl Package {
             theme: mut preset,
             png,
             artwork,
+            font,
         } = self;
-        let has_artwork = !artwork.is_empty();
+        let block_reuse = !artwork.is_empty() || (font.is_some() && !png.is_empty());
         let mut assets = Asset::default();
         if !png.is_empty() {
             preset
@@ -179,7 +206,7 @@ impl Package {
                 .as_mut()
                 .expect("visual validated during import")
                 .background
-                .path = assets.plan_file(root, "", "png", png, has_artwork)?;
+                .path = assets.plan_file(root, "", "png", png, block_reuse)?;
         }
         for asset in artwork {
             let image = preset.cards[asset.card]
@@ -202,6 +229,15 @@ impl Package {
             } else {
                 image.path = path;
             }
+        }
+        if let Some(bytes) = font {
+            let id = ThemeFont::of(&bytes);
+            assets.plan_file(root, "font-", "ttf", bytes, block_reuse)?;
+            preset
+                .visual
+                .as_mut()
+                .expect("checked text theme")
+                .theme_font = Some(id);
         }
         Ok((preset, assets.pending()))
     }

@@ -773,6 +773,8 @@ pub struct Preset {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PresetVisual {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_font: Option<crate::theme_package::ThemeFont>,
     pub background: Background,
     pub flip: bool,
 }
@@ -794,6 +796,7 @@ impl Preset {
             name: "午夜极光 Pro".into(),
             cards,
             visual: Some(PresetVisual {
+                theme_font: None,
                 background: Background {
                     effect: Effect::Aurora,
                     effect_opacity: 90,
@@ -841,6 +844,7 @@ impl Preset {
             name: "异形全能监控".into(),
             cards: vec![fan, cpu, gpu, memory, network],
             visual: Some(PresetVisual {
+                theme_font: None,
                 background: Background {
                     solid: Some([11, 24, 39]),
                     dim: 0,
@@ -871,6 +875,7 @@ impl Preset {
             name: "暖金桌钟".into(),
             cards: vec![clock],
             visual: Some(PresetVisual {
+                theme_font: None,
                 background: Background {
                     gradient: Some(BackgroundGradient::Radial {
                         colors: [[62, 40, 25], [16, 15, 16]],
@@ -921,6 +926,7 @@ impl Preset {
             name: "青岚纵列".into(),
             cards,
             visual: Some(PresetVisual {
+                theme_font: None,
                 background: Background {
                     gradient: Some(BackgroundGradient::Linear {
                         colors: [[11, 26, 42], [18, 57, 51]],
@@ -979,6 +985,7 @@ impl Preset {
             name: "纸墨一页".into(),
             cards: vec![clock, storage, memory],
             visual: Some(PresetVisual {
+                theme_font: None,
                 background: Background {
                     gradient: Some(BackgroundGradient::Linear {
                         colors: [[249, 242, 221], [216, 200, 170]],
@@ -1022,6 +1029,7 @@ impl Preset {
                 dial(Metric::Gpu, 651, [251, 118, 128, 255]),
             ],
             visual: Some(PresetVisual {
+                theme_font: None,
                 background: Background {
                     gradient: Some(BackgroundGradient::Radial {
                         colors: [[91, 44, 40], [19, 15, 22]],
@@ -1061,6 +1069,7 @@ impl Preset {
             name: "靛紫网潮".into(),
             cards,
             visual: Some(PresetVisual {
+                theme_font: None,
                 background: Background {
                     gradient: Some(BackgroundGradient::Linear {
                         colors: [[21, 24, 55], [64, 32, 82]],
@@ -1097,6 +1106,7 @@ impl Preset {
                 name: name.into(),
                 cards,
                 visual: Some(PresetVisual {
+                    theme_font: None,
                     background: Background {
                         solid: Some(base),
                         effect,
@@ -1176,6 +1186,7 @@ impl Preset {
             name,
             cards: config.cards.clone(),
             visual: Some(PresetVisual {
+                theme_font: config.theme_font,
                 background: config.background.clone(),
                 flip: config.display.flip,
             }),
@@ -1185,6 +1196,7 @@ impl Preset {
         config.cards.clone_from(&self.cards);
         if let Some(visual) = &self.visual {
             config.background.clone_from(&visual.background);
+            config.theme_font = visual.theme_font;
             config.display.flip = visual.flip;
         }
     }
@@ -1192,6 +1204,8 @@ impl Preset {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_font: Option<crate::theme_package::ThemeFont>,
     pub display: Display,
     pub background: Background,
     pub sensor: Sensors,
@@ -1225,6 +1239,7 @@ impl Default for Config {
         ];
         Self {
             display: Display::default(),
+            theme_font: None,
             background: Background::default(),
             sensor: Sensors::default(),
             page_rotation: PageRotation::default(),

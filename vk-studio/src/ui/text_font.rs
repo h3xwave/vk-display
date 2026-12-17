@@ -5,7 +5,7 @@ use vk_core::{ipc::Request, text_font::Choice};
 const TITLE: &str = "文字卡本地字体（本次运行）";
 const EXAMPLE: &str = r"例如 C:\Dashboard\Display.ttf";
 const APPLY: &str = "导入文字卡字体";
-const CLEAR: &str = "恢复文字卡默认字体";
+const CLEAR: &str = "清除本次运行的临时字体";
 
 impl App {
     pub(super) fn text_font_settings(&mut self, ui: &mut egui::Ui) {
@@ -18,17 +18,23 @@ impl App {
             return;
         };
         ui.collapsing(TITLE, |ui| {
-            ui.small("只影响本次后台运行的文字卡画面；后台重启后恢复默认。不改 Studio 或系统字体，不随主题分享。");
+            ui.small("本次选择优先于主题字体，不随主题分享。清除或重启后使用主题字体，未附带时用默认字体。不改 Studio 或系统字体。");
+            if state.theme_failed {
+                ui.small("当前输出的主题字体缺失或已改变，请重新导入并切换主题。");
+            }
+            if self.draft.theme_font.is_some() && ui.button("移除画布主题字体").clicked() {
+                self.draft.theme_font = None;
+            }
             let label = if state.loading {
                 "正在导入或结束上一次导入，画面保持当前字体。"
             } else if state.failed && state.custom {
                 "导入失败，继续使用上一次有效字体。"
             } else if state.failed {
-                "导入失败，继续使用默认字体。"
+                "导入失败，继续使用主题或默认字体。"
             } else if state.custom {
                 "正在使用本地字体；缺字时整行使用默认字体。"
             } else {
-                "正在使用默认字体。仅接受本机固定磁盘的普通单字体 TTF（最多 16 MiB）。"
+                "未指定临时字体。仅接受本机固定磁盘的普通单字体 TTF（最多 16 MiB）。"
             };
             ui.small(label);
             ui.add(egui::TextEdit::singleline(&mut self.text_font_path)

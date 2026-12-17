@@ -9,10 +9,9 @@ pub(super) fn current<'a>(
 ) -> Option<&'a Preset> {
     let matches = |preset: &Preset| {
         preset.cards == config.cards
-            && preset
-                .visual
-                .as_ref()
-                .is_none_or(|v| v.background == config.background)
+            && preset.visual.as_ref().is_none_or(|v| {
+                v.background == config.background && v.theme_font == config.theme_font
+            })
     };
     let pages = config.presets.iter().rev().chain(reference);
     // Selection is a Studio detail, not a second source of persisted canvas state.
@@ -32,6 +31,7 @@ fn apply(page: &Preset, config: &mut Config) {
     config.cards.clone_from(&page.cards);
     if let Some(visual) = &page.visual {
         config.background.clone_from(&visual.background);
+        config.theme_font = visual.theme_font;
     }
     // Unlike applying a whole theme, page changes never change orientation.
 }
@@ -97,10 +97,10 @@ impl App {
                     });
                 if let Some(page) = next {
                     let same = page.cards == self.draft.cards
-                        && page
-                            .visual
-                            .as_ref()
-                            .is_none_or(|v| v.background == self.draft.background);
+                        && page.visual.as_ref().is_none_or(|v| {
+                            v.background == self.draft.background
+                                && v.theme_font == self.draft.theme_font
+                        });
                     apply(&page, &mut self.draft);
                     // A same-layout manual selection may not queue an Update.
                     // If that happens on a rotating frame, give the user back

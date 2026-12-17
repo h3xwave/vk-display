@@ -204,6 +204,7 @@ impl Renderer {
         card: &Card,
         reading: &Reading,
         ink: [u8; 4],
+        theme: Option<crate::theme_package::ThemeFont>,
     ) {
         let line = expand_card(card, reading);
         let layout = super::text_numbers::NumberLayout::for_line(
@@ -211,7 +212,14 @@ impl Renderer {
             card.text_tabular_digits,
             card.text_tabular_units,
         );
-        if let Some(font) = &mut self.text_font {
+        // Even during a rapid page change a completed load cannot paint
+        // text from a different theme. A manual per-run choice still wins.
+        let embedded = self
+            .theme_font
+            .as_mut()
+            .filter(|(key, _)| Some(*key) == theme)
+            .map(|(_, font)| font);
+        if let Some(font) = self.text_font.as_mut().or(embedded) {
             if layout
                 .as_ref()
                 .is_some_and(|layout| font.draw_number(&mut self.frame, tile, &line, ink, layout))

@@ -726,6 +726,7 @@ pub struct Renderer {
     gradient: Option<((BackgroundGradient, u8), Pixmap)>,
     font: FontSystem,
     text_font: Option<TextFont>,
+    theme_font: Option<(crate::theme_package::ThemeFont, TextFont)>,
     swash: SwashCache,
     small: Buffer,
     medium: Buffer,
@@ -758,6 +759,7 @@ impl Renderer {
             readout_digit_step: [None; 3],
             font,
             text_font: None,
+            theme_font: None,
             warning_breathing: Default::default(),
             live_banner: None,
             spectrum: None,
@@ -776,6 +778,16 @@ impl Renderer {
     pub fn set_text_font(&mut self, font: Option<TextFont>) -> bool {
         let changed = self.text_font.is_some() || font.is_some();
         self.text_font = font;
+        changed
+    }
+
+    /// A resolved theme font stays separate from an explicit run-only override.
+    pub fn set_theme_font(
+        &mut self,
+        font: Option<(crate::theme_package::ThemeFont, TextFont)>,
+    ) -> bool {
+        let changed = self.theme_font.is_some() || font.is_some();
+        self.theme_font = font;
         changed
     }
 
@@ -1179,7 +1191,7 @@ impl Renderer {
             }
             let t = card.metric;
             if t == Metric::Text {
-                self.draw_template(b, card, r, card.highlight.unwrap_or(main_ink));
+                self.draw_template(b, card, r, card.highlight.unwrap_or(main_ink), c.theme_font);
                 continue;
             }
             if t == Metric::Spectrum {

@@ -1,9 +1,8 @@
-//! A user-selected text face, scoped to the daemon run and never to a theme.
+//! Temporary user-selected text face. Theme fonts use separate managed assets.
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
 
-#[cfg(windows)]
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// This path only travels in the explicit local configure request.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,25 +26,33 @@ impl Choice {
         }
         #[cfg(windows)]
         {
-            use std::{io::Read as _, path::Path};
-            let source = crate::local_file::AnchoredFile::attach(Path::new(&self.0))?;
-            let file = source.read_stable()?;
-            let bytes = file.metadata()?.len();
-            if bytes == 0 || bytes > MAX_BYTES {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let mut data = Vec::with_capacity(bytes as usize);
-            file.take(MAX_BYTES + 1).read_to_end(&mut data)?;
-            if data.len() as u64 != bytes {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(data)
+            read_anchored(std::path::Path::new(&self.0))
         }
         #[cfg(not(windows))]
         {
             Err(io::ErrorKind::Unsupported.into())
         }
     }
+}
+
+/// Generated profile filenames are already constrained by their type and
+/// may live below a long configuration path. Keep the same fixed-drive,
+/// stable handle and size checks as for an explicit local choice.
+#[cfg(windows)]
+pub(crate) fn read_anchored(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let source = crate::local_file::AnchoredFile::attach(path)?;
+    let file = source.read_stable()?;
+    let bytes = file.metadata()?.len();
+    if bytes == 0 || bytes > MAX_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut data = Vec::with_capacity(bytes as usize);
+    file.take(MAX_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(data)
 }
 
 /// Visual/runtime result only: no file, font name or access information.
@@ -56,6 +63,8 @@ pub struct Status {
     pub custom: bool,
     pub loading: bool,
     pub failed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub theme_failed: bool,
 }
 
 #[cfg(test)]
@@ -71,6 +80,7 @@ mod tests {
             custom: true,
             loading: true,
             failed: false,
+            theme_failed: false,
         };
         assert_eq!(
             serde_json::to_value(status).unwrap(),

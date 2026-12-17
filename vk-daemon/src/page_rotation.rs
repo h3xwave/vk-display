@@ -54,7 +54,9 @@ impl Rotation {
         next: &Config,
         manual_preset: bool,
     ) {
-        let visual_changed = previous.cards != next.cards || previous.background != next.background;
+        let visual_changed = previous.cards != next.cards
+            || previous.background != next.background
+            || previous.theme_font != next.theme_font;
         if self.foreground.is_some() && next.app_pages.enabled && (visual_changed || manual_preset)
         {
             // A confirmed preset still wins if it happens to have the same
@@ -146,6 +148,7 @@ impl Rotation {
         projection.cards.clone_from(&page.cards);
         if let Some(visual) = &page.visual {
             projection.background.clone_from(&visual.background);
+            projection.theme_font = visual.theme_font;
         }
         self.shown = Some((page.name.clone(), projection));
         true

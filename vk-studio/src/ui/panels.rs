@@ -525,115 +525,12 @@ impl App {
                 let package = vk_core::theme_package::is_package(std::path::Path::new(
                     self.theme_path.trim(),
                 ));
-                if package {
-                    u.checkbox(&mut self.theme_io.layout_only, "只分享布局和样式");
-                    u.small(if self.theme_io.layout_only {
-                        "不读取或附带壁纸和组件素材。导出不覆盖已有文件。"
-                    } else {
-                        "包含当前壁纸，组件素材需单独勾选。导出不覆盖已有文件。"
-                    });
-                } else if !self.theme_path.trim().is_empty() {
-                    u.small("请输入以 .vktheme 结尾的本地路径。");
-                }
-                let chosen = &mut self.theme_io.selected_images;
-                let backups = &mut self.theme_io.selected_backups;
-                if package && !self.theme_io.layout_only {
-                    let candidates: Vec<_> = self
-                        .draft
-                        .cards
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, card)| card.metric == Metric::Image)
-                        .filter_map(|(index, card)| {
-                            card.image
-                                .as_ref()
-                                .filter(|image| image.can_pack_main_image())
-                                .map(|image| (index, image.path.clone()))
-                        })
-                        .collect();
-                    chosen.retain(|item| candidates.contains(item));
-                    if !candidates.is_empty() {
-                        u.small(
-                            "可勾选 PNG、静态 SVG 或 GIF 主图。GIF 保留动画，不带本机风扇设置。",
-                        );
-                        egui::ScrollArea::vertical().max_height(125.).show(u, |u| {
-                            for item in candidates {
-                                let filename = std::path::Path::new(&item.1)
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or("图片");
-                                let mut enabled = chosen.contains(&item);
-                                if u.checkbox(
-                                    &mut enabled,
-                                    format!("打包组件 {:02} · {filename}", item.0 + 1),
-                                )
-                                .changed()
-                                {
-                                    if enabled {
-                                        chosen.push(item);
-                                    } else {
-                                        chosen.retain(|choice| choice != &item);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    let available: Vec<_> = self
-                        .draft
-                        .cards
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, card)| card.metric == Metric::Image)
-                        .filter_map(|(index, card)| {
-                            let image = card.image.as_ref()?;
-                            let rule = image.shareable_temperature_backup()?;
-                            let main = image.path.clone();
-                            chosen
-                                .contains(&(index, main.clone()))
-                                .then(|| (index, main, rule.clone()))
-                        })
-                        .collect();
-                    // A new binding, path, source, threshold, or deselected
-                    // primary invalidates the previous backup consent.
-                    backups.retain(|choice| available.contains(choice));
-                    if !available.is_empty() {
-                        u.small(
-                            "若还想分享温度切图，请另外勾选对应备用图；只选主图不会保留切图规则。",
-                        );
-                        egui::ScrollArea::vertical()
-                            .id_salt("theme-temperature-backups")
-                            .max_height(105.)
-                            .show(u, |u| {
-                                for item in available {
-                                    let rule = &item.2;
-                                    let filename = std::path::Path::new(&rule.alternate_path)
-                                        .file_name()
-                                        .and_then(|name| name.to_str())
-                                        .unwrap_or("备用图片");
-                                    let sensor = match rule.sensor {
-                                        vk_core::image_card::TemperatureSensor::Cpu => "CPU",
-                                        vk_core::image_card::TemperatureSensor::Gpu => "GPU",
-                                    };
-                                    let label = format!(
-                                        "另带备用 {:02} · {filename} · {sensor} ≥ {}°C",
-                                        item.0 + 1,
-                                        rule.threshold_c,
-                                    );
-                                    let mut enabled = backups.contains(&item);
-                                    if u.checkbox(&mut enabled, label).changed() {
-                                        if enabled {
-                                            backups.push(item);
-                                        } else {
-                                            backups.retain(|choice| choice != &item);
-                                        }
-                                    }
-                                }
-                            });
-                    }
-                } else {
-                    chosen.clear();
-                    backups.clear();
-                }
+                // Keep import/export reachable with both image choices and
+                // font consent visible in a compact Studio window.
+                egui::ScrollArea::vertical()
+                    .id_salt("theme-share-options")
+                    .max_height((u.ctx().screen_rect().height() - 154.).max(96.))
+                    .show(u, |u| self.theme_share_options(u, package));
                 if self.theme_io.can_cancel_import() && u.button("取消导入").clicked() {
                     self.theme_io.cancel_import();
                     u.close();
@@ -671,11 +568,16 @@ impl App {
                                 .collect();
                         primary.sort_unstable();
                         backups.sort_unstable();
+                        let font = self.theme_io.take_font();
                         self.start_theme_file(
                             super::theme_io::Action::Export(
                                 path,
                                 Box::new(preset),
-                                super::theme_io::ArtworkChoices { primary, backups },
+                                super::theme_io::ArtworkChoices {
+                                    primary,
+                                    backups,
+                                    font,
+                                },
                             ),
                             u.ctx(),
                         );
@@ -686,8 +588,131 @@ impl App {
         if !menu_open {
             self.theme_io.selected_images.clear();
             self.theme_io.selected_backups.clear();
+            self.theme_io.clear_font_choice();
         }
     }
+
+    fn theme_share_options(&mut self, u: &mut egui::Ui, package: bool) {
+        if package {
+            u.checkbox(&mut self.theme_io.layout_only, "只分享布局和样式");
+            u.small(if self.theme_io.layout_only {
+                "不读取或附带壁纸、图片和字体。导出不覆盖已有文件。"
+            } else {
+                "包含当前壁纸，组件素材需单独勾选。导出不覆盖已有文件。"
+            });
+        } else if !self.theme_path.trim().is_empty() {
+            u.small("请输入以 .vktheme 结尾的本地路径。");
+        }
+        let chosen = &mut self.theme_io.selected_images;
+        let backups = &mut self.theme_io.selected_backups;
+        if package && !self.theme_io.layout_only {
+            let candidates: Vec<_> = self
+                .draft
+                .cards
+                .iter()
+                .enumerate()
+                .filter(|(_, card)| card.metric == Metric::Image)
+                .filter_map(|(index, card)| {
+                    card.image
+                        .as_ref()
+                        .filter(|image| image.can_pack_main_image())
+                        .map(|image| (index, image.path.clone()))
+                })
+                .collect();
+            chosen.retain(|item| candidates.contains(item));
+            if !candidates.is_empty() {
+                u.small("可勾选 PNG、静态 SVG 或 GIF 主图。GIF 保留动画，不带本机风扇设置。");
+                egui::ScrollArea::vertical().max_height(125.).show(u, |u| {
+                    for item in candidates {
+                        let filename = std::path::Path::new(&item.1)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("图片");
+                        let mut enabled = chosen.contains(&item);
+                        if u.checkbox(
+                            &mut enabled,
+                            format!("打包组件 {:02} · {filename}", item.0 + 1),
+                        )
+                        .changed()
+                        {
+                            if enabled {
+                                chosen.push(item);
+                            } else {
+                                chosen.retain(|choice| choice != &item);
+                            }
+                        }
+                    }
+                });
+            }
+            let available: Vec<_> = self
+                .draft
+                .cards
+                .iter()
+                .enumerate()
+                .filter(|(_, card)| card.metric == Metric::Image)
+                .filter_map(|(index, card)| {
+                    let image = card.image.as_ref()?;
+                    let rule = image.shareable_temperature_backup()?;
+                    let main = image.path.clone();
+                    chosen
+                        .contains(&(index, main.clone()))
+                        .then(|| (index, main, rule.clone()))
+                })
+                .collect();
+            // A new binding, path, source, threshold, or deselected
+            // primary invalidates the previous backup consent.
+            backups.retain(|choice| available.contains(choice));
+            if !available.is_empty() {
+                u.small("若还想分享温度切图，请另外勾选对应备用图；只选主图不会保留切图规则。");
+                egui::ScrollArea::vertical()
+                    .id_salt("theme-temperature-backups")
+                    .max_height(105.)
+                    .show(u, |u| {
+                        for item in available {
+                            let rule = &item.2;
+                            let filename = std::path::Path::new(&rule.alternate_path)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("备用图片");
+                            let sensor = match rule.sensor {
+                                vk_core::image_card::TemperatureSensor::Cpu => "CPU",
+                                vk_core::image_card::TemperatureSensor::Gpu => "GPU",
+                            };
+                            let label = format!(
+                                "另带备用 {:02} · {filename} · {sensor} ≥ {}°C",
+                                item.0 + 1,
+                                rule.threshold_c,
+                            );
+                            let mut enabled = backups.contains(&item);
+                            if u.checkbox(&mut enabled, label).changed() {
+                                if enabled {
+                                    backups.push(item);
+                                } else {
+                                    backups.retain(|choice| choice != &item);
+                                }
+                            }
+                        }
+                    });
+            }
+        } else {
+            chosen.clear();
+            backups.clear();
+        }
+        if package
+            && !self.theme_io.layout_only
+            && self
+                .draft
+                .cards
+                .iter()
+                .any(|card| card.metric == Metric::Text)
+        {
+            self.theme_io
+                .font_picker(u, self.theme_path.trim(), self.draft.theme_font);
+        } else {
+            self.theme_io.clear_font_choice();
+        }
+    }
+
     pub(super) fn themes(&mut self, ui: &mut egui::Ui, paint: Paint) {
         self.dual_fan_theme(ui, paint);
         if !self.online {
@@ -795,6 +820,7 @@ impl App {
                                 && p.cards == self.draft.cards
                                 && p.visual.as_ref().is_none_or(|v| {
                                     v.background == self.draft.background
+                                        && v.theme_font == self.draft.theme_font
                                         && v.flip == self.draft.display.flip
                                 });
                             paint

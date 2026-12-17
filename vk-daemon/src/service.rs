@@ -832,6 +832,11 @@ pub fn run(
         );
         controls_changed |= page_changed;
         let output_cfg = rotation.output(&cfg);
+        if !opts.boot_profile {
+            updated |= text_font.sync_theme(&mut renderer, profile_root, output_cfg)
+                && !paused
+                && !output_black;
+        }
         updated |= text_font.poll(&mut renderer)
             && !paused
             && !output_black

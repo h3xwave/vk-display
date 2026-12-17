@@ -86,30 +86,40 @@ struct Trial {
     base: DraftBase,
     same_as_draft: bool,
     blocked: Option<&'static str>,
+    font_missing: bool,
     frame: Frame,
 }
 
 // Loading fonts and drawing an entire panel can take longer than a UI frame.
 // Only one job can be in flight, with the latest choice queued on the UI side.
 struct Worker {
-    jobs: mpsc::SyncSender<Box<Config>>,
-    images: mpsc::Receiver<ColorImage>,
+    jobs: mpsc::SyncSender<(Box<Config>, PathBuf)>,
+    images: mpsc::Receiver<(ColorImage, bool)>,
     busy: bool,
 }
 
 impl Worker {
     fn start(ctx: egui::Context) -> std::io::Result<Self> {
-        let (jobs, requests) = mpsc::sync_channel::<Box<Config>>(1);
+        let (jobs, requests) = mpsc::sync_channel::<(Box<Config>, PathBuf)>(1);
         let (results, images) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("vk-theme-preview".into())
             .spawn(move || {
                 let mut renderer = Renderer::new();
                 let reading = sample_reading();
-                while let Ok(sample) = requests.recv() {
+                while let Ok((sample, root)) = requests.recv() {
+                    // A manual preview may resolve only the managed TTF named by
+                    // the selected theme, never an arbitrary package path.
+                    let face = sample.theme_font.and_then(|id| {
+                        id.load(&root, renderer.text_font_locale().to_owned())
+                            .ok()
+                            .map(|font| (id, font))
+                    });
+                    let missing = sample.theme_font.is_some() && face.is_none();
+                    renderer.set_theme_font(face);
                     let pixels = renderer.render(&sample, &reading, std::path::Path::new("."), 60);
                     let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], pixels);
-                    if results.send(image).is_err() {
+                    if results.send((image, missing)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -144,7 +154,7 @@ impl Preview {
         }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self, ctx: &egui::Context, root: &std::path::Path) {
         let Some(trial) = &mut self.trial else {
             self.close();
             return;
@@ -152,7 +162,7 @@ impl Preview {
         if let Some(worker) = &mut self.worker
             && worker.busy
         {
-            let image = match worker.images.try_recv() {
+            let (image, missing) = match worker.images.try_recv() {
                 Ok(image) => image,
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -165,6 +175,7 @@ impl Preview {
             // Switching installs a fresh Queued frame. A late reply can never
             // paint another theme, even if two presets have the same name.
             if matches!(trial.frame, Frame::Rendering) {
+                trial.font_missing = missing;
                 trial.frame =
                     Frame::Ready(ctx.load_texture("theme-trial", image, TextureOptions::LINEAR));
             }
@@ -174,7 +185,10 @@ impl Preview {
                 self.worker = Worker::start(ctx.clone()).ok();
             }
             if let Some(worker) = &mut self.worker
-                && worker.jobs.try_send(sample.clone()).is_ok()
+                && worker
+                    .jobs
+                    .try_send((sample.clone(), root.to_owned()))
+                    .is_ok()
             {
                 worker.busy = true;
                 trial.frame = Frame::Rendering;
@@ -205,6 +219,7 @@ impl App {
             base: DraftBase::from_state(self.state.as_ref()),
             same_as_draft,
             blocked,
+            font_missing: false,
             frame: Frame::Queued(Box::new(sample)),
         });
     }
@@ -215,7 +230,8 @@ impl App {
         paint: Paint,
         choices: &[&Preset],
     ) {
-        self.theme_preview.poll(ctx);
+        self.theme_preview
+            .poll(ctx, self.path.parent().unwrap_or(std::path::Path::new(".")));
         let Some(trial) = &self.theme_preview.trial else {
             return;
         };
@@ -296,17 +312,35 @@ impl App {
                         );
                     }
                 }
-                u.label(eyebrow(
-                    "960 × 360 · 静态示例，不读取本地壁纸。预览不改草稿、不推送。",
-                    paint,
-                ));
+                let caption = if trial.font_missing {
+                    "主题字体已缺失或改变，示例使用默认字体。请重新导入主题。"
+                } else if trial
+                    .preset
+                    .visual
+                    .as_ref()
+                    .is_some_and(|v| v.theme_font.is_some())
+                {
+                    if self
+                        .state
+                        .as_ref()
+                        .and_then(|s| s.text_font)
+                        .is_some_and(|s| s.custom)
+                    {
+                        "含主题字体。当前后台的临时字体优先，清除后生效。"
+                    } else {
+                        "含主题字体 · 只用于文字卡，不安装到系统。"
+                    }
+                } else {
+                    "960 × 360 · 静态示例，不读取本地壁纸。预览不改草稿、不推送。"
+                };
+                u.label(eyebrow(caption, paint));
                 if let Some(reason) = blocked {
                     u.colored_label(paint.warning, reason);
                 } else if trial.same_as_draft {
                     u.label("返回此工作画布并暂缓自动切页，不修改或保存草稿。");
                 } else {
                     let scope = if trial.preset.visual.is_some() {
-                        "替换卡片、背景和方向"
+                        "替换卡片、背景、主题字体和方向"
                     } else {
                         "只替换卡片"
                     };
@@ -705,6 +739,124 @@ mod tests {
         drop(pending);
         assert!(app.theme_io.selected_images.is_empty());
         assert_eq!(app.draft, before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn theme_font_consent_is_one_shot_and_only_apply_changes_the_canvas() {
+        let (mut app, ctx, _jobs) = studio();
+        let root = app.path.parent().unwrap().to_owned();
+        std::fs::create_dir(&root).unwrap();
+        let original = root.join("source.ttf");
+        std::fs::write(
+            &original,
+            FontDefinitions::default().font_data["Hack"].font.as_ref(),
+        )
+        .unwrap();
+        let mut st = state("font", 12);
+        st.config.cards = vec![Card {
+            text_template: "CPU 12345".into(),
+            ..Card::metric(Metric::Text)
+        }];
+        app.apply_status(st.clone());
+        let settle = |app: &mut App| {
+            let start = Instant::now();
+            while app.theme_io.busy() {
+                draw(app, &ctx, DESKTOP, vec![]);
+                assert!(start.elapsed() < WAIT_LIMIT);
+                thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let select = |app: &mut App| {
+            click(app, &ctx, DESKTOP, "本机 .ttf 文件的完整路径");
+            draw(
+                app,
+                &ctx,
+                DESKTOP,
+                vec![egui::Event::Text(original.to_str().unwrap().into())],
+            );
+            assert_eq!(app.theme_io.font_path, original.to_str().unwrap());
+            click(app, &ctx, DESKTOP, "我有权分发此字体，本次导出附带它");
+        };
+        let shared = root.join("share.vktheme");
+        app.theme_path = shared.to_str().unwrap().into();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        select(&mut app);
+        click(&mut app, &ctx, DESKTOP, "只分享布局和样式");
+        assert!(app.theme_io.font_path.is_empty() && app.theme_io.take_font().is_none());
+        click(&mut app, &ctx, DESKTOP, "只分享布局和样式");
+        select(&mut app);
+        // Changing the destination requires a fresh confirmation.
+        app.theme_path = root.join("other.vktheme").to_str().unwrap().into();
+        draw(&mut app, &ctx, DESKTOP, vec![]);
+        assert!(app.theme_io.take_font().is_none());
+        app.theme_path = shared.to_str().unwrap().into();
+        select(&mut app);
+        click(&mut app, &ctx, DESKTOP, "导出当前主题");
+        settle(&mut app);
+        assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+        assert!(app.theme_io.font_path.is_empty() && app.theme_io.take_font().is_none());
+        assert_eq!(app.draft, st.config);
+        std::fs::remove_file(&original).unwrap();
+
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "导入");
+        settle(&mut app);
+        assert!(
+            app.theme_notice
+                .as_deref()
+                .unwrap()
+                .contains("含文字卡字体")
+        );
+        assert!(app.draft.theme_font.is_none());
+        let preset = app.draft.presets.last().unwrap().clone();
+        let key = preset.visual.as_ref().unwrap().theme_font.unwrap();
+        // Reopen the accepted preset list in a clean Studio session.
+        std::fs::write(&app.path, app.draft.to_toml().unwrap()).unwrap();
+        st.config = Config::load(&app.path).unwrap();
+        let (mut viewer, ui, _jobs) = studio();
+        viewer.path = app.path.clone();
+        viewer.apply_status(st.clone());
+        viewer.search = preset.name;
+        click(&mut viewer, &ui, DESKTOP, "预览主题");
+        wait_ready(&mut viewer, &ui, DESKTOP);
+        assert!(!viewer.theme_preview.trial.as_ref().unwrap().font_missing);
+        assert_eq!(viewer.draft, st.config);
+        click(&mut viewer, &ui, DESKTOP, "应用到草稿");
+        assert_eq!(viewer.view, View::Canvas);
+        assert_eq!(viewer.draft.theme_font, Some(key));
+        assert!(viewer.history.available(false));
+        assert!(viewer.pending_manual_preset);
+
+        // Re-sharing a restored theme is opt-in even when no new local
+        // path is needed. The actions remain reachable in a compact window.
+        viewer.view = View::Themes;
+        for consent in [false, true] {
+            let again = root.join(format!("reshare-{consent}.vktheme"));
+            viewer.theme_path = again.to_str().unwrap().into();
+            click(&mut viewer, &ui, COMPACT, "主题文件…");
+            if consent {
+                click(
+                    &mut viewer,
+                    &ui,
+                    COMPACT,
+                    "我有权分发此字体，本次导出附带它",
+                );
+            }
+            click(&mut viewer, &ui, COMPACT, "导出当前主题");
+            let start = Instant::now();
+            while viewer.theme_io.busy() {
+                draw(&mut viewer, &ui, COMPACT, vec![]);
+                assert!(start.elapsed() < WAIT_LIMIT);
+                thread::sleep(Duration::from_millis(3));
+            }
+            assert_eq!(viewer.theme_notice.as_deref(), Some("主题已导出。"));
+            let (sent, _) = vk_core::theme_package::import(&again)
+                .unwrap()
+                .prepare(&root)
+                .unwrap();
+            assert_eq!(sent.visual.unwrap().theme_font, consent.then_some(key));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1259,8 +1411,9 @@ mod tests {
         app.draft.background.effect = Effect::Wave;
         let old = app.draft.clone();
         app.open_theme_preview(&old.presets[1]);
-        app.theme_preview.poll(&ctx);
-        let sample = requests.try_recv().unwrap();
+        app.theme_preview.poll(&ctx, app.path.parent().unwrap());
+        let (sample, root) = requests.try_recv().unwrap();
+        assert_eq!(root, app.path.parent().unwrap());
         assert_eq!(sample.cards, old.presets[1].cards);
         assert!(sample.background.path.is_empty() && sample.presets.is_empty());
         assert!(sample.display.flip);
@@ -1268,21 +1421,21 @@ mod tests {
         let final_choice = Preset::instrument_dashboard();
         for p in [Preset::midnight_aurora(), final_choice.clone()] {
             app.open_theme_preview(&p);
-            app.theme_preview.poll(&ctx);
+            app.theme_preview.poll(&ctx, app.path.parent().unwrap());
         }
         assert!(requests.try_recv().is_err());
         let frame = || ColorImage::filled([2, 2], Color32::RED);
         let before = ctx.tex_manager().read().num_allocated();
-        results.send(frame()).unwrap();
-        app.theme_preview.poll(&ctx);
-        assert_eq!(requests.try_recv().unwrap().cards, final_choice.cards);
+        results.send((frame(), false)).unwrap();
+        app.theme_preview.poll(&ctx, app.path.parent().unwrap());
+        assert_eq!(requests.try_recv().unwrap().0.cards, final_choice.cards);
         assert!(matches!(
             app.theme_preview.trial.as_ref().unwrap().frame,
             Frame::Rendering
         ));
         app.theme_preview.close();
-        results.send(frame()).unwrap();
-        app.theme_preview.poll(&ctx);
+        results.send((frame(), false)).unwrap();
+        app.theme_preview.poll(&ctx, app.path.parent().unwrap());
         assert!(!app.theme_preview.is_open());
         assert!(app.theme_preview.worker.is_none());
         assert_eq!(before, ctx.tex_manager().read().num_allocated());

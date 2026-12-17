@@ -35,6 +35,25 @@ struct HeldFile {
     _file: File,
 }
 
+// Do not follow a replacement symlink or block on a non-file object
+// between checking an existing asset and obtaining its read handle.
+#[cfg(not(windows))]
+pub(super) fn open_ordinary(path: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        Ok(File::from(open(path, flags, Mode::empty())?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(invalid("请选择普通本地文件"));
+        }
+        File::open(path)
+    }
+}
+
 #[cfg(not(windows))]
 fn stage_new(path: PathBuf, data: &[u8]) -> io::Result<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -52,6 +71,12 @@ fn stage_new(path: PathBuf, data: &[u8]) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+pub(super) fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x00000100000001b3)
+    })
+}
+
 impl Asset {
     pub(super) fn plan_file(
         &mut self,
@@ -59,13 +84,11 @@ impl Asset {
         prefix: &str,
         extension: &str,
         bytes: Vec<u8>,
-        _has_artwork: bool,
+        _block_reuse: bool,
     ) -> io::Result<String> {
         // A fingerprint only chooses a name: equality, not the hash, decides
         // whether an existing asset may be shared by more than one layout.
-        let fingerprint = bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x00000100000001b3)
-        });
+        let fingerprint = fingerprint(&bytes);
         let name = format!("vk-theme-{prefix}{fingerprint:016x}.{extension}");
         let clash = || invalid("同名本地主题素材内容不匹配，未覆盖");
         if let Some(known) = self.0.iter().find(|part| part.name == name) {
@@ -83,17 +106,17 @@ impl Asset {
         #[cfg(not(windows))]
         let existing = fs::symlink_metadata(&destination).and_then(|meta| {
             // The simulator cannot hold a multi-file import stable. Only
-            // reuse an identical standalone wallpaper, as one regular file.
-            if _has_artwork {
+            // reuse an identical standalone wallpaper or font, as one regular file.
+            if _block_reuse {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "Linux 模拟不复用带组件的同名素材，请使用干净的配置目录",
+                    "Linux 模拟不复用含组件或多项素材的同名文件，请使用干净的配置目录",
                 ));
             }
             if !meta.is_file() {
                 return Err(invalid("同名本地主题素材不是普通文件，未覆盖"));
             }
-            File::open(&destination)
+            open_ordinary(&destination)
         });
         match existing {
             Ok(mut file) => {

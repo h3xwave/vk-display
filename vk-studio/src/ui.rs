@@ -623,6 +623,7 @@ impl App {
         {
             self.frame_timing = None;
             self.text_font_path.clear();
+            self.theme_io.clear_font_choice();
         }
         self.alerts
             .observe(self.state.as_ref(), &s, &self.preferences.alerts, poll);

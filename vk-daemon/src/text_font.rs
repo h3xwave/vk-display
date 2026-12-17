@@ -1,5 +1,6 @@
 //! One explicit, cancellable import. No path or permission survives the job.
 use std::{
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,6 +12,7 @@ use vk_core::{
     config::{Config, Metric},
     monitor::{Renderer, TextFont},
     text_font::{Choice, Status},
+    theme_package::ThemeFont,
 };
 
 struct Pending {
@@ -23,6 +25,59 @@ pub(crate) struct Import {
     generation: u64,
     pending: Option<Pending>,
     failed: bool,
+    theme: ThemeSlot,
+}
+
+#[derive(Default)]
+struct ThemeSlot {
+    settled: Option<ThemeFont>,
+    pending: Option<(ThemeFont, mpsc::Receiver<Option<TextFont>>)>,
+    failed: bool,
+}
+
+impl ThemeSlot {
+    fn sync(&mut self, renderer: &mut Renderer, root: &Path, wanted: Option<ThemeFont>) -> bool {
+        let mut changed = false;
+        if self.settled != wanted {
+            self.settled = None;
+            self.failed = false;
+            changed = renderer.set_theme_font(None);
+        }
+        // Don't detach a new worker on every page switch. Discard any stale
+        // completion, then schedule only the current output's font.
+        if let Some((key, response)) = &self.pending {
+            let font = match response.try_recv() {
+                Ok(font) => font,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(mpsc::TryRecvError::Empty) => return changed,
+            };
+            let key = *key;
+            self.pending = None;
+            if wanted == Some(key) {
+                self.settled = wanted;
+                self.failed = font.is_none();
+                changed |= renderer.set_theme_font(font.map(|font| (key, font)));
+            }
+        }
+        if let Some(key) = wanted.filter(|_| self.settled != wanted) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let root = root.to_owned();
+            let locale = renderer.text_font_locale().to_owned();
+            if thread::Builder::new()
+                .name("vk-theme-font".into())
+                .spawn(move || {
+                    let _ = tx.send(key.load(&root, locale).ok());
+                })
+                .is_ok()
+            {
+                self.pending = Some((key, rx));
+            } else {
+                self.settled = wanted;
+                self.failed = true;
+            }
+        }
+        changed
+    }
 }
 
 impl Import {
@@ -32,7 +87,18 @@ impl Import {
             custom: renderer.has_text_font(),
             loading: self.pending.is_some(),
             failed: self.failed,
+            theme_failed: self.theme.failed,
         }
+    }
+
+    pub(crate) fn sync_theme(
+        &mut self,
+        renderer: &mut Renderer,
+        root: &Path,
+        cfg: &Config,
+    ) -> bool {
+        self.theme
+            .sync(renderer, root, cfg.theme_font.filter(|_| visible_on(cfg)))
     }
 
     pub(crate) fn apply(
@@ -168,6 +234,84 @@ mod tests {
     }
 
     #[test]
+    fn restored_face_tracks_the_current_page_and_never_reuses_a_stale_result() {
+        use vk_core::{
+            config::{Card, Preset, random_id},
+            monitor::Reading,
+            theme_package::{self, FontSource},
+        };
+        let root = std::env::temp_dir().join(random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("page.vktheme");
+        let local = root.join("source.ttf");
+        let plain = Config {
+            cards: vec![Card {
+                text_template: "CPU 12345".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Default::default()
+        };
+        std::fs::write(&local, epaint_default_fonts::HACK_REGULAR).unwrap();
+        theme_package::export_with_font(
+            &path,
+            &root,
+            Preset::capture("Imported".into(), &plain),
+            &[],
+            &[],
+            Some(FontSource::Local(local.clone())),
+        )
+        .unwrap();
+        std::fs::remove_file(local).unwrap();
+        let (preset, assets) = theme_package::import(&path)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assets.unwrap().save().unwrap().keep();
+        let mut imported = plain.clone();
+        preset.apply(&mut imported);
+        let mut renderer = Renderer::new();
+        let reading = Reading::default();
+        let original = renderer.render(&plain, &reading, &root, 0).to_vec();
+        let mut job = Import::default();
+        let settle = |job: &mut Import, renderer: &mut Renderer, cfg: &Config| {
+            let start = Instant::now();
+            let mut changed = job.sync_theme(renderer, &root, cfg);
+            while job.theme.pending.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(120));
+                thread::sleep(Duration::from_millis(2));
+                changed |= job.sync_theme(renderer, &root, cfg);
+            }
+            changed
+        };
+        assert!(!job.sync_theme(&mut renderer, &root, &imported));
+        assert!(job.theme.pending.is_some());
+        // Switch back before polling the first worker's reply.
+        assert!(!settle(&mut job, &mut renderer, &plain));
+        assert_eq!(renderer.render(&imported, &reading, &root, 0), original);
+        assert!(settle(&mut job, &mut renderer, &imported));
+        let with_font = renderer.render(&imported, &reading, &root, 0).to_vec();
+        assert_ne!(with_font, original);
+        assert!(!job.status(&renderer).custom);
+        assert!(!job.sync_theme(&mut renderer, &root, &imported));
+        let manual = imported
+            .theme_font
+            .unwrap()
+            .load(&root, "en".into())
+            .unwrap();
+        renderer.set_text_font(Some(manual));
+        assert!(settle(&mut job, &mut renderer, &plain));
+        assert_eq!(renderer.render(&plain, &reading, &root, 0), with_font);
+        assert!(job.clear(&mut renderer));
+        assert_eq!(renderer.render(&plain, &reading, &root, 0), original);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!settle(&mut job, &mut renderer, &imported));
+        assert!(job.status(&renderer).theme_failed);
+        assert_eq!(renderer.render(&imported, &reading, &root, 0), original);
+        assert!(!settle(&mut job, &mut renderer, &plain));
+        assert!(!job.status(&renderer).theme_failed);
+    }
+
+    #[test]
     fn one_pending_import_is_bounded_and_cancelled_completion_cannot_fail_default() {
         let mut renderer = Renderer::new();
         let mut job = Import::default();
@@ -280,7 +424,8 @@ mod tests {
                 generation: 2,
                 custom: true,
                 failed: true,
-                loading: false
+                loading: false,
+                theme_failed: false,
             }
         );
         let (release, blocked) = mpsc::sync_channel(1);

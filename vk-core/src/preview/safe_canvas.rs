@@ -5,6 +5,7 @@ use std::path::Path;
 fn template() -> Config {
     Config {
         display: Default::default(),
+        theme_font: None,
         background: Background {
             solid: Some([16, 24, 39]),
             dim: 0,

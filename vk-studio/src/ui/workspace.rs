@@ -304,6 +304,7 @@ pub(super) fn dot(ui: &mut egui::Ui, color: Color32) {
 pub(super) struct Visual {
     cards: Vec<Card>,
     background: Background,
+    theme_font: Option<vk_core::theme_package::ThemeFont>,
     flip: bool,
     grid_snap: bool,
     presets: Vec<Preset>,
@@ -313,6 +314,7 @@ impl Visual {
         Self {
             cards: c.cards.clone(),
             background: c.background.clone(),
+            theme_font: c.theme_font,
             flip: c.display.flip,
             grid_snap: c.display.grid_snap,
             presets: c.presets.clone(),
@@ -321,6 +323,7 @@ impl Visual {
     fn restore(self, c: &mut Config) {
         c.cards = self.cards;
         c.background = self.background;
+        c.theme_font = self.theme_font;
         c.display.flip = self.flip;
         c.display.grid_snap = self.grid_snap;
         c.presets = self.presets;

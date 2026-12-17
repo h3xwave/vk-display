@@ -23,5 +23,5 @@ windows-future = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
-[target.'cfg(windows)'.dev-dependencies]
+[dev-dependencies]
 epaint_default_fonts = "=0.32.3"

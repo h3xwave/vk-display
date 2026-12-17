@@ -12,6 +12,7 @@ use vk_core::{image_card::TemperatureSwap, theme_package};
 pub(super) struct ArtworkChoices {
     pub(super) primary: Vec<usize>,
     pub(super) backups: Vec<usize>,
+    pub(super) font: Option<theme_package::FontSource>,
 }
 
 pub(super) enum Action {
@@ -31,11 +32,67 @@ pub(super) struct ThemeIo {
     import_root: Option<PathBuf>,
     cancelled: bool,
     pub(super) layout_only: bool,
+    pub(super) font_path: String,
+    font_approval: Option<(String, theme_package::FontSource)>,
     pub(super) selected_images: Vec<(usize, String)>,
     pub(super) selected_backups: Vec<(usize, String, TemperatureSwap)>,
 }
 
 impl ThemeIo {
+    pub(super) fn clear_font_choice(&mut self) {
+        self.font_path.clear();
+        self.font_approval = None;
+    }
+
+    pub(super) fn font_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        destination: &str,
+        current: Option<theme_package::ThemeFont>,
+    ) {
+        use theme_package::FontSource;
+        ui.separator();
+        ui.small("可选：文字卡 TTF（完整文件和字体内的元数据，最多 16 MiB）");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.font_path)
+                .hint_text(if current.is_some() {
+                    "留空可沿用当前主题附带的字体"
+                } else {
+                    "本机 .ttf 文件的完整路径"
+                })
+                .char_limit(255)
+                .desired_width(282.),
+        );
+        let path = self.font_path.trim();
+        let source = if path.is_empty() {
+            current.map(FontSource::Current)
+        } else {
+            Some(FontSource::Local(path.into()))
+        };
+        let choice = source.map(|source| (destination.to_owned(), source));
+        // Consent is for this recipient file and this face, never the menu,
+        // application session, or the next theme the user chooses.
+        if choice != self.font_approval {
+            self.font_approval = None;
+        }
+        let mut approved = self.font_approval.is_some();
+        if ui
+            .add_enabled(
+                choice.is_some(),
+                egui::Checkbox::new(&mut approved, "我有权分发此字体，本次导出附带它"),
+            )
+            .changed()
+        {
+            self.font_approval = if approved { choice } else { None };
+        }
+    }
+
+    pub(super) fn take_font(&mut self) -> Option<theme_package::FontSource> {
+        let approved = self.font_approval.take();
+        self.clear_font_choice();
+        approved.map(|(_, source)| source)
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -92,12 +149,13 @@ impl App {
                     Action::Import(path) => theme_package::import(&path)
                         .and_then(|p| p.prepare(&root))
                         .map(|(preset, asset)| Finished::Package(Box::new(preset), asset)),
-                    Action::Export(path, theme, selected) => theme_package::export(
+                    Action::Export(path, theme, selected) => theme_package::export_with_font(
                         &path,
                         &root,
                         *theme,
                         &selected.primary,
                         &selected.backups,
+                        selected.font,
                     )
                     .map(|()| Finished::Exported),
                 })
@@ -142,7 +200,7 @@ impl App {
             Finished::Package(preset, Some(asset)) => {
                 // Restore a missing asset even when its preset is already present.
                 self.draft_with_theme(&preset)?;
-                let components = has_components(&preset);
+                let components = has_components(&preset) || has_font(&preset);
                 self.theme_io.run(ctx.clone(), move || {
                     asset.save().map(|saved| Finished::Asset(preset, saved))
                 })?;
@@ -204,7 +262,9 @@ impl App {
         self.draft = next;
         self.theme_filter = 0;
         self.search.clear();
-        Ok(if has_components(preset) {
+        Ok(if has_font(preset) {
+            "已导入含文字卡字体的主题；预览并应用后生效，不安装到系统。"
+        } else if has_components(preset) {
             "已导入主题与组件素材；请应用到工作画布查看实图。"
         } else if has_asset {
             "已导入主题与壁纸；示例预览不显示壁纸，应用后可在工作画布查看。"
@@ -212,6 +272,13 @@ impl App {
             "已导入主题；请先预览，再应用到草稿。"
         })
     }
+}
+
+fn has_font(preset: &Preset) -> bool {
+    preset
+        .visual
+        .as_ref()
+        .is_some_and(|v| v.theme_font.is_some())
 }
 
 fn has_components(preset: &Preset) -> bool {

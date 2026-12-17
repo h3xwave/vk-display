@@ -12,6 +12,9 @@ pub(crate) fn verify_portable(p: &Preset) -> io::Result<()> {
     if p.name.chars().any(char::is_control) {
         return Err(invalid("主题名含控制字符"));
     }
+    if p.visual.as_ref().is_some_and(|v| v.theme_font.is_some()) {
+        return Err(invalid("共享主题不可引用本机字体"));
+    }
     if p.visual
         .as_ref()
         .is_some_and(|v| !v.background.path.is_empty())
@@ -53,6 +56,7 @@ pub(crate) fn strip_local_paths(theme: &mut Preset) -> String {
         image.clear_local_assets();
     }
     theme.visual.as_mut().map_or_else(String::new, |visual| {
+        visual.theme_font = None;
         std::mem::take(&mut visual.background.path)
     })
 }
