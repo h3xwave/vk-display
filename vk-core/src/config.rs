@@ -666,6 +666,8 @@ pub struct Display {
     pub color: DisplayColor,
     #[serde(skip_serializing_if = "NightDimming::is_default")]
     pub night_dimming: NightDimming,
+    #[serde(skip_serializing_if = "disabled")]
+    pub volume_banner: bool,
 }
 impl Default for Display {
     fn default() -> Self {
@@ -679,6 +681,7 @@ impl Default for Display {
             grid_snap: false,
             color: DisplayColor::default(),
             night_dimming: NightDimming::default(),
+            volume_banner: false,
         }
     }
 }
@@ -1753,6 +1756,25 @@ mod tests {
         assert!(!elsewhere.display.blank_on_sleep);
         Preset::capture("Default".into(), &elsewhere).apply(&mut config);
         assert!(config.display.blank_on_sleep);
+    }
+
+    #[test]
+    fn volume_banner_defaults_off_and_is_not_a_theme_setting() {
+        let mut config: Config = toml::from_str("[display]\nfps = 3\n").unwrap();
+        assert!(!config.display.volume_banner);
+        assert!(!config.to_toml().unwrap().contains("volume_banner"));
+        config.display.volume_banner = true;
+        assert_eq!(
+            toml::from_str::<Config>(&config.to_toml().unwrap()).unwrap(),
+            config
+        );
+        let mut elsewhere = Config::default();
+        Preset::capture("With volume notice".into(), &config).apply(&mut elsewhere);
+        assert!(!elsewhere.display.volume_banner);
+        Preset::capture("Default".into(), &elsewhere).apply(&mut config);
+        assert!(config.display.volume_banner);
+        config.display.volume_banner = false;
+        assert!(!config.to_toml().unwrap().contains("volume_banner"));
     }
 
     #[test]

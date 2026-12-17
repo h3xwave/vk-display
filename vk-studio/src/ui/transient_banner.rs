@@ -9,6 +9,7 @@ const SHOW: &str = "模拟提示条";
 const NOTICE: &str = "模拟：构建完成";
 const DISMISS: &str = "关闭";
 const LIVE_TEST: &str = "测试：构建完成";
+const VOLUME_BANNER: &str = "主输出音量变化时显示横幅";
 
 #[derive(Default)]
 pub(super) struct Banner {
@@ -163,6 +164,21 @@ impl App {
                 text: LIVE_TEST.into(),
             });
         }
+    }
+
+    pub(super) fn volume_banner_setting(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        if !self.online
+            || !self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.volume_banner_supported)
+        {
+            return;
+        }
+        let setting = ui
+            .checkbox(&mut self.draft.display.volume_banner, VOLUME_BANNER)
+            .on_hover_text("只读默认播放输出的主音量与静音变化；不录音，也不修改 Windows 音量。");
+        workspace::focus_ring(ui, &setting, paint, 7);
     }
 
     pub(super) fn local_banner_frame(
@@ -394,6 +410,47 @@ mod tests {
             assert!(banner_jobs().is_empty());
             assert_eq!(app.draft, before);
         }
+    }
+
+    #[test]
+    fn device_volume_banner_setting_requires_backend_support_and_does_not_send_a_volume_action() {
+        let (mut app, jobs) = app();
+        let ctx = egui::Context::default();
+        Paint::from(true, 0).apply(&ctx, true);
+        let mut status = state("volume-instance", 8);
+        app.apply_status(status.clone());
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.device(ui, Paint::from(true, 0)));
+                },
+            )
+        };
+        assert!(label(&draw(&mut app, vec![]), VOLUME_BANNER).is_none());
+        assert!(!app.draft.display.volume_banner);
+        status.volume_banner_supported = true;
+        app.apply_status(status);
+        let _ = draw(&mut app, vec![]);
+        let pos = label(&draw(&mut app, vec![]), VOLUME_BANNER)
+            .expect("volume setting is in the supported Device page");
+        let old = app.draft.clone();
+        let _ = draw(&mut app, click(pos));
+        let mut expected = old;
+        expected.display.volume_banner = true;
+        assert_eq!(
+            app.draft, expected,
+            "the setting edits only the ordinary draft"
+        );
+        assert!(jobs.try_iter().all(|job| matches!(
+            job,
+            Job::WakePreview | Job::Request(Request::SensorPage { .. })
+        )));
     }
 
     #[test]

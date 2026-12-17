@@ -497,6 +497,9 @@ pub struct State {
     /// Local overlay capability only; live text is never part of status.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub banner_supported: bool,
+    /// Capability only; no level, mute state, notification text, or endpoint identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub volume_banner_supported: bool,
     pub paused: bool,
     #[serde(default)]
     pub black: bool,
