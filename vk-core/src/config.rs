@@ -930,6 +930,146 @@ impl Preset {
         }
     }
 
+    fn reference_tile(
+        metric: Metric,
+        style: CardStyle,
+        [x, y, width, height]: [u16; 4],
+        accent: [u8; 4],
+    ) -> Card {
+        Card {
+            placement: Some(CardPlacement {
+                x,
+                y,
+                width,
+                height,
+            }),
+            style,
+            accent,
+            highlight: Some(accent),
+            ..Card::metric(metric)
+        }
+    }
+
+    fn paper_daybook() -> Self {
+        let mut clock = Self::reference_tile(
+            Metric::Clock,
+            CardStyle::Minimal,
+            [32, 32, 896, 80],
+            [81, 57, 43, 255],
+        );
+        clock.show_bar = false;
+        let storage = Self::reference_tile(
+            Metric::Disk,
+            CardStyle::Glass,
+            [32, 126, 440, 210],
+            [147, 75, 42, 255],
+        );
+        let memory = Self::reference_tile(
+            Metric::Memory,
+            CardStyle::Glass,
+            [488, 126, 440, 210],
+            [62, 105, 85, 255],
+        );
+        Self {
+            name: "纸墨一页".into(),
+            cards: vec![clock, storage, memory],
+            visual: Some(PresetVisual {
+                background: Background {
+                    gradient: Some(BackgroundGradient::Linear {
+                        colors: [[249, 242, 221], [216, 200, 170]],
+                        start: [0, 0],
+                        end: [1000, 1000],
+                    }),
+                    light_lcd: true,
+                    dim: 0,
+                    ..Background::default()
+                },
+                flip: false,
+            }),
+        }
+    }
+
+    fn copper_power_desk() -> Self {
+        let dial = |metric, x, color| {
+            let mut card = Card::instrument(metric, InstrumentShape::Dial);
+            card.placement = Some(CardPlacement {
+                x,
+                y: 36,
+                width: 278,
+                height: 288,
+            });
+            card.highlight = Some(color);
+            card.progress = Some(color);
+            card
+        };
+        let mut watts = Self::reference_tile(
+            Metric::SystemPower,
+            CardStyle::Glass,
+            [327, 84, 306, 192],
+            [255, 220, 151, 255],
+        );
+        watts.border = Some([158, 81, 59, 255]);
+        Self {
+            name: "赤铜功耗台".into(),
+            cards: vec![
+                dial(Metric::Cpu, 31, [254, 161, 99, 255]),
+                watts,
+                dial(Metric::Gpu, 651, [251, 118, 128, 255]),
+            ],
+            visual: Some(PresetVisual {
+                background: Background {
+                    gradient: Some(BackgroundGradient::Radial {
+                        colors: [[91, 44, 40], [19, 15, 22]],
+                        center: [510, 440],
+                        radius: 780,
+                    }),
+                    dim: 0,
+                    ..Background::default()
+                },
+                flip: false,
+            }),
+        }
+    }
+
+    fn indigo_traffic() -> Self {
+        let mut cards: Vec<_> = [
+            (Metric::Cpu, [170, 172, 255, 255]),
+            (Metric::Gpu, [245, 166, 239, 255]),
+            (Metric::Memory, [135, 229, 223, 255]),
+        ]
+        .into_iter()
+        .zip([24, 333, 642])
+        .map(|((metric, accent), x)| {
+            Self::reference_tile(metric, CardStyle::Glass, [x, 32, 294, 103], accent)
+        })
+        .collect();
+        let mut network = Self::reference_tile(
+            Metric::Network,
+            CardStyle::Trend,
+            [24, 151, 912, 189],
+            [185, 169, 255, 255],
+        );
+        network.show_bar = false;
+        network.border = Some([89, 70, 150, 255]);
+        cards.push(network);
+        Self {
+            name: "靛紫网潮".into(),
+            cards,
+            visual: Some(PresetVisual {
+                background: Background {
+                    gradient: Some(BackgroundGradient::Linear {
+                        colors: [[21, 24, 55], [64, 32, 82]],
+                        start: [0, 0],
+                        end: [1000, 1000],
+                    }),
+                    dim: 0,
+                    ..Background::default()
+                },
+                flip: false,
+            }),
+        }
+    }
+
     pub fn reference_themes() -> Vec<Self> {
         use {CardStyle::*, Effect::*, Metric::*};
         let make = |name: &str,
@@ -1021,6 +1161,9 @@ impl Preset {
             ),
             Self::amber_clock(),
             Self::jade_stack(),
+            Self::paper_daybook(),
+            Self::copper_power_desk(),
+            Self::indigo_traffic(),
         ]
     }
     pub fn capture(name: String, config: &Config) -> Self {

@@ -31,6 +31,9 @@ fn new_references_extend_the_existing_order_without_changing_saved_profiles() {
             "纯净数字时钟",
             "暖金桌钟",
             "青岚纵列",
+            "纸墨一页",
+            "赤铜功耗台",
+            "靛紫网潮",
         ]
     );
     assert_eq!(
@@ -55,6 +58,9 @@ fn new_references_extend_the_existing_order_without_changing_saved_profiles() {
                 interval_ms: 2_000,
                 ..Sensors::default()
             },
+            presets: (0..12)
+                .map(|i| Preset::capture(format!("本机预设 {i}"), &default))
+                .collect(),
             ..default.clone()
         };
         let mut expected = profile.clone();
@@ -64,28 +70,50 @@ fn new_references_extend_the_existing_order_without_changing_saved_profiles() {
         expected.display.flip = visual.flip;
 
         preset.apply(&mut profile);
-        profile.validate().unwrap();
+        profile
+            .validate()
+            .unwrap_or_else(|error| panic!("{}: {error}", preset.name));
         assert_eq!(profile, expected);
         assert!(profile.background.path.is_empty());
-        assert!(profile.cards.iter().all(|card| card.image.is_none()));
+        assert_eq!(profile.presets.len(), 12);
+        assert!(profile.cards.iter().all(|card| {
+            card.image.is_none()
+                && card.disk_letter.is_none()
+                && card
+                    .instrument
+                    .as_ref()
+                    .is_none_or(|instrument| instrument.fan_id.is_none())
+        }));
     }
 }
 
 #[test]
-fn clock_and_metric_stack_render_inside_tiles_and_encode_in_both_directions() {
+fn curated_references_render_inside_tiles_and_encode_in_both_directions() {
     let reading = Reading {
         clock: Some((21, 48, 36)),
         clock_date: ClockDate::new(2026, 12, 17, 4),
         cpu_pct: Some(37),
         cpu_name: "Demo Desktop CPU".into(),
         cpu_temp: Some(48),
+        cpu_watts: Some(61),
         gpu_pct: Some(63),
         gpu_name: "Demo Graphics".into(),
         gpu_temp: Some(59),
+        gpu_watts: Some(106),
+        system_watts: Some(167),
         ram_used: Some(9 << 30),
         ram_total: Some(16 << 30),
         up: Some(440_000),
         down: Some(2_100_000),
+        disk_read_bps: Some(123_000.0),
+        disk_write_bps: Some(71_000.0),
+        trends: [
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            [Some(0.15), Some(0.65), Some(0.24), Some(0.52), Some(0.94)].into(),
+        ],
+        network_up_trend: [Some(0.31), Some(0.05), Some(0.49), Some(0.72), Some(0.44)].into(),
         ..Reading::default()
     };
     let references = Preset::reference_themes();
@@ -95,6 +123,18 @@ fn clock_and_metric_stack_render_inside_tiles_and_encode_in_both_directions() {
         (&references[7], &[Metric::Clock][..]),
         (
             &references[8],
+            &[Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Network][..],
+        ),
+        (
+            &references[9],
+            &[Metric::Clock, Metric::Disk, Metric::Memory][..],
+        ),
+        (
+            &references[10],
+            &[Metric::Cpu, Metric::SystemPower, Metric::Gpu][..],
+        ),
+        (
+            &references[11],
             &[Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Network][..],
         ),
     ] {
@@ -113,7 +153,13 @@ fn clock_and_metric_stack_render_inside_tiles_and_encode_in_both_directions() {
                     tile.x + tile.w <= other.x
                         || other.x + other.w <= tile.x
                         || tile.y + tile.h <= other.y
-                        || other.y + other.h <= tile.y
+                        || other.y + other.h <= tile.y,
+                    "{} contains overlapping tiles ({}, {}) and ({}, {})",
+                    preset.name,
+                    tile.x,
+                    tile.y,
+                    other.x,
+                    other.y
                 );
             }
         }
