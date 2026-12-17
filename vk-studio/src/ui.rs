@@ -2257,6 +2257,8 @@ impl App {
                                         {
                                             self.device(ui, paint);
                                         }
+                                        // Keep the optional reference below the existing operating controls.
+                                        panels::orientation_reference::show(ui);
                                     }
                                     _ => unreachable!(),
                                 });

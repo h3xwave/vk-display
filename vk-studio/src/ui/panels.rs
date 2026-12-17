@@ -1001,7 +1001,6 @@ impl App {
         });
         ui.add_space(8.);
         self.connection_guide.entry(ui, paint);
-        orientation_reference::show(ui);
         ui.add_space(14.);
     }
     pub(super) fn global_status(&mut self, ui: &mut egui::Ui, paint: Paint) {

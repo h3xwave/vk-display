@@ -26,7 +26,7 @@ pub(in crate::ui) fn leave(ctx: &egui::Context) {
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui) {
+pub(in crate::ui) fn show(ui: &mut egui::Ui) {
     let key = chart_key();
     let section = egui::CollapsingHeader::new(TITLE)
         .id_salt("offline-orientation-reference")
@@ -93,15 +93,11 @@ mod tests {
     use std::{path::PathBuf, sync::mpsc};
 
     #[test]
-    fn device_overview_opens_the_fixed_chart_and_flips_both_axes_without_commands() {
+    fn reference_opens_the_fixed_chart_and_flips_both_axes() {
         let ctx = egui::Context::default();
         let paint = Paint::from(true, 0);
         paint.apply(&ctx, true);
-        let (tx, jobs) = mpsc::sync_channel(4);
-        let (_backend, rx) = mpsc::sync_channel(4);
-        let mut app = App::new(tx, rx, Default::default(), PathBuf::new(), None);
-        let draft = app.draft.clone();
-        let mut draw = |time, events| {
+        let draw = |time, events| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -114,7 +110,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.device_overview(ui, paint));
+                    egui::CentralPanel::default().show(ctx, show);
                 },
             )
         };
@@ -128,7 +124,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("the entry is visible in the real device overview");
+            .expect("the reference header is visible");
         let hit = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -189,27 +185,29 @@ mod tests {
         assert!(
             closing.textures_delta.free.contains(id) || closed.textures_delta.free.contains(id)
         );
-        assert!(jobs.try_recv().is_err());
-        assert_eq!(app.draft, draft);
     }
 
     #[test]
-    fn workspace_navigation_releases_the_chart_and_reopens_closed() {
-        use crate::ui::Job;
+    fn compact_device_scroll_reaches_the_chart_and_navigation_reopens_closed() {
+        use crate::ui::{Job, tests::state};
 
         let ctx = egui::Context::default();
         let (tx, jobs) = mpsc::sync_channel(16);
         let (_backend, rx) = mpsc::sync_channel(4);
         let mut app = App::new(tx, rx, Default::default(), PathBuf::new(), None);
+        let mut state = state("orientation-device", 9);
+        // A connected, stale snapshot shows the operational sections without polling for sensor rows.
+        state.sample_stale = true;
+        app.apply_status(state);
         let draft = app.draft.clone();
         let mut time = 0.;
         let mut draw = |events| {
-            time += 0.05;
+            time += 0.10;
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(800., 900.),
+                        egui::vec2(470., 410.),
                     )),
                     time: Some(time),
                     focused: true,
@@ -219,31 +217,50 @@ mod tests {
                 |ctx| app.draw_workspace(ctx),
             )
         };
-        let pos = |frame: &egui::FullOutput, label| {
-            frame
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing workspace label: {label}"))
+        let locate = |frame: &egui::FullOutput, label| {
+            frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let pos = t.pos + t.galley.size() / 2.;
+                    shape.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            })
         };
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
+        let click = |draw: &mut dyn FnMut(Vec<egui::Event>) -> egui::FullOutput, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+            draw(vec![button(false)])
         };
         let initial = draw(vec![]);
-        let mut click = |pos| {
-            draw(vec![egui::Event::PointerMoved(pos), button(pos, true)]);
-            draw(vec![button(pos, false)])
+        let device = click(&mut draw, locate(&initial, "设备与自检").unwrap());
+        assert!(
+            locate(&device, TITLE).is_none(),
+            "reference starts below existing controls"
+        );
+        let scroll_to_chart = |draw: &mut dyn FnMut(Vec<egui::Event>) -> egui::FullOutput,
+                               mut frame: egui::FullOutput| {
+            for _ in 0..12 {
+                if let Some(pos) = locate(&frame, TITLE) {
+                    return pos;
+                }
+                frame = draw(vec![
+                    egui::Event::PointerMoved(egui::pos2(220., 330.)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., -420.),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            locate(&frame, TITLE).expect("the chart header is reachable by the real Device scroll")
         };
-        let device = click(pos(&initial, "设备与自检"));
-        let opened = click(pos(&device, TITLE));
+        let title = scroll_to_chart(&mut draw, device);
+        let opened = click(&mut draw, title);
         let chart = opened
             .textures_delta
             .set
@@ -251,10 +268,10 @@ mod tests {
             .find(|(_, delta)| delta.image.size() == [WIDTH, HEIGHT])
             .map(|(id, _)| *id)
             .expect("the real Device workspace allocates the chart only after opening");
-        let themes = click(pos(&opened, "主题库"));
+        let themes = click(&mut draw, locate(&opened, "主题库").unwrap());
         assert!(themes.textures_delta.free.contains(&chart));
         assert!(ctx.data(|d| d.get_temp::<Chart>(chart_key()).is_none()));
-        let returned = click(pos(&themes, "设备与自检"));
+        let returned = click(&mut draw, locate(&themes, "设备与自检").unwrap());
         assert!(
             !returned
                 .textures_delta
@@ -263,7 +280,8 @@ mod tests {
                 .any(|(_, d)| d.image.size() == [WIDTH, HEIGHT])
         );
         assert!(ctx.data(|d| d.get_temp::<Chart>(chart_key()).is_none()));
-        let reopened = click(pos(&returned, TITLE));
+        let title = scroll_to_chart(&mut draw, returned);
+        let reopened = click(&mut draw, title);
         assert!(
             reopened
                 .textures_delta
