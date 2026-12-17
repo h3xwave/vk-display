@@ -1,8 +1,8 @@
 # VK Display 产品化任务清单
 
-状态快照：2026-12-17，主线 `master` 的 [`d3b4acd`](https://github.com/h3xwave/vk-display/commit/d3b4acd)。本文是分发、上手与体验差异化的产品化待办；已合入交付项仍以[路线图](ROADMAP.md)为准。
+状态快照：2026-12-17 UTC。以 `master` 的 [`e347087`](https://github.com/h3xwave/vk-display/commit/e34708731a5343ee0d2df8eac077d7a9b52f3755b68920c6535f77758b8449a6) 为基线，已合入项见[路线图](ROADMAP.md)。下文的 DIAG-3a、REL-4a、THM-2a 是本轮候选，不计入该基线，也不代表已通过原生 CI 或真机验收。
 
-估算单位为人日（1 名熟悉本仓库的开发），区间下沿是"能发版"，上沿是"含打磨与测试"。状态只有三种：未开始、进行中、已完成；完成时补提交链接与验证说明。
+估算单位为人日（1 名熟悉本仓库的开发），区间下沿是"能发版"，上沿是"含打磨与测试"。任务总表分为未开始、进行中、已完成；部分完成的任务列为进行中；完成时补提交链接与验证说明。
 
 ---
 
@@ -22,16 +22,16 @@
 
 | 需求块 | 当前仓库事实 | 缺口判定 |
 |---|---|---|
-| 分发 | 只有 `packaging/windows/package_portable.py` 生成便携 ZIP；CI 步骤名为 *Build and verify Windows portable ZIP (not published)*；脚本自述 `Unsigned. No bundled driver, installer, updater` | 安装器、签名、发布流水线、更新检查**全部缺失** |
+| 分发 | 基线已有[便携包构建与校验](packaging/windows/package_portable.py)。候选 REL-4a 仅在[手动 CI](.github/workflows/check.yml) 中留存未签名的 ZIP 和 `.sha256` | 不是正式 Release；安装器、签名、按标签自动发布和更新检查仍缺 |
 | 升级 | `packaging/windows/QUICKSTART.md` 要求"先从托盘退出旧后台"；Studio 通过 `Command::new(daemon)` 拉起 `vk-daemon`（`vk-studio/src/ui/runtime.rs`），daemon 被文件占用时覆盖必失败 | 无停止/替换/回滚逻辑 |
 | 自启 | daemon 内置托盘（`vk-daemon/src/desktop.rs`）；登录自启用 Task Scheduler + `schtasks.exe` 兜底（`LoginTask`）；另有可选的隔离 SYSTEM 开机任务脚本 `packaging/windows/vk-boot-task.ps1` | 安装器/卸载器要同时处理**两套**自启机制 |
 | 诊断 | 已有脱敏 JSON 预览/保存（`vk-core/src/diagnostics.rs` + `vk-studio/src/ui/diagnostic_export.rs`，白名单字段、`create_new` 不覆盖）；`evidence/status_snapshot.py` 是只读命令行取证 | 缺"一键打包"（设备枚举/驱动状态/日志/dump）与图形入口整合 |
-| 崩溃 | daemon 有 `log_event` 追加日志，无轮转；grep 无进程级监督/重启 | 崩溃自愈、日志轮转缺失 |
+| 崩溃与日志 | [基线日志](https://github.com/h3xwave/vk-display/blob/e34708731a5343ee0d2df8eac077d7a9b52f3755b68920c6535f77758b8449a6/vk-daemon/src/service.rs#L2060-L2099)按 UTC 日切分，记录事件时清理超过 7 天的旧文件；只在追加前检查大小。候选 DIAG-3a 按 UTF-8 整行限制每日 512 KiB | 崩溃自愈、崩溃前滚动缓冲和诊断包仍缺；长稳待验 |
 | 传感器 | HWiNFO 共享内存、LHM、NVML、ADLX 读取均已实现（`vk-daemon/src/sensors.rs`、`lhm.rs`、`nvml.rs`、`adlx/`） | 无"缺值原因 + 一步配置"引导 |
 | 触控 | `vk-core/src/touch_sim.rs` 是纯离线单点手势模拟，注释明确"不读 HID"；`vk-studio/src/ui/touch_preview.rs` 是 Studio 演练面板；`protocol.rs` / `panel.rs` 中**没有触控上报命令** | 实体触控未接通，且需先确认硬件是否上报 |
 | 背光 | 只有软件压暗（`NightDimming`、`DisplayColor` 对比度/gamma），协议层**无亮度命令** | 硬件背光未接通，需协议确认 |
 | 视频壁纸 | 无；动图仅 GIF，且上限 128 帧 / 8 MiB（`gif_animation.rs`）；静态图 png/webp/jpeg | MP4/WebM 缺失 |
-| 主题包 | `.vktheme` v1 为 JSON、≤64 KB、禁止引用壁纸/图片路径（`vk-core/src/theme_file.rs`）；内置预设仅 3 套（全能监控 / 监控+音乐 / 双大卡） | 无字体/GIF/切图载荷；预设数量远不足 |
+| 主题与预设 | [主题包](evidence/VK_THEME_PACKAGE.md)默认 V1，勾选静态 PNG／SVG 主图才导出 V2。初始配置和参考主题合计：基线 10 套，候选 THM-2a 12 套 | 缺 GIF、温度切图及字体载荷和自动降级；尚未达到 15 套完整验收目标 |
 
 ---
 
@@ -49,12 +49,12 @@
 | SEN-1 | 传感器"开箱少折腾"向导 | P1 | 未开始 | 5–7 |
 | DIAG-1 | 图形化"一键导出诊断包" | P1 | 未开始 | 4–6 |
 | DIAG-2 | daemon 异常退出自愈 | P1 | 未开始 | 4–6 |
-| DIAG-3 | 日志轮转与滚动缓冲 | P1 | 未开始 | 2–3 |
+| DIAG-3 | 日志轮转与滚动缓冲 | P1 | 进行中 | 2–3 |
 | HW-1 | 实体 HID 触控接通 | P2 | 未开始（待协议确认） | 10–20 |
 | HW-2 | 硬件背光/PWM 亮度 | P2 | 未开始（待协议确认） | 5–10 |
 | MED-1 | MP4/WebM 动态壁纸 | P2 | 未开始 | 10–15 |
-| THM-1 | `.vktheme` v2（素材随包、自动降级） | P2 | 未开始 | 8–12 |
-| THM-2 | 12–15 套精选预设 | P2 | 未开始 | 8–12 |
+| THM-1 | `.vktheme` v2（素材随包、自动降级） | P2 | 进行中 | 8–12 |
+| THM-2 | 12–15 套精选预设 | P2 | 进行中 | 8–12 |
 | QA-1 | 真机验收（每里程碑） | 跨项 | 未开始 | 2–3/里程碑 |
 | CI-1 | 安装/升级/卸载自动化 smoke | 跨项 | 未开始 | 3–5 |
 
@@ -207,19 +207,19 @@
 
 ### THM-1 `.vktheme` v2（可携带素材、自动降级）
 
-**状态**：未开始
+**状态**：进行中
 
 - **目标**：主题包可带 GIF、温度切图与字体子集；旧版打开新包不炸。
-- **现状**：v1 仅 JSON ≤64 KB，禁止外部路径；兼容需用户手动关开关。
+- **现状**：V1 是二进制主题包，包含布局和可选静态壁纸，并非单独的 JSON。V2 只额外带显式选中的静态 PNG／SVG 主图净化副本，不带本地路径、温度切图规则或备用图；旧版不能直接读取 V2，需按[兼容说明](evidence/VK_THEME_PACKAGE.md#给旧版-studio-分享)另导出 V1。
 - **要点**：容器化（zip + manifest + 资源哈希）；字体子集需许可校验；大小上限与解压炸弹防护；版本号 + 未知字段忽略；导出时自动裁剪旧版不支持项并提示，而非让用户手动复位。
 - **验收**：v1 客户端导入 v2 包时忽略未知字段并可用；含 GIF/字体的包在 v2 客户端完整还原。
 
 ### THM-2 12–15 套精选预设
 
-**状态**：未开始
+**状态**：进行中
 
 - **目标**：装完 1 分钟出效果。
-- **现状**：内置 3 套。
+- **现状**：[基线](https://github.com/h3xwave/vk-display/blob/e34708731a5343ee0d2df8eac077d7a9b52f3755b68920c6535f77758b8449a6/vk-core/src/config.rs#L851-L1019)为 3 套初始配置预设和 7 套参考主题，共 10 套。THM-2a 新增「暖金桌钟」「青岚纵列」两套参考主题，应用后为 3 + 9 = 12 套，不增加保存槽位。仍缺 3 套和完整截图回归。
 - **要点**：覆盖横/竖屏、极简/赛博/仪表盘/二次元；全部用本机渲染器生成（不内嵌原型代码）；随包分发并纳入回归截图对比。
 - **验收**：15 套预设逐套有截图基线；切换无布局越界。
 
