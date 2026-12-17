@@ -643,3 +643,95 @@ fn a_configured_svg_alternate_does_not_extend_non_windows_file_loading() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn vram_switch_uses_only_consistent_current_gpu_byte_pairs_and_exact_bounds() {
+    let root = workspace();
+    save(&root, "main.png", MAIN);
+    save(&root, "alternate.png", HOT);
+    let mut cfg = settings();
+    let reading = |used, total| Reading {
+        vram_used: used,
+        vram_total: total,
+        cpu_pct: Some(100),
+        gpu_pct: Some(100),
+        cpu_temp: Some(100),
+        ram_used: Some(100),
+        ram_total: Some(100),
+        ..Default::default()
+    };
+    let set = |cfg: &mut Config, threshold| {
+        picture_mut(cfg)
+            .temperature_swap
+            .as_mut()
+            .unwrap()
+            .vram_threshold_percent = Some(threshold);
+    };
+    let mut renderer = Renderer::new();
+    for (threshold, used, total, expected) in [
+        (0, Some(0), Some(100), HOT),
+        (1, Some(0), Some(100), MAIN),
+        (80, Some(799), Some(1000), MAIN),
+        (80, Some(800), Some(1000), HOT),
+        (100, Some(u64::MAX), Some(u64::MAX), HOT),
+        (100, Some(u64::MAX - 1), Some(u64::MAX), MAIN),
+        (0, None, Some(100), MAIN),
+        (0, Some(0), None, MAIN),
+        (0, Some(0), Some(0), MAIN),
+        (0, Some(101), Some(100), MAIN),
+    ] {
+        set(&mut cfg, threshold);
+        assert_eq!(
+            center(&mut renderer, &cfg, &root, &reading(used, total)),
+            expected
+        );
+        assert_eq!(renderer.next_image_frame(), None);
+    }
+    assert!(picture(&cfg).shareable_temperature_backup().is_none());
+    assert_eq!(
+        toml::from_str::<Config>(&cfg.to_toml().unwrap()).unwrap(),
+        cfg
+    );
+    let mut invalid = cfg.clone();
+    set(&mut invalid, 101);
+    assert!(invalid.validate().is_err());
+    for ram in [true, false] {
+        let mut invalid = cfg.clone();
+        let condition = picture_mut(&mut invalid).temperature_swap.as_mut().unwrap();
+        if ram {
+            condition.ram_threshold_percent = Some(80);
+        } else {
+            condition.load_threshold_percent = Some(80);
+        }
+        assert!(invalid.validate().is_err());
+    }
+    let theme = Preset::capture("Local VRAM".into(), &cfg);
+    let package = root.join("vram.vktheme");
+    assert!(theme_package::export(&package, &root, theme.clone(), &[0], &[0]).is_err());
+    assert!(!package.exists());
+    theme_package::export(&package, &root, theme, &[0], &[]).unwrap();
+    let shared = theme_package::import(&package)
+        .unwrap()
+        .prepare(&root)
+        .unwrap()
+        .0;
+    assert!(
+        shared.cards[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .temperature_swap
+            .is_none()
+    );
+    std::fs::remove_file(root.join("alternate.png")).unwrap();
+    assert_eq!(
+        center(
+            &mut Renderer::new(),
+            &cfg,
+            &root,
+            &reading(Some(100), Some(100))
+        ),
+        MAIN
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

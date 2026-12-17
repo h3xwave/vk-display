@@ -258,6 +258,7 @@ impl App {
                                 rule.sensor = sensor;
                                 rule.ram_threshold_percent = None;
                                 rule.load_threshold_percent = None;
+                                rule.vram_threshold_percent = None;
                             }
                         }
                         for (sensor, label) in [
@@ -273,6 +274,7 @@ impl App {
                             {
                                 rule.sensor = sensor;
                                 rule.ram_threshold_percent = None;
+                                rule.vram_threshold_percent = None;
                                 rule.load_threshold_percent
                                     .get_or_insert(TemperatureSwap::DEFAULT_LOAD_THRESHOLD_PERCENT);
                             }
@@ -284,6 +286,19 @@ impl App {
                             rule.ram_threshold_percent
                                 .get_or_insert(TemperatureSwap::DEFAULT_RAM_THRESHOLD_PERCENT);
                             rule.load_threshold_percent = None;
+                            rule.vram_threshold_percent = None;
+                        }
+                        if ui
+                            .selectable_label(
+                                rule.vram_threshold_percent.is_some(),
+                                "GPU 显存使用率",
+                            )
+                            .clicked()
+                        {
+                            rule.ram_threshold_percent = None;
+                            rule.load_threshold_percent = None;
+                            rule.vram_threshold_percent
+                                .get_or_insert(TemperatureSwap::DEFAULT_LOAD_THRESHOLD_PERCENT);
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
@@ -294,7 +309,11 @@ impl App {
                                     .range(TemperatureSwap::RAM_THRESHOLD_RANGE)
                                     .suffix(" %"),
                             );
-                        } else if let Some(percent) = &mut rule.load_threshold_percent {
+                        } else if let Some(percent) = rule
+                            .load_threshold_percent
+                            .as_mut()
+                            .or(rule.vram_threshold_percent.as_mut())
+                        {
                             ui.add(
                                 egui::DragValue::new(percent)
                                     .range(TemperatureSwap::LOAD_THRESHOLD_RANGE)
@@ -316,6 +335,8 @@ impl App {
                         );
                     } else if rule.load_threshold_percent.is_some() {
                         ui.small("使用已有的当前负载读数。负载切图只在本机使用，不随主题分享。");
+                    } else if rule.vram_threshold_percent.is_some() {
+                        ui.small("按当前已选 GPU 的成对已用和总显存比较，不四舍五入。只在本机使用，不随主题分享。");
                     }
                     self.image_slot_controls(ui, ImageSlot::Alternate);
                 }
@@ -928,10 +949,28 @@ mod tests {
         assert_eq!(gpu.threshold_c, cpu.threshold_c);
         assert!(app.draft.validate().is_ok());
 
+        click(&mut app, "GPU 显存使用率");
+        let vram = current_rule(&app);
+        assert_eq!(vram.vram_threshold_percent, Some(80));
+        assert_eq!(vram.load_threshold_percent, None);
+        assert_eq!(vram.alternate_path, "alternate.png");
+        click(&mut app, "80 %");
+        frame(
+            &mut app,
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text("100".into()),
+            ],
+        );
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(current_rule(&app).vram_threshold_percent, Some(100));
+        assert!(app.draft.validate().is_ok());
+
         click(&mut app, "内存占用率");
         let ram = current_rule(&app);
         assert_eq!(ram.ram_threshold_percent, Some(80));
         assert_eq!(ram.load_threshold_percent, None);
+        assert_eq!(ram.vram_threshold_percent, None);
         click(&mut app, "GPU 温度");
         assert_eq!(
             app.draft, with_alternate,

@@ -90,6 +90,10 @@ impl ImageCard {
                         rule.ram_threshold_percent.is_none()
                             && TemperatureSwap::LOAD_THRESHOLD_RANGE.contains(&threshold)
                     })
+                    && rule.vram_threshold_percent.is_none_or(|threshold| {
+                        rule.is_temperature_or_vram()
+                            && TemperatureSwap::LOAD_THRESHOLD_RANGE.contains(&threshold)
+                    })
                     && (rule.alternate_path.is_empty()
                         || local_format(&rule.alternate_path)
                             .is_some_and(Format::is_static_picture))
@@ -213,6 +217,9 @@ pub struct TemperatureSwap {
     /// The original temperature threshold remains available when switching back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_threshold_percent: Option<u8>,
+    /// Ratio of paired byte readings for the currently selected GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_threshold_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alternate_path: String,
 }
@@ -223,22 +230,28 @@ impl TemperatureSwap {
     pub const DEFAULT_LOAD_THRESHOLD_PERCENT: u8 = 80;
 
     pub fn is_temperature(&self) -> bool {
+        self.is_temperature_or_vram() && self.vram_threshold_percent.is_none()
+    }
+
+    fn is_temperature_or_vram(&self) -> bool {
         self.ram_threshold_percent.is_none() && self.load_threshold_percent.is_none()
     }
 
     fn threshold_met(&self, reading: &Reading) -> bool {
+        // Compare the exact ratio, not rounded display text. Do not infer
+        // usage from incomplete or inconsistent readings.
+        let at_least = |used: Option<u64>, total: Option<u64>, threshold| {
+            used.zip(total).is_some_and(|(used, total)| {
+                total > 0
+                    && used <= total
+                    && u128::from(used) * 100 >= u128::from(total) * u128::from(threshold)
+            })
+        };
+        if let Some(threshold) = self.vram_threshold_percent {
+            return at_least(reading.vram_used, reading.vram_total, threshold);
+        }
         if let Some(threshold) = self.ram_threshold_percent {
-            // The daemon clears both display fields when a sample expires.
-            // Compare the exact ratio without overflow or the display card's
-            // rounding/clamping (an impossible reading must not trigger).
-            return reading
-                .ram_used
-                .zip(reading.ram_total)
-                .is_some_and(|(used, total)| {
-                    total > 0
-                        && used <= total
-                        && u128::from(used) * 100 >= u128::from(total) * u128::from(threshold)
-                });
+            return at_least(reading.ram_used, reading.ram_total, threshold);
         }
         if let Some(threshold) = self.load_threshold_percent {
             return match self.sensor {
@@ -262,6 +275,7 @@ impl Default for TemperatureSwap {
             threshold_c: TemperatureWarning::default().threshold_c,
             ram_threshold_percent: None,
             load_threshold_percent: None,
+            vram_threshold_percent: None,
             alternate_path: String::new(),
         }
     }
