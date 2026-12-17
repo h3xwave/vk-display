@@ -24,20 +24,64 @@ fn windows_hint(state: &State) -> Option<Hint> {
 }
 
 #[test]
-fn known_hwinfo_missing_and_expired_mean_different_next_steps() {
+fn typed_hwinfo_conditions_do_not_depend_on_legacy_copy_or_conflate_future_and_expired() {
     let mut s = fresh();
-    s.reading.hwinfo = SHARED_FAILED.into();
+    for old_copy in [SHARED_FAILED, "HWiNFO 读数已过期"] {
+        s.reading.hwinfo = old_copy.into();
+        assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    }
+    s.hwinfo_issue = Some(HwinfoIssue::Unknown);
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    s.reading.hwinfo = "reworded UI summary".into();
+    s.hwinfo_issue = Some(HwinfoIssue::MappingUnavailable);
     assert_eq!(windows_hint(&s), Some(Hint::HwinfoSharedMemory));
     assert_eq!(
         evaluate(&s, &s.config.sensor, false),
         Some(Hint::OtherPlatform)
     );
-    s.reading.hwinfo = "HWiNFO 读数已过期".into();
+    s.hwinfo_issue = Some(HwinfoIssue::SampleExpired);
     assert_eq!(windows_hint(&s), Some(Hint::HwinfoStale));
-    s.reading.hwinfo = "HWiNFO 不可用：未识别的诊断".into();
-    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    s.hwinfo_issue = Some(HwinfoIssue::TimestampAhead);
+    assert_eq!(windows_hint(&s), Some(Hint::HwinfoTimestampAhead));
+    assert!(!Hint::HwinfoTimestampAhead.text().contains("过期"));
     s.config.sensor.source = SensorSource::Basic;
     assert_eq!(windows_hint(&s), Some(Hint::BasicSource));
+}
+
+#[test]
+fn the_actual_guidance_widget_renders_fixed_codes_for_synthetic_windows_readings() {
+    let ctx = egui::Context::default();
+    let paint = Paint::from(true, 0);
+    let mut s = fresh();
+    for (issue, expected) in [
+        (
+            Some(HwinfoIssue::MappingUnavailable),
+            Hint::HwinfoSharedMemory,
+        ),
+        (Some(HwinfoIssue::SampleExpired), Hint::HwinfoStale),
+        (
+            Some(HwinfoIssue::TimestampAhead),
+            Hint::HwinfoTimestampAhead,
+        ),
+        (None, Hint::UnknownCause),
+    ] {
+        s.reading.hwinfo = "irrelevant legacy provider copy".into();
+        s.hwinfo_issue = issue;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_for_platform(ui, paint, &s, &s.config.sensor, true);
+            });
+        });
+        let has = |label: &str| {
+            out.shapes.iter().any(|shape|
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
+        };
+        assert!(has(expected.text()));
+        assert!(!has("irrelevant legacy provider copy"));
+        if issue != Some(HwinfoIssue::SampleExpired) {
+            assert!(!has(Hint::HwinfoStale.text()));
+        }
+    }
 }
 
 #[test]
@@ -81,7 +125,7 @@ fn adapter_guidance_requires_the_selected_source_and_real_ambiguity() {
 #[test]
 fn stale_absent_or_demo_samples_cannot_report_a_provider_problem() {
     let mut s = fresh();
-    s.reading.hwinfo = SHARED_FAILED.into();
+    s.hwinfo_issue = Some(HwinfoIssue::MappingUnavailable);
     s.sample_age_ms = None;
     assert_eq!(windows_hint(&s), Some(Hint::UnknownAge));
     s.sample_stale = true;
@@ -98,7 +142,7 @@ fn zero_is_a_real_temperature_and_does_not_trigger_a_fix() {
     let mut s = fresh();
     s.reading.cpu_temp = Some(0);
     s.reading.gpu_temp = Some(0);
-    s.reading.hwinfo = SHARED_FAILED.into();
+    s.hwinfo_issue = Some(HwinfoIssue::MappingUnavailable);
     assert_eq!(windows_hint(&s), None);
     assert_eq!(evaluate(&s, &s.config.sensor, false), None);
     // A legacy daemon can provide the actual temperatures without reporting
@@ -194,6 +238,17 @@ fn device_view_refresh_reads_status_without_probing_and_updates_the_visible_hint
     assert!(jobs.try_recv().is_err());
 
     s.sample_stale = false;
+    #[cfg(windows)]
+    {
+        s.hwinfo_issue = Some(HwinfoIssue::TimestampAhead);
+        backend
+            .try_send(Output::Ack(Box::new(s.clone())))
+            .ok()
+            .unwrap();
+        let updated = draw(&mut app, vec![]);
+        assert!(label(&updated, Hint::HwinfoTimestampAhead.text()).is_some());
+        assert!(label(&updated, Hint::HwinfoStale.text()).is_none());
+    }
     s.reading.cpu_temp = Some(0);
     s.reading.gpu_temp = Some(0);
     let before = app.draft.clone();

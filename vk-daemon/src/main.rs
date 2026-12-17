@@ -177,11 +177,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("unexpected extra arguments".into());
             }
             let mut r = Endpoint::client(&config)?.send(request)?;
-            if let Some(state) = &mut r.state {
-                redact_ctl_config(&mut state.config);
-                state.number_pair_input = None;
-            }
-            println!("{}", serde_json::to_string_pretty(&r)?);
+            println!("{}", format_ctl_reply(&mut r)?);
             if !r.ok {
                 return Err("control request was rejected".into());
             }
@@ -231,6 +227,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn format_ctl_reply(reply: &mut vk_core::ipc::Response) -> serde_json::Result<String> {
+    if let Some(state) = &mut reply.state {
+        state.doctor.connection_evidence = None;
+        state.hwinfo_issue = None;
+        state.number_pair_input = None;
+        redact_ctl_config(&mut state.config);
+    }
+    serde_json::to_string_pretty(reply)
+}
+
 // A CLI display projection only. Authorized Studio editing and the working
 // profile retain the selected assets and their text bindings.
 fn redact_ctl_config(config: &mut Config) {
@@ -258,6 +264,65 @@ mod cli_tests {
         config::{Card, FanRole, Metric, Preset},
         image_card::{ImageCard, ImageSlot, TemperatureSwap},
     };
+
+    #[test]
+    fn public_ctl_removes_three_local_hints_without_altering_the_authenticated_reply() {
+        use vk_core::{
+            ipc::{CheckLevel, ConnectionEvidence, Doctor, DoctorLevels, Response, State},
+            monitor::{HwinfoIssue, Reading},
+        };
+        let legacy = serde_json::json!({
+            "instance": "sample-instance", "revision": 0, "persisted": true,
+            "config": Config::default(), "reading": Reading::default(), "device": "sample",
+            "frame_no": 0, "paused": false, "mock": true, "effective_fps": 0.0,
+            "number_input": {"enabled": true, "generation": 7},
+            "doctor": Doctor {
+                levels: DoctorLevels {
+                    usb: CheckLevel::Attention,
+                    bulk: CheckLevel::Attention,
+                    ..DoctorLevels::default()
+                },
+                ..Doctor::default()
+            }
+        });
+        let mut model: State = serde_json::from_value(legacy).unwrap();
+        assert_eq!(model.hwinfo_issue, None);
+        let mut reply = Response::ok();
+        reply.state = Some(model.clone());
+        let public_baseline = serde_json::to_string_pretty(&reply).unwrap();
+
+        model.doctor.connection_evidence = Some(ConnectionEvidence::NoMatchingDevice);
+        model.hwinfo_issue = Some(HwinfoIssue::TimestampAhead);
+        model.number_pair_input = Some(true);
+        reply.state = Some(model);
+        let studio = serde_json::to_value(&reply).unwrap();
+        assert_eq!(
+            studio["state"]["doctor"]["connection_evidence"],
+            "no_matching_device"
+        );
+        assert_eq!(studio["state"]["hwinfo_issue"], "timestamp_ahead");
+        assert_eq!(studio["state"]["number_pair_input"], true);
+        let mut future = studio.clone();
+        future["state"]["hwinfo_issue"] = serde_json::json!("future_issue");
+        let forward: Response = serde_json::from_value(future).unwrap();
+        assert_eq!(
+            forward.state.unwrap().hwinfo_issue,
+            Some(HwinfoIssue::Unknown)
+        );
+
+        let public_json = format_ctl_reply(&mut reply).unwrap();
+        assert_eq!(public_json, public_baseline);
+        let public = serde_json::from_str::<serde_json::Value>(&public_json).unwrap();
+        assert!(
+            public["state"]["doctor"]
+                .get("connection_evidence")
+                .is_none()
+        );
+        assert!(public["state"].get("hwinfo_issue").is_none());
+        assert!(public["state"].get("number_pair_input").is_none());
+        assert_eq!(public["state"]["number_input"]["enabled"], true);
+        assert_eq!(public["state"]["doctor"]["levels"]["usb"], "attention");
+    }
 
     #[test]
     fn gif_rate_adds_only_a_role_to_cli_display_not_a_new_local_path() {

@@ -2950,6 +2950,7 @@ mod tests {
             new_frame_fps: None,
             sample_age_ms: None,
             sample_stale: false,
+            hwinfo_issue: None,
             device_fault: None,
             cooldown_ms: None,
             autostart: None,

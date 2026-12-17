@@ -284,6 +284,7 @@ mod tests {
             new_frame_fps: Some(0.0),
             sample_age_ms: Some(18),
             sample_stale: false,
+            hwinfo_issue: None,
             device_fault: None,
             cooldown_ms: None,
             autostart: None,
@@ -355,6 +356,7 @@ mod tests {
         host.doctor.descriptor = "USB device serial DiagnoseMe".into();
         host.doctor.connection_evidence =
             Some(crate::ipc::ConnectionEvidence::OfficialProcessObserved);
+        host.hwinfo_issue = Some(crate::monitor::HwinfoIssue::SampleExpired);
         host.working_set = Some(12_345_678);
         host.cpu = Some(18.5);
         assert_eq!(

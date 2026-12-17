@@ -4,6 +4,7 @@ use super::{Paint, egui};
 use vk_core::{
     config::{SensorSource, Sensors},
     ipc::State,
+    monitor::HwinfoIssue,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,7 @@ enum Hint {
     LhmConnection,
     HwinfoSharedMemory,
     HwinfoStale,
+    HwinfoTimestampAhead,
     NvmlSelect,
     AdlxSelect,
     UnknownCause,
@@ -35,10 +37,13 @@ impl Hint {
                 "后台未能读取已配置的 LHM 本机备援。请在 LibreHardwareMonitor 检查 Web 服务已开启、端口与上方一致，并仅绑定本机。"
             }
             Self::HwinfoSharedMemory => {
-                "后台未能读取 HWiNFO 共享内存。若使用 HWiNFO，请打开 Sensors，并在设置中检查 Shared Memory Support。"
+                "后台未能打开 HWiNFO 共享内存。若正在使用 HWiNFO，请在 Sensors 设置中核对 Shared Memory Support；暂不能确认未开启。"
             }
             Self::HwinfoStale => {
                 "HWiNFO 读数已过期。请回到 HWiNFO 的 Sensors 窗口，确认读数仍在更新。"
+            }
+            Self::HwinfoTimestampAhead => {
+                "HWiNFO 上报的采样时间晚于当前时间。请稍候刷新；暂不能判断温度缺值的原因。"
             }
             Self::NvmlSelect => "NVML 需要确认目标显卡。请从上方 NVIDIA 下拉列表选择要监控的显卡。",
             Self::AdlxSelect => {
@@ -75,8 +80,8 @@ fn evaluate(state: &State, draft: &Sensors, windows: bool) -> Option<Hint> {
         return Some(Hint::OtherPlatform);
     }
 
-    // The existing wire fields are human-readable. Recognize only the
-    // daemon's specific conditions; unknown/older wording stays unclassified.
+    // Other providers still use their narrow legacy conditions. HWiNFO
+    // carries an explicit proven issue; display text cannot establish it.
     match sensor.source {
         SensorSource::Basic => return Some(Hint::BasicSource),
         SensorSource::Auto
@@ -105,9 +110,10 @@ fn evaluate(state: &State, draft: &Sensors, windows: bool) -> Option<Hint> {
     }
 
     if cpu_missing || (gpu_missing && sensor.source == SensorSource::Hwinfo) {
-        match reading.hwinfo.as_str() {
-            "HWiNFO 未开启共享内存或不可读取" => return Some(Hint::HwinfoSharedMemory),
-            "HWiNFO 读数已过期" => return Some(Hint::HwinfoStale),
+        match state.hwinfo_issue {
+            Some(HwinfoIssue::MappingUnavailable) => return Some(Hint::HwinfoSharedMemory),
+            Some(HwinfoIssue::SampleExpired) => return Some(Hint::HwinfoStale),
+            Some(HwinfoIssue::TimestampAhead) => return Some(Hint::HwinfoTimestampAhead),
             _ => {}
         }
     }
@@ -115,10 +121,20 @@ fn evaluate(state: &State, draft: &Sensors, windows: bool) -> Option<Hint> {
 }
 
 pub(super) fn show(ui: &mut egui::Ui, paint: Paint, state: &State, draft: &Sensors) {
+    show_for_platform(ui, paint, state, draft, cfg!(windows));
+}
+
+fn show_for_platform(
+    ui: &mut egui::Ui,
+    paint: Paint,
+    state: &State,
+    draft: &Sensors,
+    windows: bool,
+) {
     if let Some(age) = state.sample_age_ms {
         ui.small(format!("最近有效采样：{:.1} 秒前", age as f64 / 1000.));
     }
-    if let Some(hint) = evaluate(state, draft, cfg!(windows)) {
+    if let Some(hint) = evaluate(state, draft, windows) {
         if hint == Hint::StaleSample {
             ui.colored_label(paint.warning, hint.text());
         } else {

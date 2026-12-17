@@ -1732,6 +1732,11 @@ pub fn run(
                     new_frame_fps,
                     sample_age_ms: sampling.last_sample.map(|t| t.elapsed().as_millis() as u64),
                     sample_stale: sampling.stale,
+                    hwinfo_issue: if sampling.stale || opts.demo || opts.boot_profile {
+                        None
+                    } else {
+                        reading.hwinfo_issue
+                    },
                     device_fault: health.fault.map(str::to_owned),
                     cooldown_ms: health
                         .cooldown_until

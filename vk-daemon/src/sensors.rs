@@ -286,7 +286,10 @@ impl Basic {
                             .push_str("；检测到多张有可用读数的显卡，请选择显卡来源");
                     }
                 }
-                Err(e) => r.hwinfo = e.to_string(),
+                Err(e) => {
+                    r.hwinfo_issue = hwinfo::known_issue(&e);
+                    r.hwinfo = e.to_string();
+                }
             }
             #[cfg(not(windows))]
             {
@@ -1388,7 +1391,34 @@ fn apply_hw_aux(r: &mut Reading, values: &[HwReading], multiple_psus: bool) {
 mod hwinfo {
     use super::{HwReading, apply_hw, apply_hw_aux, is_psu_group};
     use std::io;
-    use vk_core::monitor::{HwinfoAlertSample, Reading};
+    use vk_core::monitor::{HwinfoAlertSample, HwinfoIssue, Reading};
+
+    #[derive(Debug)]
+    struct KnownIssue(HwinfoIssue);
+
+    impl std::fmt::Display for KnownIssue {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(match self.0 {
+                HwinfoIssue::MappingUnavailable => "HWiNFO 未开启共享内存或不可读取",
+                HwinfoIssue::SampleExpired => "HWiNFO 读数已过期",
+                HwinfoIssue::TimestampAhead => "HWiNFO 上报的采样时间晚于当前时间",
+                HwinfoIssue::Unknown => "HWiNFO 状态未确认",
+            })
+        }
+    }
+
+    impl std::error::Error for KnownIssue {}
+
+    fn issue(reason: HwinfoIssue) -> io::Error {
+        io::Error::other(KnownIssue(reason))
+    }
+
+    pub(super) fn known_issue(error: &io::Error) -> Option<HwinfoIssue> {
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<KnownIssue>())
+            .map(|issue| issue.0)
+    }
 
     pub(super) struct Snapshot {
         pub(super) readings: Vec<HwReading>,
@@ -1545,8 +1575,11 @@ mod hwinfo {
             return Err(bad());
         }
         let t = epoch(&header)?;
-        if t > now.saturating_add(5) || now.saturating_sub(t) > 15 {
-            return Err(io::Error::other("HWiNFO 读数已过期"));
+        if t > now.saturating_add(5) {
+            return Err(issue(HwinfoIssue::TimestampAhead));
+        }
+        if now.saturating_sub(t) > 15 {
+            return Err(issue(HwinfoIssue::SampleExpired));
         }
         let changed = || io::Error::other("HWiNFO 正更新，跳过本次采样");
         let mut current = [0u8; 44];
@@ -1640,7 +1673,7 @@ mod hwinfo {
             .collect::<Vec<_>>();
         let h = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, w.as_ptr()) };
         if h.is_null() {
-            return Err(io::Error::other("HWiNFO 未开启共享内存或不可读取"));
+            return Err(issue(HwinfoIssue::MappingUnavailable));
         }
         let h = H(h);
         let head = map(h.0, 44)?;
@@ -1971,6 +2004,44 @@ mod hwinfo {
             d[second + 264..second + 269].copy_from_slice(b"GPU B");
             write_reading(&mut d, 1, b"Total Input Power", 160.);
             verify(&d, 2, false, Some(130));
+        }
+
+        #[test]
+        fn hwinfo_issue_is_from_snapshot_conditions_not_copy_and_preserves_time_limits() {
+            let mut header = [0; 44];
+            header[..4].copy_from_slice(b"HWiS");
+            header[12..20].copy_from_slice(&1000u64.to_le_bytes());
+            for (offset, value) in [(4, 2u32), (20, 44), (24, 392), (32, 44), (36, 460)] {
+                header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            assert!(decode(&header, 995).is_ok());
+            assert!(decode(&header, 1015).is_ok());
+            let ahead = decode(&header, 994).err().unwrap();
+            let expired = decode(&header, 1016).err().unwrap();
+            assert_eq!(known_issue(&ahead), Some(HwinfoIssue::TimestampAhead));
+            assert_eq!(known_issue(&expired), Some(HwinfoIssue::SampleExpired));
+            assert_ne!(ahead.to_string(), expired.to_string());
+            let unavailable = issue(HwinfoIssue::MappingUnavailable);
+            assert_eq!(
+                known_issue(&unavailable),
+                Some(HwinfoIssue::MappingUnavailable)
+            );
+            assert_eq!(
+                known_issue(&io::Error::other(unavailable.to_string())),
+                None
+            );
+            assert_eq!(known_issue(&bad()), None);
+            let raw = Reading {
+                hwinfo_issue: Some(HwinfoIssue::TimestampAhead),
+                ..Reading::default()
+            };
+            assert!(
+                serde_json::to_value(&raw)
+                    .unwrap()
+                    .get("hwinfo_issue")
+                    .is_none()
+            );
+            assert!(raw.for_status().hwinfo_issue.is_none());
         }
 
         #[test]

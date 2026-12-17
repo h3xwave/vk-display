@@ -178,6 +178,17 @@ pub struct AlertTemperatures {
     pub gpu: Option<i16>,
 }
 
+/// Proven HWiNFO input conditions, without error text or sample timestamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwinfoIssue {
+    MappingUnavailable,
+    SampleExpired,
+    TimestampAhead,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub cpu_name: String,
@@ -241,6 +252,9 @@ pub struct Reading {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music_progress: Option<MusicProgress>,
     pub hwinfo: String,
+    /// Internal acquisition result; only the local Studio State can carry it.
+    #[serde(skip)]
+    pub hwinfo_issue: Option<HwinfoIssue>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lhm: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -322,6 +336,7 @@ impl Reading {
             }),
             music_progress: self.track_progress(),
             hwinfo: self.hwinfo.clone(),
+            hwinfo_issue: None,
             lhm: self.lhm.clone(),
             adlx: self.adlx.clone(),
             nvml: self.nvml.clone(),
