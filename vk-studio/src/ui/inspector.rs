@@ -214,10 +214,7 @@ impl App {
             .supports_temperature_warning()
         {
             ui.add_space(2.);
-            let card = &mut self.draft.cards[self.active];
-            super::card_temperature::show(ui, paint, card);
-            ui.add_space(2.);
-            super::card_temperature::show_load(ui, paint, card);
+            super::card_temperature::show(ui, paint, &mut self.draft.cards[self.active]);
         }
         ui.add_space(2.);
         title(ui, "组件操作", paint);
@@ -319,6 +316,14 @@ impl App {
                 });
                 ui.add_space(2.);
             });
+        }
+        // Keep the existing actions and styles within their original scroll positions.
+        if self.draft.cards[self.active]
+            .metric
+            .supports_temperature_warning()
+        {
+            ui.add_space(2.);
+            super::card_temperature::show_load(ui, paint, &mut self.draft.cards[self.active]);
         }
         ui.add_space(5.);
     }

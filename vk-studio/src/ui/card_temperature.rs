@@ -98,25 +98,19 @@ mod tests {
         status.config.cards = vec![Card::metric(Metric::Cpu), Card::metric(Metric::Gpu)];
         app.apply_status(status);
         app.active = 1;
-        let offset = Cell::new(0.);
+        let time = Cell::new(0.);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(990., 480.));
+        let cursor = egui::pos2(855., 230.);
         let draw = |app: &mut App, events| {
+            time.set(time.get() + 0.1);
             ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(345., 540.),
-                    )),
+                    screen_rect: Some(screen),
+                    time: Some(time.get()),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .vertical_scroll_offset(offset.get())
-                            .show(ui, |ui| app.inspector_ui(ui, paint));
-                    });
-                },
+                |ctx| app.draw_workspace(ctx),
             )
         };
         let locate = |app: &mut App, label| {
@@ -126,12 +120,32 @@ mod tests {
             })
         };
         let reveal = |app: &mut App, label| {
-            (0..=28)
-                .find_map(|step| {
-                    offset.set(step as f32 * 34.);
-                    locate(app, label)
-                })
-                .expect("real scrolling inspector can reach the load control")
+            if let Some(pos) = locate(app, label) {
+                return pos;
+            }
+            for delta in [-100., 100.] {
+                for _ in 0..15 {
+                    draw(
+                        app,
+                        vec![
+                            egui::Event::PointerMoved(cursor),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0., delta),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    // Settle scrolling so the following click targets the drawn control.
+                    for _ in 0..3 {
+                        draw(app, vec![]);
+                    }
+                    if let Some(pos) = locate(app, label) {
+                        return pos;
+                    }
+                }
+            }
+            panic!("real compact inspector cannot reach {label} by scrolling");
         };
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
@@ -144,6 +158,10 @@ mod tests {
             draw(app, vec![button(pos, false)]);
         };
         assert_eq!(app.draft.cards[1].load_warning, None);
+        assert!(
+            locate(&mut app, ENABLE_LOAD).is_none(),
+            "the compact inspector must be scrolled first"
+        );
         let enable = reveal(&mut app, ENABLE_LOAD);
         click(&mut app, enable);
         assert_eq!(
@@ -176,6 +194,15 @@ mod tests {
         assert!(app.draft.cards[1].load_warning.unwrap().breathe);
         let enable = reveal(&mut app, ENABLE_LOAD);
         click(&mut app, enable);
+        assert_eq!(app.draft.cards[1].load_warning, None);
+
+        app.active = 0;
+        let enable = reveal(&mut app, ENABLE_LOAD);
+        click(&mut app, enable);
+        assert_eq!(
+            app.draft.cards[0].load_warning,
+            Some(LoadWarning::default())
+        );
         assert_eq!(app.draft.cards[1].load_warning, None);
     }
 
