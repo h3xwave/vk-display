@@ -2890,6 +2890,7 @@ name = "vk-core"
 version = "0.1.1"
 dependencies = [
  "cosmic-text",
+ "crc32fast",
  "epaint_default_fonts",
  "getrandom 0.3.4",
  "gif",
@@ -2898,6 +2899,7 @@ dependencies = [
  "memmap2",
  "resvg",
  "roxmltree 0.21.3",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tiny-skia 0.11.4",

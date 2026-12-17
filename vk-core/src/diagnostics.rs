@@ -2,13 +2,15 @@
 //!
 //! Capture once, preview the complete JSON, then save those same bytes only
 //! after the user chooses to export. Label `output_policy` as the requested
-//! output state, not physical screen feedback. This module reads no files,
-//! enumerates no devices, does no I/O and never serializes a complete IPC state.
+//! output state, not physical screen feedback. Capture and encoding read no
+//! files, enumerate no devices and never serialize a complete IPC state.
 use crate::{
     HEIGHT, WIDTH,
     ipc::{CheckLevel, State},
 };
 use serde::Serialize;
+
+mod bundle;
 
 const PUBLIC_STUDIO_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION_MAJOR"),
@@ -48,6 +50,12 @@ impl DiagnosticSnapshot {
     /// Format the whole export as plain JSON, suitable for in-app preview.
     pub fn to_pretty_json(&self) -> serde_json::Result<String> {
         serde_json::to_string_pretty(self)
+    }
+    /// Save this frozen snapshot and a static contents list as a bounded,
+    /// user-initiated local ZIP. Neither an existing file nor a linked
+    /// parent is used as an output location.
+    pub fn save_zip(&self, destination: &std::path::Path) -> std::io::Result<()> {
+        bundle::save(self, destination)
     }
 }
 

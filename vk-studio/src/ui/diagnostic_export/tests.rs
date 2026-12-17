@@ -169,7 +169,7 @@ fn actual_compact_menu_previews_frozen_bytes_and_saves_only_after_click() {
 #[test]
 fn offline_preview_closes_without_writing_even_with_a_path_entered() {
     let mut f = Fixture::new(vec2(700., 540.), false);
-    let destination = f.directory.join("cancelled.json");
+    let destination = f.directory.join("cancelled.zip");
     f.open_preview();
     let frozen = &f.app.diagnostic_preview.as_ref().unwrap().json;
     assert!(frozen.contains("\"daemon_connected\": false"));
@@ -304,4 +304,34 @@ fn parent_guard_does_not_follow_a_real_local_directory_link() {
         Ok(())
     );
     assert_eq!(fs::read_link(link).unwrap(), target);
+}
+
+#[test]
+fn actual_zip_button_saves_only_the_frozen_preview_and_refuses_replacement() {
+    let mut f = Fixture::new(vec2(467., 360.), true);
+    let destination = f.directory.join("synthetic.zip");
+    f.open_preview();
+    let frozen = f.app.diagnostic_preview.as_ref().unwrap().json.clone();
+    f.app.state.as_mut().unwrap().effective_fps = 61.;
+
+    f.choose_path(&destination);
+    assert!(!destination.exists());
+    f.click(|s| s == SAVE_ZIP);
+    let bytes = fs::read(&destination).unwrap();
+    assert_eq!(&bytes[..4], b"PK\x03\x04");
+    let length = u32::from_le_bytes(bytes[18..22].try_into().unwrap()) as usize;
+    let name_length = u16::from_le_bytes(bytes[26..28].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[30..30 + name_length], b"diagnostic.json");
+    assert_eq!(
+        &bytes[30 + name_length..30 + name_length + length],
+        frozen.as_bytes()
+    );
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-test"));
+
+    f.click(|s| s == SAVE_ZIP);
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    let rejected = f.frame(vec![]);
+    assert!(visible_text(&rejected, |s| s == SaveError::Exists.label()).is_some());
+    assert_eq!(f.directory.read_dir().unwrap().count(), 1);
+    assert!(f.jobs.try_iter().all(|job| matches!(job, Job::WakePreview)));
 }

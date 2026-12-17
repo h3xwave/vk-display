@@ -7,13 +7,20 @@ use std::{
 };
 use vk_core::{diagnostics::DiagnosticSnapshot, ipc::State};
 
-pub(super) const OPEN: &str = "预览脱敏 JSON";
-const TITLE: &str = "脱敏诊断 JSON";
+pub(super) const OPEN: &str = "预览脱敏诊断";
+const TITLE: &str = "脱敏诊断预览";
 const SAVE: &str = "保存 JSON";
+const SAVE_ZIP: &str = "保存诊断 ZIP";
 const CLOSE: &str = "关闭预览";
-const PATH_HINT: &str = "输入本机 .json 文件的完整路径";
+const PATH_HINT: &str = "输入本机 .json 或 .zip 文件的完整路径";
+
+enum Format {
+    Json,
+    Zip,
+}
 
 pub(super) struct Preview {
+    snapshot: DiagnosticSnapshot,
     json: String,
     destination: String,
     feedback: Option<Result<(), SaveError>>,
@@ -21,10 +28,10 @@ pub(super) struct Preview {
 
 impl Preview {
     pub(super) fn capture(online: bool, state: Option<&State>) -> Option<Self> {
-        let json = DiagnosticSnapshot::capture(online, state)
-            .to_pretty_json()
-            .ok()?;
+        let snapshot = DiagnosticSnapshot::capture(online, state);
+        let json = snapshot.to_pretty_json().ok()?;
         Some(Self {
+            snapshot,
             json,
             destination: String::new(),
             feedback: None,
@@ -40,11 +47,24 @@ impl Preview {
             .and_then(|_| file.sync_all())
             .map_err(|_| SaveError::Incomplete)
     }
+    fn save_zip(&self) -> Result<(), SaveError> {
+        self.snapshot
+            .save_zip(Path::new(self.destination.trim()))
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory => SaveError::LocalZip,
+                io::ErrorKind::AlreadyExists
+                | io::ErrorKind::NotFound
+                | io::ErrorKind::PermissionDenied => SaveError::open(error),
+                _ => SaveError::ZipUnavailable,
+            })
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum SaveError {
     LocalJson,
+    LocalZip,
+    ZipUnavailable,
     #[cfg(any(windows, test))]
     LinkedLocation,
     Exists,
@@ -67,6 +87,8 @@ impl SaveError {
     fn label(&self) -> &'static str {
         match self {
             Self::LocalJson => "请输入本机 .json 文件的完整路径，不能使用网络位置。",
+            Self::LocalZip => "请输入普通本机目录内 .zip 文件的完整路径，不能使用目录链接。",
+            Self::ZipUnavailable => "未能保存诊断 ZIP。请换到可写的本机目录或另选文件名。",
             #[cfg(any(windows, test))]
             Self::LinkedLocation => "保存位置经过目录链接，未保存。请选择实际的本机目录。",
             Self::Exists => "文件已存在，未覆盖。请换一个文件名。",
@@ -212,7 +234,8 @@ impl App {
                 if destination.changed() {
                     preview.feedback = None;
                 }
-                u.small("应用不上传；请选择本机目录。已有文件不会被覆盖。");
+                u.small("ZIP 只有上述 JSON 和内容清单，不含日志或转储。Windows 请选择本机固定盘。");
+                u.small("应用不上传；已有文件不会被覆盖。");
                 if let Some(result) = &preview.feedback {
                     match result {
                         Ok(()) => {
@@ -223,26 +246,33 @@ impl App {
                         }
                     }
                 }
-                let mut save = false;
+                let mut save = None;
                 u.horizontal_wrapped(|u| {
                     let close = u.button(CLOSE);
                     workspace::focus_ring(u, &close, paint, 7);
                     if close.clicked() {
                         u.close();
                     }
-                    let button = u.add_enabled(
-                        !preview.destination.trim().is_empty(),
-                        egui::Button::new(SAVE),
-                    );
-                    workspace::focus_ring(u, &button, paint, 7);
-                    save = button.clicked();
+                    for (label, format) in [(SAVE, Format::Json), (SAVE_ZIP, Format::Zip)] {
+                        let button = u.add_enabled(
+                            !preview.destination.trim().is_empty(),
+                            egui::Button::new(label),
+                        );
+                        workspace::focus_ring(u, &button, paint, 7);
+                        if button.clicked() {
+                            save = Some(format);
+                        }
+                    }
                 });
                 save
             });
         if response.should_close() {
             self.diagnostic_preview = None;
-        } else if response.inner {
-            preview.feedback = Some(preview.save());
+        } else if let Some(format) = response.inner {
+            preview.feedback = Some(match format {
+                Format::Json => preview.save(),
+                Format::Zip => preview.save_zip(),
+            });
             ctx.request_repaint();
         }
     }
