@@ -1,6 +1,7 @@
 #[cfg(windows)]
 use crate::desktop::is_fullscreen;
 use crate::{
+    event_log,
     live_banner::{LiveBanner, authorized_text},
     local_number,
     page_rotation::Rotation,
@@ -503,7 +504,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         Some(Endpoint::server(&p)?)
     };
     if opts.boot_profile {
-        log_event(profile_root, "protected boot profile started; IPC disabled");
+        event_log::record(profile_root, "protected boot profile started; IPC disabled");
     }
     let instance = random_id()?;
     let mut sink = Sink::new(opts.usb)?;
@@ -898,7 +899,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             (ws, cpu) = health_sampler.read(now);
             let device = sink.health.lock().unwrap().clone();
             if device.desc != last_device {
-                log_event(profile_root, &device.desc);
+                event_log::record(profile_root, &device.desc);
                 last_device = device.desc;
             }
             let sent = device.count.saturating_sub(health_last);
@@ -1690,7 +1691,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     } else {
         Ok(())
     };
-    log_event(profile_root, &format!("daemon stopped: {result:?}"));
+    event_log::record(profile_root, &format!("daemon stopped: {result:?}"));
     save
 }
 
@@ -2055,47 +2056,6 @@ fn checked_local_clock(
             clock: ((hour as u8, minute as u8, second as u8), date),
             millis,
         })
-}
-
-fn log_event(root: &std::path::Path, msg: &str) {
-    use std::io::Write;
-    let sec = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let day = sec / 86400;
-    let d = root.join("logs");
-    if std::fs::create_dir_all(&d).is_err() {
-        return;
-    }
-    if let Ok(entries) = std::fs::read_dir(&d) {
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let n = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("vk-"))
-                .and_then(|s| s.strip_suffix(".log"))
-                .and_then(|s| s.parse::<u64>().ok());
-            if n.is_some_and(|n| day.saturating_sub(n) > 7)
-                && e.file_type().is_ok_and(|t| t.is_file())
-            {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(d.join(format!("vk-{day}.log")))
-        && f.metadata().is_ok_and(|m| m.len() < 512 * 1024)
-    {
-        let msg = msg
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(350)
-            .collect::<String>();
-        let _ = writeln!(f, "{sec} {msg}");
-    }
 }
 
 #[cfg(test)]
