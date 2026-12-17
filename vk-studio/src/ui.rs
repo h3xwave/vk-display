@@ -61,6 +61,7 @@ use vk_core::{
     },
     monitor::{Tile, column_guides, fonts, tiles, wallpaper_thumbnail},
 };
+use vk_studio::daemon_supervision::StopReason;
 use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
 enum Job {
     DiagnosticContext(diagnostic_export::ContextRequest),
@@ -82,6 +83,7 @@ enum Output {
     Ack(Box<State>),
     DraftResult(Result<Box<State>, String>),
     SoftwareModeResult(Result<Box<State>, mode_selection::Fault>),
+    DemoExitObserved(mode_selection::lifecycle::Report),
     MediaResult {
         ticket: u64,
         result: Result<Box<State>, MediaControlError>,
@@ -269,6 +271,7 @@ struct App {
     ui_scale: u16,
     software_mode_dialog: Option<mode_selection::Dialog>,
     software_owned_instance: Option<String>,
+    demo_observation: Option<mode_selection::lifecycle::Panel>,
     appearance: Appearance,
     accent: usize,
     search: String,
@@ -355,6 +358,7 @@ impl App {
             ui_scale: runtime::ui_scale(preferences.ui_scale),
             software_mode_dialog: None,
             software_owned_instance: None,
+            demo_observation: None,
             appearance: match preferences.appearance.as_deref() {
                 Some("light") => Appearance::Light,
                 Some("system") => Appearance::System,
@@ -416,7 +420,18 @@ impl App {
             lhm_gpu_entry: None,
         }
     }
+    fn stop_demo_observation(&mut self, reason: StopReason) {
+        if let Some(observation) = self.demo_observation.take() {
+            observation.stop(reason);
+        }
+    }
     fn send(&mut self, r: Request) -> bool {
+        if matches!(
+            r,
+            Request::Quit | Request::QuitMock { .. } | Request::QuitMockAt { .. }
+        ) {
+            self.stop_demo_observation(StopReason::UserQuit);
+        }
         if self.tx.try_send(Job::Request(r)).is_ok() {
             true
         } else {
@@ -481,6 +496,11 @@ impl App {
                 }
                 Output::DraftResult(result) => self.apply_draft_result(result),
                 Output::SoftwareModeResult(result) => self.finish_software_mode(result),
+                Output::DemoExitObserved(report) => {
+                    if let Some(observation) = self.demo_observation.as_mut() {
+                        observation.complete(report);
+                    }
+                }
                 Output::MediaResult { ticket, result } => {
                     if self
                         .media_flight
@@ -1738,6 +1758,9 @@ impl App {
         }
     }
     fn draw_workspace(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.stop_demo_observation(StopReason::StudioExit);
+        }
         if matches!(self.close, close::Close::Discard) {
             return;
         }
@@ -2470,6 +2493,9 @@ fn worker(
         }
     };
     loop {
+        if let Some(report) = software_child.poll_observation(&path) {
+            notify(Output::DemoExitObserved(report));
+        }
         let shown = demand.load(Ordering::Relaxed) == PREVIEW_CANVAS;
         let deadline = if connected && shown {
             status_at.min(frame_at)

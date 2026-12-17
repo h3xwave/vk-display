@@ -418,12 +418,22 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
+fn ordinary_child(cmd: &mut Command) -> &mut Command {
+    cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
+        .env_remove(vk_core::managed_exit::OPT_IN_ENV);
+    if env::var_os(vk_core::managed_exit::OPT_IN_ENV).is_some_and(|value| value == "1") {
+        // Keep the private lifecycle writer out of programs opened from the tray.
+        cmd.stdout(Stdio::null());
+    }
+    cmd
+}
+
 fn open(d: &mut Local, id: usize) {
     match id {
         ID_OPEN | ID_MONITOR => {
             if let Ok(exe) = env::current_exe() {
                 let mut cmd = Command::new(exe.with_file_name("vk-studio.exe"));
-                cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
+                ordinary_child(&mut cmd)
                     .arg("--config")
                     .arg(&d.cfg)
                     .creation_flags(CREATE_NO_WINDOW);
@@ -437,8 +447,7 @@ fn open(d: &mut Local, id: usize) {
             if let Ok(root) = win_root()
                 && let Some(dir) = d.cfg.parent()
             {
-                let _ = Command::new(root.join("explorer.exe"))
-                    .env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
+                let _ = ordinary_child(&mut Command::new(root.join("explorer.exe")))
                     .arg(dir)
                     .spawn();
             }
@@ -689,7 +698,7 @@ impl crate::startup::Scheduler for LoginTask {
                 .join("System32")
                 .join("schtasks.exe"),
         );
-        cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
+        ordinary_child(&mut cmd)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

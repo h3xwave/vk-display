@@ -11,6 +11,7 @@ pub mod live_banner;
 pub mod local_file;
 pub mod local_json;
 pub mod local_number;
+pub mod managed_exit;
 pub mod monitor;
 pub mod page_rotation;
 pub mod panel;

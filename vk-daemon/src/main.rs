@@ -4,6 +4,7 @@ mod event_log;
 mod live_banner;
 mod local_json;
 mod local_number;
+mod managed_exit;
 mod output_color;
 mod output_spectrum;
 mod page_rotation;
@@ -61,7 +62,13 @@ fn main() -> ExitCode {
     }
     if let Err(e) = run() {
         eprintln!("vk-daemon: {e}");
-        ExitCode::FAILURE
+        if e.downcast_ref::<managed_exit::ObservedPanic>()
+            .is_some_and(|panic| panic.reported())
+        {
+            ExitCode::from(vk_core::managed_exit::PANIC_CODE)
+        } else {
+            ExitCode::FAILURE
+        }
     } else {
         ExitCode::SUCCESS
     }
@@ -83,7 +90,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     _ => return Err("unknown serve option".into()),
                 }
             }
-            service::run(options)?;
+            managed_exit::run(options)?;
         }
         Some("ctl") => {
             use vk_core::ipc::{Endpoint, Request};

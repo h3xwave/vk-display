@@ -469,7 +469,10 @@ impl FrameCadence {
     }
 }
 
-pub fn run(mut opts: Options) -> io::Result<()> {
+pub fn run(
+    mut opts: Options,
+    exit_report: Option<crate::managed_exit::StopWitness>,
+) -> io::Result<()> {
     if opts.usb && opts.demo {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -522,7 +525,12 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut sink = Sink::new(opts.usb)?;
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
-    ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
+    let exit_signal = exit_report.clone();
+    ctrlc::set_handler(move || {
+        crate::managed_exit::disarm(exit_signal.as_ref());
+        flag.store(true, Ordering::Relaxed);
+    })
+    .map_err(io::Error::other)?;
     #[cfg(windows)]
     let desktop = crate::desktop::start(
         opts.tray,
@@ -671,11 +679,15 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     sleep_edge |= suspended && !sleeping && sleep_enabled(&cfg);
                     sleeping = suspended;
                 }
-                Event::Quit => match version.request_quit(&cfg, &p, &quit) {
-                    Ok(()) => break,
-                    Err(_) => desktop.quit_save_failed(),
-                },
+                Event::Quit => {
+                    crate::managed_exit::disarm(exit_report.as_ref());
+                    match version.request_quit(&cfg, &p, &quit) {
+                        Ok(()) => break,
+                        Err(_) => desktop.quit_save_failed(),
+                    }
+                }
                 Event::SessionEnd(ack) => {
+                    crate::managed_exit::disarm(exit_report.as_ref());
                     session_ack = Some(ack);
                     quit.store(true, Ordering::Relaxed);
                     break;
@@ -1565,6 +1577,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     response = Response::err("已保存的模拟后台或配置已变化，未切换模式");
                 }
                 Request::Quit | Request::QuitMock { .. } | Request::QuitMockAt { .. } => {
+                    crate::managed_exit::disarm(exit_report.as_ref());
                     if let Err(e) = version.request_quit(&cfg, &p, &quit) {
                         response = Response::err(format!("退出前保存失败，后台仍在运行：{e}"));
                     }

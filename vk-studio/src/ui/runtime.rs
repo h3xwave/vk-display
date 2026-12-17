@@ -68,6 +68,7 @@ impl App {
         });
         let mut show_modes = false;
         let mut show_restart = false;
+        let mut stop_observation = false;
         u.menu_button(label, |u| {
             u.label(format!("Studio {local} · 后台 {remote}"));
             if mismatch {
@@ -132,9 +133,16 @@ impl App {
                 show_modes = true;
                 u.close();
             }
+            if let Some(observation) = self.demo_observation.as_ref() {
+                u.separator();
+                stop_observation = observation.show(u);
+            }
         })
         .response
         .on_hover_text(format!("Studio {local} · 后台 {remote}"));
+        if stop_observation {
+            self.stop_demo_observation(StopReason::Maintenance);
+        }
         if show_restart {
             self.open_software_restart();
         } else if show_modes {
@@ -306,10 +314,15 @@ pub(super) fn launch_managed_mock_at(
     path: &std::path::Path,
     demo: bool,
     instance: &str,
+    observe: bool,
 ) -> std::io::Result<std::process::Child> {
-    mock_command(&neighboring_daemon()?, path, demo)
-        .env(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV, instance)
-        .spawn()
+    let mut cmd = mock_command(&neighboring_daemon()?, path, demo);
+    cmd.env(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV, instance);
+    if super::mode_selection::lifecycle::SUPPORTED && demo && observe {
+        cmd.env(vk_core::managed_exit::OPT_IN_ENV, "1")
+            .stdout(std::process::Stdio::piped());
+    }
+    cmd.spawn()
 }
 
 fn mock_command(
@@ -320,7 +333,8 @@ fn mock_command(
     let mut cmd = std::process::Command::new(daemon);
     cmd.arg("serve").arg("--config").arg(path);
     // A window launched by an already managed daemon must not reuse its marker.
-    cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV);
+    cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
+        .env_remove(vk_core::managed_exit::OPT_IN_ENV);
     if demo {
         cmd.arg("--demo");
     }

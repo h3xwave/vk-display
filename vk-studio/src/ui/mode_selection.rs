@@ -11,6 +11,9 @@ use vk_core::{
     config::Config,
     ipc::{CheckLevel, Endpoint, Request, State},
 };
+use vk_studio::daemon_supervision::StopReason;
+
+pub(super) mod lifecycle;
 
 const LOCAL: &str = "确认用本机数据预览";
 const DEMO: &str = "确认用样例数据演练";
@@ -74,6 +77,7 @@ enum Origin {
 pub(super) struct Plan {
     source: Origin,
     mode: Mode,
+    watch: Option<lifecycle::Lease>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,12 +128,54 @@ struct Owned {
     profile: PathBuf,
     instance: String,
     child: Child,
+    observation: Option<lifecycle::Observation>,
 }
 
 #[derive(Default)]
 pub(super) struct ManagedChild(Option<Owned>);
 
 impl ManagedChild {
+    fn finish_observation(
+        &mut self,
+        profile: &Path,
+        launch_instance: &str,
+        watch: lifecycle::Lease,
+        status: Option<&State>,
+    ) {
+        let Some(owned) = self.0.as_mut().filter(|p| p.instance == launch_instance) else {
+            watch.stop(StopReason::UnownedOrUnknownBackend);
+            return;
+        };
+        // Only the pipe from this specific launch is ours to enrol or drop.
+        // run() first proves the newly spawned child and managed instance.
+        if owned.profile == profile
+            && owned.child.stdout.is_some()
+            && status.is_some_and(|s| s.mock && s.demo && s.instance == launch_instance)
+        {
+            owned.observation = lifecycle::Observation::new(watch.clone());
+        }
+        if owned.observation.is_none() {
+            watch.stop(StopReason::UnownedOrUnknownBackend);
+            // Drop only our own read end, retaining the ordinary child
+            // handle and never signalling or waiting for the process here.
+            drop(owned.child.stdout.take());
+        }
+    }
+
+    pub(super) fn poll_observation(&mut self, profile: &Path) -> Option<lifecycle::Report> {
+        let owned = self.0.as_mut()?;
+        let (report, done) = owned.observation.as_mut()?.poll(
+            &mut owned.child,
+            &owned.instance,
+            owned.profile == profile,
+        );
+        if done {
+            owned.observation = None;
+            drop(owned.child.stdout.take());
+        }
+        report
+    }
+
     fn ownership(&mut self, profile: &Path, instance: &str) -> ChildState {
         let Some(process) = &mut self.0 else {
             return ChildState::Unknown;
@@ -156,6 +202,8 @@ trait Handoff {
 struct LocalHandoff<'a> {
     profile: &'a Path,
     child: &'a mut ManagedChild,
+    watch: Option<&'a lifecycle::Lease>,
+    watched_spawn: Option<String>,
 }
 impl Handoff for LocalHandoff<'_> {
     fn state(&mut self) -> Result<Option<Box<State>>, Fault> {
@@ -204,13 +252,17 @@ impl Handoff for LocalHandoff<'_> {
         }
         // Bind ownership from our own spawn, never from the first IPC reply.
         let instance = vk_core::config::random_id().map_err(|_| Fault::SpawnFailed)?;
-        let child = runtime::launch_managed_mock_at(self.profile, mode.demo(), &instance)
+        let monitor =
+            lifecycle::SUPPORTED && mode.demo() && self.watch.is_some_and(lifecycle::Lease::active);
+        let child = runtime::launch_managed_mock_at(self.profile, mode.demo(), &instance, monitor)
             .map_err(|_| Fault::SpawnFailed)?;
         self.child.0 = Some(Owned {
             profile: self.profile.to_owned(),
             instance: instance.clone(),
             child,
+            observation: None,
         });
+        self.watched_spawn = monitor.then(|| instance.clone());
         Ok(instance)
     }
     fn wait(&mut self) {
@@ -288,17 +340,33 @@ pub(super) fn transition(
     plan: Plan,
     child: &mut ManagedChild,
 ) -> Result<Box<State>, Fault> {
-    run(
-        plan,
-        &mut LocalHandoff {
+    let watch = plan
+        .watch
+        .as_ref()
+        .filter(|_| lifecycle::SUPPORTED && plan.mode == Mode::Demo)
+        .cloned();
+    let (result, launched) = {
+        let mut io = LocalHandoff {
             profile: path,
             child,
-        },
-    )
+            watch: watch.as_ref(),
+            watched_spawn: None,
+        };
+        let result = run(plan, &mut io);
+        (result, io.watched_spawn)
+    };
+    if let Some(watch) = watch {
+        if let Some(instance) = launched {
+            child.finish_observation(path, &instance, watch, result.as_deref().ok());
+        } else {
+            watch.stop(StopReason::UnownedOrUnknownBackend);
+        }
+    }
+    result
 }
 
-pub(super) struct Dialog(Page, Intent);
-#[derive(Clone, Copy)]
+pub(super) struct Dialog(Page, Intent, bool);
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Intent {
     Select,
     Restart,
@@ -357,8 +425,11 @@ impl App {
 
     pub(super) fn open_software_mode(&mut self) {
         if self.software_mode_dialog.is_none() {
-            self.software_mode_dialog =
-                Some(Dialog(Page::Choose(self.software_origin()), Intent::Select));
+            self.software_mode_dialog = Some(Dialog(
+                Page::Choose(self.software_origin()),
+                Intent::Select,
+                false,
+            ));
         }
     }
 
@@ -366,13 +437,16 @@ impl App {
         if self.software_mode_dialog.is_none()
             && let source @ Origin::Mock(_) = self.software_origin()
         {
-            self.software_mode_dialog = Some(Dialog(Page::Choose(source), Intent::Restart));
+            self.software_mode_dialog = Some(Dialog(Page::Choose(source), Intent::Restart, false));
         }
     }
 
     pub(super) fn finish_software_mode(&mut self, result: Result<Box<State>, Fault>) {
-        if let Some(Dialog(Page::Waiting(mode), intent)) = self.software_mode_dialog.as_ref() {
+        if let Some(Dialog(Page::Waiting(mode), intent, _)) = self.software_mode_dialog.as_ref() {
             let (selected, intent) = (*mode, *intent);
+            if let Some(watch) = self.demo_observation.as_mut() {
+                watch.started(result.is_ok());
+            }
             let page = match result {
                 Ok(state) => {
                     self.software_owned_instance = Some(state.instance.clone());
@@ -381,7 +455,7 @@ impl App {
                 }
                 Err(fault) => Page::Failed(fault),
             };
-            self.software_mode_dialog = Some(Dialog(page, intent));
+            self.software_mode_dialog = Some(Dialog(page, intent, false));
         }
     }
 
@@ -451,6 +525,14 @@ impl App {
                             if !ready {
                                 ui.label("后台或已保存配置未确认，暂不能切换。请等待保存或重新打开选项。");
                             }
+                            if lifecycle::SUPPORTED
+                                && !matches!(source, Origin::Mock(s) if s.mode == Mode::Demo)
+                            {
+                                ui.add_enabled(
+                                    ready,
+                                    egui::Checkbox::new(&mut dialog.2, lifecycle::OPT_IN),
+                                );
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 for (mode, text) in [(Mode::Local, LOCAL), (Mode::Demo, DEMO)] {
                                     let already = matches!(source, Origin::Mock(s) if s.mode == mode);
@@ -492,17 +574,32 @@ impl App {
             });
         match action {
             Action::Choose(mode) => {
+                if ctx.input(|input| input.viewport().close_requested())
+                    || !matches!(self.close, super::close::Close::Open)
+                {
+                    return;
+                }
                 if let Page::Choose(source) = dialog.0 {
                     if !self.mode_ready(&source) {
                         dialog.0 = Page::Failed(Fault::Changed);
-                    } else if self
-                        .tx
-                        .try_send(Job::SwitchSoftwareMode(Plan { source, mode }))
-                        .is_ok()
-                    {
-                        dialog.0 = Page::Waiting(mode);
                     } else {
-                        dialog.0 = Page::Failed(Fault::QueueBusy);
+                        self.stop_demo_observation(StopReason::UserQuit);
+                        let watch = (lifecycle::SUPPORTED
+                            && mode == Mode::Demo
+                            && dialog.1 == Intent::Select
+                            && dialog.2)
+                            .then(lifecycle::Lease::default);
+                        let plan = Plan {
+                            source,
+                            mode,
+                            watch: watch.clone(),
+                        };
+                        if self.tx.try_send(Job::SwitchSoftwareMode(plan)).is_ok() {
+                            self.demo_observation = watch.map(lifecycle::Panel::new);
+                            dialog.0 = Page::Waiting(mode);
+                        } else {
+                            dialog.0 = Page::Failed(Fault::QueueBusy);
+                        }
                     }
                 }
             }
@@ -512,7 +609,9 @@ impl App {
                 self.safe_canvas.open(ctx);
                 return;
             }
-            Action::Reopen => dialog = Dialog(Page::Choose(self.software_origin()), Intent::Select),
+            Action::Reopen => {
+                dialog = Dialog(Page::Choose(self.software_origin()), Intent::Select, false);
+            }
             Action::None if !matches!(dialog.0, Page::Waiting(_)) && modal.should_close() => return,
             Action::None => {}
         }

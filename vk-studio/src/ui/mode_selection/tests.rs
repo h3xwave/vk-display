@@ -95,7 +95,11 @@ fn current(s: &State) -> Origin {
     })
 }
 fn plan(source: Origin, mode: Mode) -> Plan {
-    Plan { source, mode }
+    Plan {
+        source,
+        mode,
+        watch: None,
+    }
 }
 
 #[test]
@@ -384,6 +388,115 @@ fn real_offline_entry_cancel_explicit_demo_and_offline_fallback() {
 }
 
 #[test]
+fn only_an_explicit_demo_choice_enables_observation_and_maintenance_stops_it() {
+    for (select, opt_in) in [(DEMO, false), (LOCAL, true), (DEMO, true)] {
+        let mut ui = Studio::new();
+        ui.click("选择软件预览或样例演练…");
+        assert_eq!(
+            Studio::find(&ui.draw(vec![]), lifecycle::OPT_IN).is_some(),
+            lifecycle::SUPPORTED
+        );
+        if opt_in && lifecycle::SUPPORTED {
+            ui.click(lifecycle::OPT_IN);
+            assert!(ui.next_job().is_none());
+        }
+        ui.click(select);
+        let Some(Job::SwitchSoftwareMode(plan)) = ui.next_job() else {
+            panic!("must use the existing managed transition");
+        };
+        let Some(lease) = plan.watch else {
+            assert!(select != DEMO || !opt_in || !lifecycle::SUPPORTED);
+            assert!(ui.app.demo_observation.is_none());
+            continue;
+        };
+        assert_eq!(plan.mode, Mode::Demo);
+        // Stand in for admission at the worker's actual owned-child boundary.
+        let _observer = lifecycle::Observation::new(lease.clone()).unwrap();
+        let mut s = known("new", true);
+        s.daemon_version = Some(vk_core::VERSION.into());
+        ui.backend
+            .try_send(Output::SoftwareModeResult(Ok(Box::new(s))))
+            .ok()
+            .unwrap();
+        ui.draw(vec![]);
+        ui.click("关闭");
+        ui.click_match(|s| s == "版本 / 诊断" || s.starts_with("Studio "));
+        assert!(
+            Studio::find(
+                &ui.draw(vec![]),
+                "正在监测本 Studio 本次启动的样例后台；不会自动重启。"
+            )
+            .is_some()
+        );
+        ui.click("停止监测（维护前也可使用）");
+        assert!(!lease.active());
+        assert!(ui.app.demo_observation.is_none());
+        assert!(ui.next_job().is_none());
+    }
+}
+
+#[test]
+fn same_frame_native_close_cannot_launch_an_observed_demo() {
+    let mut ui = Studio::new();
+    ui.click("选择软件预览或样例演练…");
+    if lifecycle::SUPPORTED {
+        ui.click(lifecycle::OPT_IN);
+    }
+    let button = Studio::find(&ui.draw(vec![]), DEMO).unwrap();
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: button,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    ui.draw(vec![egui::Event::PointerMoved(button), pointer(true)]);
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900., 700.),
+        )),
+        focused: true,
+        events: vec![pointer(false)],
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let _ = ui.ctx.run(input, |ctx| ui.app.draw_workspace(ctx));
+    assert!(ui.app.demo_observation.is_none());
+    assert!(ui.next_job().is_none());
+}
+
+#[test]
+fn a_native_close_request_or_manual_quit_revokes_the_watch_without_a_new_launch() {
+    for window_close in [false, true] {
+        let mut ui = Studio::new();
+        let lease = lifecycle::Lease::default();
+        ui.app.demo_observation = Some(lifecycle::Panel::new(lease.clone()));
+        if window_close {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+            let _ = ui.ctx.run(input, |ctx| ui.app.draw_workspace(ctx));
+            assert!(ui.next_job().is_none());
+        } else {
+            assert!(ui.app.send(Request::Quit));
+            assert!(matches!(ui.next_job(), Some(Job::Request(Request::Quit))));
+        }
+        assert!(!lease.active());
+        assert!(ui.app.demo_observation.is_none());
+        assert!(ui.next_job().is_none());
+    }
+}
+
+#[test]
 fn modal_does_not_retarget_after_configuration_changes_or_offer_a_real_switch() {
     let mut ui = Studio::new();
     let mut s = known("pending", false);
@@ -396,7 +509,7 @@ fn modal_does_not_retarget_after_configuration_changes_or_offer_a_real_switch() 
     assert!(ui.next_job().is_none());
     assert!(matches!(
         ui.app.software_mode_dialog,
-        Some(Dialog(Page::Choose(_), Intent::Select))
+        Some(Dialog(Page::Choose(_), Intent::Select, _))
     ));
     ui.click(CANCEL);
     s.mock = false;
@@ -484,7 +597,7 @@ fn version_menu_restart_can_cancel_then_restarts_the_same_mode_and_keeps_the_new
     ui.click(RESTART_ENTRY);
     assert!(matches!(
         &ui.app.software_mode_dialog,
-        Some(Dialog(Page::Choose(Origin::Mock(from)), Intent::Restart))
+        Some(Dialog(Page::Choose(Origin::Mock(from)), Intent::Restart, _))
             if from.instance == "new"
     ));
     assert!(ui.next_job().is_none());
@@ -532,7 +645,7 @@ fn version_menu_restart_cannot_confirm_with_unsaved_or_different_current_state()
         ui.click(RESTART);
         assert!(matches!(
             ui.app.software_mode_dialog,
-            Some(Dialog(Page::Choose(_), Intent::Restart))
+            Some(Dialog(Page::Choose(_), Intent::Restart, _))
         ));
         assert!(ui.next_job().is_none());
         ui.click(CANCEL);
@@ -682,6 +795,7 @@ fn live_os_child_handle_is_not_a_witness_for_another_profile_or_instance() {
         profile: profile.clone(),
         instance: "launch-issued".into(),
         child,
+        observation: None,
     }));
     assert!(managed.ownership(&profile, "launch-issued") == ChildState::Running);
     assert!(
@@ -693,4 +807,86 @@ fn live_os_child_handle_is_not_a_witness_for_another_profile_or_instance() {
     drop(lifetime);
     assert!(managed.0.as_mut().unwrap().child.wait().unwrap().success());
     assert!(managed.ownership(&profile, "launch-issued") == ChildState::Exited);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn owned_watch_rejection_releases_only_its_pipe_and_does_not_stop_the_child() {
+    use std::process::{Command, Stdio};
+    for failure in [
+        "startup_failed",
+        "cancelled",
+        "profile",
+        "wrong_status",
+        "not_demo",
+        "ok",
+    ] {
+        #[cfg(target_os = "linux")]
+        let mut cmd = {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "read -r line || :; exit 0"]);
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/q", "/c", "set /p hold= >NUL & exit /b 0"]);
+            cmd
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let lifetime = child.stdin.take().unwrap();
+        let mut managed = ManagedChild(Some(Owned {
+            profile: PathBuf::from("selected.toml"),
+            instance: "same-launch".into(),
+            child,
+            observation: None,
+        }));
+        let lease = lifecycle::Lease::default();
+        if failure == "cancelled" {
+            lease.stop(StopReason::OptedOut);
+        }
+        let profile = if failure == "profile" {
+            "other.toml"
+        } else {
+            "selected.toml"
+        };
+        let status = known(
+            if failure == "wrong_status" {
+                "other-instance"
+            } else {
+                "same-launch"
+            },
+            failure != "not_demo",
+        );
+        managed.finish_observation(
+            Path::new(profile),
+            "same-launch",
+            lease.clone(),
+            (failure != "startup_failed").then_some(&status),
+        );
+        let admitted = failure == "ok";
+        let owned = managed.0.as_mut().unwrap();
+        assert_eq!(owned.observation.is_some(), admitted, "{failure}");
+        assert_eq!(owned.child.stdout.is_some(), admitted, "{failure}");
+        assert_eq!(lease.active(), admitted, "{failure}");
+        assert!(
+            owned.child.try_wait().unwrap().is_none(),
+            "only drop the observation pipe"
+        );
+        if admitted {
+            // A late failure for an unrelated launch must not close this
+            // already admitted child's pipe or remove its observation.
+            let other = lifecycle::Lease::default();
+            managed.finish_observation(Path::new(profile), "another-launch", other.clone(), None);
+            assert!(!other.active());
+            assert!(managed.0.as_ref().unwrap().child.stdout.is_some());
+        }
+        drop(lifetime);
+        assert!(managed.0.as_mut().unwrap().child.wait().unwrap().success());
+    }
 }
