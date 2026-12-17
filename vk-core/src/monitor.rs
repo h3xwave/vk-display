@@ -425,7 +425,8 @@ fn ratio(a: Option<u64>, b: Option<u64>) -> Option<u8> {
         .filter(|(_, b)| *b != 0)
         .map(|(a, b)| ((a as f64 / b as f64 * 100.).round().clamp(0., 100.)) as u8)
 }
-fn rate(x: Option<u64>) -> String {
+/// Formats a sampled bytes-per-second rate in the live network card's units.
+pub fn network_rate_label(x: Option<u64>) -> String {
     x.map_or_else(
         || "--".into(),
         |n| {
@@ -474,8 +475,8 @@ fn value(m: Metric, r: &Reading) -> (String, String, Option<u8>) {
             ratio(r.ram_used, r.ram_total),
         ),
         Metric::Network => (
-            format!("↓ {}", rate(r.down)),
-            format!("↑ {}", rate(r.up)),
+            format!("↓ {}", network_rate_label(r.down)),
+            format!("↑ {}", network_rate_label(r.up)),
             None,
         ),
         Metric::Disk => disk_value(None, r),
