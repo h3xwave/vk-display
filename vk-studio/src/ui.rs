@@ -68,7 +68,6 @@ enum Job {
     DraftUpdate(Request),
     Media { ticket: u64, request: Request },
     WakePreview,
-    RestartMock { instance: String, demo: bool },
     SwitchSoftwareMode(mode_selection::Plan),
 }
 enum Output {
@@ -268,7 +267,6 @@ struct App {
     output_mode: Arc<AtomicBool>,
     preview_demand: Arc<AtomicU8>,
     ui_scale: u16,
-    confirm_restart: Option<(String, bool)>,
     software_mode_dialog: Option<mode_selection::Dialog>,
     software_owned_instance: Option<String>,
     appearance: Appearance,
@@ -355,7 +353,6 @@ impl App {
             output_mode: Arc::new(AtomicBool::new(false)),
             preview_demand: Arc::new(AtomicU8::new(PREVIEW_CANVAS)),
             ui_scale: runtime::ui_scale(preferences.ui_scale),
-            confirm_restart: None,
             software_mode_dialog: None,
             software_owned_instance: None,
             appearance: match preferences.appearance.as_deref() {
@@ -2242,7 +2239,6 @@ impl App {
                     });
                 });
         }
-        self.restart_dialog(ctx);
         self.show_diagnostic_preview(ctx, paint);
         self.connection_guide.show(
             ctx,
@@ -2517,10 +2513,7 @@ fn worker(
                 }
                 if connected
                     || draft_update
-                    || matches!(
-                        job,
-                        Some(Job::Request(_) | Job::Media { .. } | Job::RestartMock { .. })
-                    )
+                    || matches!(job, Some(Job::Request(_) | Job::Media { .. }))
                 {
                     notify(Output::Offline);
                 }
@@ -2604,18 +2597,6 @@ fn worker(
             }
             Some(Job::WakePreview) => {
                 frame_at = Instant::now();
-            }
-            Some(Job::RestartMock { instance, demo }) => {
-                match restart_mock(&ep, &path, instance, demo) {
-                    Ok(()) => {
-                        notify(Output::Offline);
-                        connected = false;
-                        map = None;
-                        seq = 0;
-                    }
-                    Err(e) => notify(Output::Bad(e)),
-                }
-                status_at = Instant::now();
             }
             Some(Job::SwitchSoftwareMode(_)) => unreachable!("handled before opening an endpoint"),
             None => {}
@@ -2705,43 +2686,6 @@ fn worker(
             frames.discard();
         }
     }
-}
-
-fn restart_mock(
-    ep: &Endpoint,
-    path: &std::path::Path,
-    instance: String,
-    demo: bool,
-) -> Result<(), String> {
-    let response = ep
-        .send(Request::QuitMock {
-            instance: instance.clone(),
-        })
-        .map_err(|_| "未确认模拟后台已退出，未启动新后台。".to_owned())?;
-    if !response.ok {
-        return Err(response
-            .error
-            .unwrap_or_else(|| "后台没有接受模拟重启。".to_owned()));
-    }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        match ep.send(Request::State) {
-            Err(_) => {
-                return runtime::launch_mock_at(path, demo)
-                    .map_err(|e| format!("模拟后台退出后无法启动：{e}"));
-            }
-            Ok(response)
-                if response
-                    .state
-                    .as_ref()
-                    .is_some_and(|s| s.instance != instance) =>
-            {
-                return Err("已有另一个后台启动，未启动重复进程。".into());
-            }
-            _ => thread::sleep(Duration::from_millis(50)),
-        }
-    }
-    Err("旧模拟后台未及时退出，未启动重复进程。".into())
 }
 
 #[cfg(test)]

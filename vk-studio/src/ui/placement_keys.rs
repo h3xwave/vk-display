@@ -14,7 +14,7 @@ impl App {
             && self.state.is_some()
             && !self.draft_conflicted()
             && self.draft_error.is_none()
-            && self.confirm_restart.is_none()
+            && self.software_mode_dialog.is_none()
             && !self.theme_preview.is_open()
             && self.diagnostic_preview.is_none()
             && !egui::Popup::is_any_open(ctx)

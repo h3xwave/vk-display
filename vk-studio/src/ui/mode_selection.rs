@@ -16,6 +16,10 @@ const LOCAL: &str = "确认用本机数据预览";
 const DEMO: &str = "确认用样例数据演练";
 const FALLBACK: &str = "打开离线安全画布";
 const CANCEL: &str = "取消";
+const RESTART: &str = "确认重启";
+pub(super) const RESTART_ENTRY: &str = "重启模拟后台…";
+pub(super) const UNOWNED_RESTART: &str =
+    "只可重启本 Studio 启动并验证的后台。其他后台请用原入口正常退出，或选择离线安全画布。";
 const WAIT_TRIES: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,7 +297,12 @@ pub(super) fn transition(
     )
 }
 
-pub(super) struct Dialog(Page);
+pub(super) struct Dialog(Page, Intent);
+#[derive(Clone, Copy)]
+enum Intent {
+    Select,
+    Restart,
+}
 enum Page {
     Choose(Origin),
     Waiting(Mode),
@@ -347,22 +356,32 @@ impl App {
     }
 
     pub(super) fn open_software_mode(&mut self) {
-        if self.software_mode_dialog.is_none() && self.confirm_restart.is_none() {
-            self.software_mode_dialog = Some(Dialog(Page::Choose(self.software_origin())));
+        if self.software_mode_dialog.is_none() {
+            self.software_mode_dialog =
+                Some(Dialog(Page::Choose(self.software_origin()), Intent::Select));
+        }
+    }
+
+    pub(super) fn open_software_restart(&mut self) {
+        if self.software_mode_dialog.is_none()
+            && let source @ Origin::Mock(_) = self.software_origin()
+        {
+            self.software_mode_dialog = Some(Dialog(Page::Choose(source), Intent::Restart));
         }
     }
 
     pub(super) fn finish_software_mode(&mut self, result: Result<Box<State>, Fault>) {
-        if let Some(Dialog(Page::Waiting(mode))) = self.software_mode_dialog.as_ref() {
-            let selected = *mode;
-            self.software_mode_dialog = Some(Dialog(match result {
+        if let Some(Dialog(Page::Waiting(mode), intent)) = self.software_mode_dialog.as_ref() {
+            let (selected, intent) = (*mode, *intent);
+            let page = match result {
                 Ok(state) => {
                     self.software_owned_instance = Some(state.instance.clone());
                     self.apply_status(*state);
                     Page::Done(selected)
                 }
                 Err(fault) => Page::Failed(fault),
-            }));
+            };
+            self.software_mode_dialog = Some(Dialog(page, intent));
         }
     }
 
@@ -375,11 +394,31 @@ impl App {
             .frame(paint.group(13))
             .show(ctx, |ui| {
                 ui.set_max_width((ctx.screen_rect().width() - 44.).clamp(1., 450.));
-                ui.heading("软件预览与样例演练");
+                ui.heading(match dialog.1 {
+                    Intent::Select => "软件预览与样例演练",
+                    Intent::Restart => "重启模拟后台",
+                });
                 ui.small("不会启动实体 USB，不更改驱动。离线安全画布也不会打断运行中的后台。");
                 ui.separator();
-                match &dialog.0 {
-                    Page::Choose(source) => {
+                match (&dialog.0, dialog.1) {
+                    (Page::Choose(source), Intent::Restart) => {
+                        if let Origin::Mock(expected) = source {
+                            let ready = self.mode_ready(source);
+                            ui.label(format!(
+                                "当前模式：{}。只退出本 Studio 已验证、配置已保存的后台，再以相同模式启动。",
+                                expected.mode.name()
+                            ));
+                            if !ready {
+                                ui.label("后台或已保存配置未确认。请等待保存，或取消后重新打开本选项。");
+                            }
+                            if ui.add_enabled(ready, egui::Button::new(RESTART)).clicked() {
+                                action = Action::Choose(expected.mode);
+                            }
+                        } else {
+                            ui.label(UNOWNED_RESTART);
+                        }
+                    }
+                    (Page::Choose(source), Intent::Select) => {
                         let ready = self.mode_ready(source);
                         match source {
                             Origin::Offline => {
@@ -422,13 +461,17 @@ impl App {
                             });
                         }
                     }
-                    Page::Waiting(mode) => {
+                    (Page::Waiting(mode), _) => {
                         ui.label(format!("正在等待后台确认「{}」…", mode.name()));
                     }
-                    Page::Done(mode) => {
-                        ui.label(format!("已确认后台处于「{}」。", mode.name()));
+                    (Page::Done(mode), intent) => {
+                        let done = match intent {
+                            Intent::Select => "已确认后台处于",
+                            Intent::Restart => "已重启并确认后台处于",
+                        };
+                        ui.label(format!("{done}「{}」。", mode.name()));
                     }
-                    Page::Failed(fault) => {
+                    (Page::Failed(fault), _) => {
                         ui.label(fault.message());
                         if ui.button("重新查看模式选项").clicked() {
                             action = Action::Reopen;
@@ -469,7 +512,7 @@ impl App {
                 self.safe_canvas.open(ctx);
                 return;
             }
-            Action::Reopen => dialog.0 = Page::Choose(self.software_origin()),
+            Action::Reopen => dialog = Dialog(Page::Choose(self.software_origin()), Intent::Select),
             Action::None if !matches!(dialog.0, Page::Waiting(_)) && modal.should_close() => return,
             Action::None => {}
         }

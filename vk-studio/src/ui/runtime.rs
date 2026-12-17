@@ -42,9 +42,6 @@ impl App {
         let version = state.and_then(|s| s.daemon_version.as_deref());
         let build = state.and_then(|s| s.daemon_build.as_deref());
         let mismatch = mismatch(version, build);
-        let repairable = state
-            .filter(|s| s.mock && clean_version(s.daemon_version.as_deref()).is_some())
-            .map(|s| (s.instance.clone(), s.demo));
         let label = if mismatch {
             RichText::new("版本不同").color(paint.warning)
         } else if state.is_some() && clean_version(version).is_none() {
@@ -70,6 +67,7 @@ impl App {
             }
         });
         let mut show_modes = false;
+        let mut show_restart = false;
         u.menu_button(label, |u| {
             u.label(format!("Studio {local} · 后台 {remote}"));
             if mismatch {
@@ -113,10 +111,19 @@ impl App {
                 }
                 u.close();
             }
-            if let Some((instance, demo)) = &repairable {
-                if u.button("重启模拟后台…").clicked() {
-                    self.confirm_restart = Some((instance.clone(), *demo));
+            if let Some(s) = state.filter(|s| s.mock) {
+                let owned = self.software_owned_instance.as_deref() == Some(s.instance.as_str());
+                if u.add_enabled(
+                    owned,
+                    egui::Button::new(super::mode_selection::RESTART_ENTRY),
+                )
+                .clicked()
+                {
+                    show_restart = true;
                     u.close();
+                }
+                if !owned {
+                    u.small(super::mode_selection::UNOWNED_RESTART);
                 }
             } else if state.is_some_and(|s| !s.mock) {
                 u.small("实体 USB 后台不会从这里重启。");
@@ -128,48 +135,11 @@ impl App {
         })
         .response
         .on_hover_text(format!("Studio {local} · 后台 {remote}"));
-        if show_modes {
+        if show_restart {
+            self.open_software_restart();
+        } else if show_modes {
             self.open_software_mode();
         }
-    }
-
-    pub(super) fn restart_dialog(&mut self, ctx: &egui::Context) {
-        let Some((instance, demo)) = self.confirm_restart.clone() else {
-            return;
-        };
-        egui::Window::new("重启模拟后台")
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |u| {
-                u.label("保存当前配置，退出所连接的模拟后台，再用新版程序启动。不会接 USB。");
-                let ready = self.online
-                    && self.pending_since.is_none()
-                    && !self.inflight
-                    && self
-                        .state
-                        .as_ref()
-                        .is_some_and(|s| s.mock && s.instance == instance);
-                if !ready {
-                    u.small("正在保存，或后台已改变。请等待保存完成或关闭此窗口。");
-                }
-                u.horizontal(|u| {
-                    if u.add_enabled(ready, egui::Button::new("确认重启"))
-                        .clicked()
-                    {
-                        if self
-                            .tx
-                            .try_send(Job::RestartMock { instance, demo })
-                            .is_err()
-                        {
-                            self.error = Some("后台命令繁忙".into());
-                        }
-                        self.confirm_restart = None;
-                    }
-                    if u.button("取消").clicked() {
-                        self.confirm_restart = None;
-                    }
-                });
-            });
     }
 }
 
@@ -330,12 +300,6 @@ fn neighboring_daemon() -> std::io::Result<PathBuf> {
     } else {
         "vk-daemon"
     }))
-}
-
-pub(super) fn launch_mock_at(path: &std::path::Path, demo: bool) -> std::io::Result<()> {
-    mock_command(&neighboring_daemon()?, path, demo)
-        .spawn()
-        .map(|_| ())
 }
 
 pub(super) fn launch_managed_mock_at(

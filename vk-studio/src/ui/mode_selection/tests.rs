@@ -396,7 +396,7 @@ fn modal_does_not_retarget_after_configuration_changes_or_offer_a_real_switch() 
     assert!(ui.next_job().is_none());
     assert!(matches!(
         ui.app.software_mode_dialog,
-        Some(Dialog(Page::Choose(_)))
+        Some(Dialog(Page::Choose(_), Intent::Select))
     ));
     ui.click(CANCEL);
     s.mock = false;
@@ -438,6 +438,137 @@ fn online_status_menu_confirms_demo_only_after_the_worker_reports_it() {
     assert!(Studio::find(&ui.draw(vec![]), "已确认后台处于「样例数据演练」。").is_some());
     assert!(ui.app.state.as_ref().unwrap().demo);
     assert!(ui.next_job().is_none());
+}
+
+#[test]
+fn version_menu_restart_can_cancel_then_restarts_the_same_mode_and_keeps_the_new_owner() {
+    let mut ui = Studio::new();
+    let menu = |s: &str| s == "版本 / 诊断" || s.starts_with("Studio ");
+    let mut before = known("old", true);
+    before.daemon_version = Some(vk_core::VERSION.into());
+    ui.app.software_owned_instance = Some(before.instance.clone());
+    ui.app.apply_status(before);
+    for action in [CANCEL, RESTART] {
+        ui.click_match(menu);
+        ui.click(RESTART_ENTRY);
+        assert!(ui.next_job().is_none());
+        ui.click(action);
+        if action == CANCEL {
+            assert!(ui.app.software_mode_dialog.is_none());
+            assert!(ui.next_job().is_none());
+        }
+    }
+    let Some(Job::SwitchSoftwareMode(plan)) = ui.next_job() else {
+        panic!("confirmed restart must use the existing managed transition");
+    };
+    let Origin::Mock(from) = plan.source else {
+        panic!("restart lost its confirmed software origin");
+    };
+    assert_eq!(
+        (from.instance.as_str(), from.revision, from.mode, plan.mode),
+        ("old", 7, Mode::Demo, Mode::Demo)
+    );
+    assert!(ui.next_job().is_none());
+    let success = "已重启并确认后台处于「样例数据演练」。";
+    assert!(Studio::find(&ui.draw(vec![]), success).is_none());
+    let mut fresh = known("new", true);
+    fresh.daemon_version = Some(vk_core::VERSION.into());
+    ui.backend
+        .try_send(Output::SoftwareModeResult(Ok(Box::new(fresh))))
+        .ok()
+        .unwrap();
+    assert!(Studio::find(&ui.draw(vec![]), success).is_some());
+    assert_eq!(ui.app.software_owned_instance.as_deref(), Some("new"));
+    ui.click("关闭");
+    ui.click_match(menu);
+    ui.click(RESTART_ENTRY);
+    assert!(matches!(
+        &ui.app.software_mode_dialog,
+        Some(Dialog(Page::Choose(Origin::Mock(from)), Intent::Restart))
+            if from.instance == "new"
+    ));
+    assert!(ui.next_job().is_none());
+}
+
+#[test]
+fn version_menu_restart_does_nothing_to_an_external_mock_and_offers_offline_canvas() {
+    let mut ui = Studio::new();
+    let mut outside = known("opened-outside-studio", false);
+    outside.daemon_version = Some(vk_core::VERSION.into());
+    ui.app.apply_status(outside);
+    let menu = |s: &str| s == "版本 / 诊断" || s.starts_with("Studio ");
+    ui.click_match(menu);
+    assert!(Studio::find(&ui.draw(vec![]), UNOWNED_RESTART).is_some());
+    ui.click(RESTART_ENTRY);
+    assert!(ui.app.software_mode_dialog.is_none());
+    assert!(ui.next_job().is_none());
+    let choose = "选择软件预览或样例演练…";
+    if Studio::find(&ui.draw(vec![]), choose).is_none() {
+        ui.click_match(menu);
+    }
+    ui.click(choose);
+    ui.click(FALLBACK);
+    assert!(ui.app.safe_canvas.is_open());
+    assert!(ui.next_job().is_none());
+}
+
+#[test]
+fn version_menu_restart_cannot_confirm_with_unsaved_or_different_current_state() {
+    for reason in 0..4 {
+        let mut ui = Studio::new();
+        let mut current = known("old", false);
+        current.daemon_version = Some(vk_core::VERSION.into());
+        ui.app.software_owned_instance = Some(current.instance.clone());
+        ui.app.apply_status(current.clone());
+        ui.click_match(|s| s == "版本 / 诊断" || s.starts_with("Studio "));
+        ui.click(RESTART_ENTRY);
+        match reason {
+            0 => current.persisted = false,
+            1 => current.revision += 1,
+            2 => current.config.display.flip ^= true,
+            _ => current.instance = "different".into(),
+        }
+        ui.app.apply_status(current);
+        ui.click(RESTART);
+        assert!(matches!(
+            ui.app.software_mode_dialog,
+            Some(Dialog(Page::Choose(_), Intent::Restart))
+        ));
+        assert!(ui.next_job().is_none());
+        ui.click(CANCEL);
+        assert!(ui.app.software_mode_dialog.is_none());
+    }
+}
+
+#[test]
+fn managed_handoff_restarts_either_software_mode_once_and_verifies_new_child() {
+    for demo in [false, true] {
+        let from = known("old", demo);
+        let wanted = Mode::reported(&from).unwrap();
+        let mut io = Script {
+            status: [
+                observed(from.clone()),
+                Ok(None),
+                observed(known("new", demo)),
+            ]
+            .into(),
+            ..Script::owned("old")
+        };
+        let reached = run(plan(current(&from), wanted), &mut io).unwrap();
+        assert_eq!((reached.instance.as_str(), reached.demo), ("new", demo));
+        assert!(io.ownership("old") == ChildState::Unknown);
+        assert!(io.ownership("new") == ChildState::Running);
+        assert_eq!(
+            io.calls,
+            [
+                Call::Read,
+                Call::Retire(from.revision),
+                Call::Read,
+                Call::Launch(wanted),
+                Call::Read,
+            ]
+        );
+    }
 }
 
 #[test]

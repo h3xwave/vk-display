@@ -931,7 +931,7 @@ fn arrow_nudge_stays_off_in_other_modes_and_while_a_drag_or_dialog_owns_input() 
                 })
             }
             "error" => c.app.draft_error = Some("cannot commit".into()),
-            "dialog" => c.app.confirm_restart = Some(("placement".into(), false)),
+            "dialog" => c.app.open_software_mode(),
             "offline" => c.app.online = false,
             "drag" => {
                 c.frame(vec![button(p, true)]);
