@@ -214,7 +214,10 @@ impl App {
             .supports_temperature_warning()
         {
             ui.add_space(2.);
-            super::card_temperature::show(ui, paint, &mut self.draft.cards[self.active]);
+            let card = &mut self.draft.cards[self.active];
+            super::card_temperature::show(ui, paint, card);
+            ui.add_space(2.);
+            super::card_temperature::show_load(ui, paint, card);
         }
         ui.add_space(2.);
         title(ui, "组件操作", paint);
@@ -446,6 +449,7 @@ impl App {
                 card.disk_letter = None;
                 if !card.metric.supports_temperature_warning() {
                     card.temperature_warning = None;
+                    card.load_warning = None;
                 }
                 if card.metric == Metric::Text {
                     card.text_template = vk_core::config::DEFAULT_TEXT_TEMPLATE.into();

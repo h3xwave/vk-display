@@ -301,6 +301,28 @@ impl Default for TemperatureWarning {
     }
 }
 
+/// Card-local overload tint. It never raises a system or Studio notification.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LoadWarning {
+    pub threshold_percent: u8,
+    pub high_color: [u8; 3],
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub breathe: bool,
+}
+impl LoadWarning {
+    pub const RANGE_PERCENT: std::ops::RangeInclusive<u8> = 0..=100;
+}
+impl Default for LoadWarning {
+    fn default() -> Self {
+        Self {
+            threshold_percent: 90,
+            high_color: [244, 169, 63],
+            breathe: false,
+        }
+    }
+}
+
 /// An opt-in sum of two related, same-unit values in a text card.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -362,6 +384,8 @@ pub struct Card {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature_warning: Option<TemperatureWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_warning: Option<LoadWarning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instrument: Option<Instrument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<CardPlacement>,
@@ -404,6 +428,7 @@ impl Default for Card {
             progress: None,
             highlight: None,
             temperature_warning: None,
+            load_warning: None,
             instrument: None,
             placement: None,
             text_template: String::new(),
@@ -1348,6 +1373,10 @@ impl Config {
                     (1..=3).contains(&x.span)
                         && x.placement.is_none_or(CardPlacement::valid)
                         && x.valid_template()
+                        && x.load_warning.is_none_or(|rule| {
+                            x.metric.supports_temperature_warning()
+                                && LoadWarning::RANGE_PERCENT.contains(&rule.threshold_percent)
+                        })
                         && x.disk_letter
                             .is_none_or(|d| x.metric == Metric::Disk && d.is_ascii_uppercase())
                         && x.image
