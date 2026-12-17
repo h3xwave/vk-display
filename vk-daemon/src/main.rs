@@ -10,6 +10,7 @@ mod page_rotation;
 #[cfg(any(windows, test))]
 mod preset_menu;
 mod render;
+mod rolling_context;
 mod sensor_extrema;
 mod sensors;
 mod service;

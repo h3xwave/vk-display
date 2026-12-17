@@ -5,6 +5,7 @@ use crate::{
     live_banner::{LiveBanner, authorized_text},
     local_number,
     page_rotation::Rotation,
+    rolling_context::RunContext,
     sensor_extrema::RunExtrema,
     sensors::{Basic, DisplaySmoothing, HealthSampler, set_demo_media},
     session_blank::SessionBlank,
@@ -607,6 +608,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut gif_rates_dirty = true;
     let mut rate_start = Instant::now();
     let mut health_due = rate_start + Duration::from_secs(1);
+    let mut recent_context = RunContext::new(rate_start);
     let mut health_last = 0u64;
     let mut last_usb_submit = None;
     let mut new_frames = 0u64;
@@ -898,6 +900,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             local_json.request();
             (ws, cpu) = health_sampler.read(now);
             let device = sink.health.lock().unwrap().clone();
+            recent_context.observe_health(
+                now,
+                opts.usb && device.fault.is_some(),
+                version.pending.as_ref().is_some_and(|p| p.error.is_some()),
+            );
             if device.desc != last_device {
                 event_log::record(profile_root, &device.desc);
                 last_device = device.desc;
@@ -1680,6 +1687,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     startup.cancel();
     #[cfg(windows)]
     media.request(false);
+    drop(recent_context);
     let result = sink.shutdown(cfg.display.clear_on_exit);
     #[cfg(windows)]
     if let Some(ack) = session_ack {
