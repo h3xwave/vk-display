@@ -357,28 +357,32 @@ impl App {
                 u.colored_label(paint.warning, media_error_text(error));
             }
             let mut command = None;
-            u.horizontal_wrapped(|u| {
-                for (label, action) in [
-                    ("上一曲", MediaAction::Previous),
-                    ("播放 / 暂停", MediaAction::TogglePlayPause),
-                    ("下一曲", MediaAction::Next),
-                ] {
-                    let request = if pending {
-                        None
-                    } else {
-                        media_request(state, action)
-                    };
-                    if u.add_enabled(request.is_some(), egui::Button::new(label))
-                        .on_disabled_hover_text(if pending {
-                            "等待上一次操作确认"
+            // A press started for an older daemon/session cannot become a
+            // click on controls already refreshed to a new authorization.
+            u.push_id((&state.instance, &controls.session), |u| {
+                u.horizontal_wrapped(|u| {
+                    for (label, action) in [
+                        ("上一曲", MediaAction::Previous),
+                        ("播放 / 暂停", MediaAction::TogglePlayPause),
+                        ("下一曲", MediaAction::Next),
+                    ] {
+                        let request = if pending {
+                            None
                         } else {
-                            "当前播放器不支持此操作"
-                        })
-                        .clicked()
-                    {
-                        command = request;
+                            media_request(state, action)
+                        };
+                        if u.add_enabled(request.is_some(), egui::Button::new(label))
+                            .on_disabled_hover_text(if pending {
+                                "等待上一次操作确认"
+                            } else {
+                                "当前播放器不支持此操作"
+                            })
+                            .clicked()
+                        {
+                            command = request;
+                        }
                     }
-                }
+                });
             });
             command
         });
@@ -1676,6 +1680,100 @@ mod tests {
         out.send(Output::Offline).ok().unwrap();
         app.poll(&egui::Context::default());
         assert!(!app.send_media(command()));
+    }
+
+    #[test]
+    fn media_inspector_requires_a_new_click_after_capabilities_return() {
+        use vk_core::ipc::MediaControls;
+
+        let ctx = egui::Context::default();
+        let paint = Paint::from(true, 0);
+        paint.apply(&ctx, true);
+        let (tx, jobs) = mpsc::sync_channel(4);
+        let (_daemon, read) = mpsc::sync_channel(4);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+        let mut awake = super::super::tests::state("media-fixture", 1);
+        awake.config.cards = vec![Card::metric(Metric::Music)];
+        awake.media_controls = Some(MediaControls {
+            session: "1:synthetic-player".into(),
+            previous: false,
+            toggle: true,
+            next: false,
+            pending: false,
+            error: None,
+        });
+        app.apply_status(awake.clone());
+        let draft = app.draft.clone();
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420., 900.),
+                    )),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.inspector_ui(ui, paint));
+                },
+            )
+        };
+        let toggle = |out: &egui::FullOutput| visible_icon_control(out, "播放 / 暂停");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![]);
+        let pos = toggle(&draw(&mut app, vec![])).expect("the real Music inspector toggle");
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(pos), button(pos, true)],
+        );
+
+        let mut locked = awake.clone();
+        locked.media_controls = None;
+        app.apply_status(locked);
+        assert!(toggle(&draw(&mut app, vec![button(pos, false)])).is_none());
+        assert!(jobs.try_recv().is_err());
+
+        awake.media_controls.as_mut().unwrap().session = "3:synthetic-player".into();
+        app.apply_status(awake.clone());
+        let pos = toggle(&draw(&mut app, vec![])).expect("the toggle is available again");
+        assert!(
+            jobs.try_recv().is_err(),
+            "unlock cannot replay the old press"
+        );
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(pos), button(pos, true)],
+        );
+        // Lock and unlock can both land between two status updates; a press
+        // started on the old capability must not use the new one on release.
+        awake.media_controls.as_mut().unwrap().session = "5:synthetic-player".into();
+        app.apply_status(awake);
+        draw(&mut app, vec![button(pos, false)]);
+        assert!(
+            jobs.try_recv().is_err(),
+            "a new token cannot adopt an old press"
+        );
+        let pos = toggle(&draw(&mut app, vec![])).expect("fresh capabilities");
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(pos), button(pos, true)],
+        );
+        draw(&mut app, vec![button(pos, false)]);
+        assert!(matches!(
+            jobs.try_recv().unwrap(),
+            Job::Media { request: Request::MediaControl {
+                instance, session, action: MediaAction::TogglePlayPause,
+            }, .. } if instance == "media-fixture" && session == "5:synthetic-player"
+        ));
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(app.draft, draft);
     }
 
     #[test]
