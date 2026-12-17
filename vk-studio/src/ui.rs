@@ -2283,6 +2283,8 @@ impl App {
                                                 panel.hide();
                                             }
                                         }
+                                        // Observability must not push an existing action out of view.
+                                        self.usb_host_diagnostics(ui, paint);
                                     }
                                     _ => unreachable!(),
                                 });
