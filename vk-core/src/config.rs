@@ -693,6 +693,8 @@ pub struct Display {
     pub night_dimming: NightDimming,
     #[serde(skip_serializing_if = "disabled")]
     pub volume_banner: bool,
+    #[serde(skip_serializing_if = "disabled")]
+    pub output_route_banner: bool,
 }
 impl Default for Display {
     fn default() -> Self {
@@ -707,6 +709,7 @@ impl Default for Display {
             color: DisplayColor::default(),
             night_dimming: NightDimming::default(),
             volume_banner: false,
+            output_route_banner: false,
         }
     }
 }
@@ -1804,6 +1807,24 @@ mod tests {
         assert!(config.display.volume_banner);
         config.display.volume_banner = false;
         assert!(!config.to_toml().unwrap().contains("volume_banner"));
+    }
+
+    #[test]
+    fn output_route_banner_is_independent_optional_and_local() {
+        let mut config: Config = toml::from_str("[display]\nvolume_banner = true\n").unwrap();
+        assert!(config.display.volume_banner);
+        assert!(!config.display.output_route_banner);
+        assert!(!config.to_toml().unwrap().contains("output_route_banner"));
+        config.display.volume_banner = false;
+        config.display.output_route_banner = true;
+        assert_eq!(
+            toml::from_str::<Config>(&config.to_toml().unwrap()).unwrap(),
+            config
+        );
+        let mut other = Config::default();
+        Preset::capture("A shared layout".into(), &config).apply(&mut other);
+        assert!(!other.display.output_route_banner);
+        assert!(!other.display.volume_banner);
     }
 
     #[test]

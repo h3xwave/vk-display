@@ -67,7 +67,7 @@ impl SystemSleep {
         self.blank_entered |= entered && blank_enabled;
     }
 
-    fn stop_volume_on_entry(
+    fn stop_audio_on_entry(
         &mut self,
         source: &mut system_volume::Source,
         banner: &mut LiveBanner,
@@ -77,8 +77,39 @@ impl SystemSleep {
             return false;
         }
         source.stop();
-        banner.dismiss_volume(renderer)
+        banner.dismiss_system_audio(renderer)
     }
+}
+
+fn audio_notices(cfg: &Config) -> system_volume::Notices {
+    system_volume::Notices {
+        volume: cfg.display.volume_banner,
+        route: cfg.display.output_route_banner,
+    }
+}
+
+fn show_audio_notices(
+    banner: &mut LiveBanner,
+    renderer: &mut Renderer,
+    wanted: system_volume::Notices,
+    audio: system_volume::Update,
+    now: Instant,
+) -> bool {
+    let mut changed = false;
+    if !wanted.volume || audio.new_endpoint {
+        changed |= banner.dismiss_volume(renderer);
+    }
+    if !wanted.route {
+        changed |= banner.dismiss_route(renderer);
+    }
+    if wanted.route && audio.route_changed {
+        changed |= banner.show_route(renderer, now);
+    } else if wanted.volume
+        && let Some(level) = audio.level
+    {
+        changed |= banner.show_volume(renderer, level.text(), now);
+    }
+    changed
 }
 
 pub struct GuidedUsb {
@@ -753,7 +784,7 @@ pub fn run(
                         media.allow_control(false);
                         spectrum.suspend();
                         volume_notice.stop();
-                        controls_changed |= banner.dismiss_volume(&mut renderer);
+                        controls_changed |= banner.dismiss_system_audio(&mut renderer);
                     }
                     break;
                 }
@@ -766,7 +797,7 @@ pub fn run(
                         media.allow_control(false);
                         spectrum.suspend();
                         volume_notice.stop();
-                        controls_changed |= banner.dismiss_volume(&mut renderer);
+                        controls_changed |= banner.dismiss_system_audio(&mut renderer);
                     }
                     if session_blank.masks_output(lock_enabled(&cfg)) {
                         // Revoke now, even if another queued message (including
@@ -897,7 +928,7 @@ pub fn run(
         // Reset the volume subscription even with display sleep blanking off,
         // including a suspend and resume received in the same drain.
         controls_changed |=
-            sleep.stop_volume_on_entry(&mut volume_notice, &mut banner, &mut renderer);
+            sleep.stop_audio_on_entry(&mut volume_notice, &mut banner, &mut renderer);
         let sleep_started = std::mem::take(&mut sleep.blank_entered);
         if sleep_started {
             // Even a queued suspend/resume pair must not replay a banner or
@@ -926,19 +957,18 @@ pub fn run(
             controls_changed = true;
         }
         controls_changed |= banner.maintain(&mut renderer, now, paused || output_black);
-        let volume_wanted = system_volume::allowed(
-            volume_banner_supported && cfg.display.volume_banner,
+        let wanted = if system_volume::allowed(
+            volume_banner_supported,
             paused || output_black,
             sleep.asleep,
             session_status,
-        );
-        let volume = volume_notice.update(volume_wanted);
-        if !volume_wanted || volume.new_endpoint {
-            controls_changed |= banner.dismiss_volume(&mut renderer);
-        }
-        if let Some(level) = volume.level {
-            controls_changed |= banner.show_volume(&mut renderer, level.text(), now);
-        }
+        ) {
+            audio_notices(&cfg)
+        } else {
+            system_volume::Notices::default()
+        };
+        let audio = volume_notice.update(wanted);
+        controls_changed |= show_audio_notices(&mut banner, &mut renderer, wanted, audio, now);
         // Only visible output can read a foreground app or admit JSON values.
         // Timed rotation below treats sleep like a manual display pause
         // without changing the existing lock-screen dwell behavior.
@@ -1648,10 +1678,15 @@ pub fn run(
                             output_stopped(&cfg, &session_blank, sleep.asleep, paused, black);
                         if stopped {
                             banner.dismiss(&mut renderer);
-                        }
-                        if stopped || !cfg.display.volume_banner {
                             volume_notice.stop();
+                        } else {
+                            volume_notice.configure(audio_notices(&cfg));
+                        }
+                        if !cfg.display.volume_banner {
                             banner.dismiss_volume(&mut renderer);
+                        }
+                        if !cfg.display.output_route_banner {
+                            banner.dismiss_route(&mut renderer);
                         }
                         local_json.bind_output(rotation.output(&cfg), stopped, &mut reading);
                         #[cfg(windows)]
@@ -1859,6 +1894,7 @@ pub fn run(
                     app_pages_ready: app_pages_supported.then(|| rotation.has_app_rules()),
                     banner_supported: !opts.boot_profile,
                     volume_banner_supported,
+                    output_route_banner_supported: volume_banner_supported,
                     paused,
                     black,
                     session_lock: session_lock_supported.then(|| session_blank.status()),
@@ -2916,14 +2952,14 @@ mod tests {
                 if coalesced {
                     sleep.observe(false, cfg.display.blank_on_sleep);
                 }
-                assert!(sleep.stop_volume_on_entry(&mut source, &mut banner, &mut renderer));
+                assert!(sleep.stop_audio_on_entry(&mut source, &mut banner, &mut renderer));
                 assert_eq!(std::mem::take(&mut sleep.blank_entered), blank_enabled);
                 assert_eq!(render(&mut renderer), before);
                 if !coalesced {
                     sleep.observe(false, cfg.display.blank_on_sleep);
                 }
                 assert!(system_volume::allowed(true, false, sleep.asleep, session));
-                assert!(!sleep.stop_volume_on_entry(&mut source, &mut banner, &mut renderer));
+                assert!(!sleep.stop_audio_on_entry(&mut source, &mut banner, &mut renderer));
                 assert!(!sleep.blank_entered);
                 assert_eq!(render(&mut renderer), before);
 
@@ -2935,12 +2971,110 @@ mod tests {
                     ));
                     let manual = render(&mut renderer);
                     sleep.observe(true, cfg.display.blank_on_sleep);
-                    assert!(!sleep.stop_volume_on_entry(&mut source, &mut banner, &mut renderer));
+                    assert!(!sleep.stop_audio_on_entry(&mut source, &mut banner, &mut renderer));
                     assert!(!sleep.blank_entered);
                     assert_eq!(render(&mut renderer), manual);
                 }
             }
         }
+    }
+
+    #[test]
+    fn output_route_banner_uses_fixed_pixels_and_never_replays_after_manual_or_sleep() {
+        use vk_core::live_banner::BannerText;
+
+        let cfg = Config::default();
+        let now = Instant::now();
+        let render = |renderer: &mut Renderer| {
+            renderer
+                .render_live(&cfg, &Reading::default(), Path::new("."), 0, 0, None)
+                .to_vec()
+        };
+        let mut renderer = Renderer::new();
+        let plain = render(&mut renderer);
+        let mut expected = Renderer::new();
+        let fixed = BannerText::new("默认播放输出已切换".into()).unwrap();
+        expected.set_live_banner(Some(fixed));
+        let wanted = system_volume::Notices {
+            route: true,
+            volume: false,
+        };
+        let edge = || system_volume::Update {
+            new_endpoint: true,
+            route_changed: true,
+            level: None,
+        };
+        let mut banner = LiveBanner::default();
+        assert!(show_audio_notices(
+            &mut banner,
+            &mut renderer,
+            wanted,
+            edge(),
+            now
+        ));
+        assert_ne!(render(&mut renderer), plain);
+        assert_eq!(render(&mut renderer), render(&mut expected));
+        assert!(!show_audio_notices(
+            &mut banner,
+            &mut renderer,
+            wanted,
+            system_volume::Update {
+                new_endpoint: true,
+                ..Default::default()
+            },
+            now + Duration::from_secs(1)
+        ));
+        assert_eq!(render(&mut renderer), render(&mut expected));
+        assert!(banner.maintain(&mut renderer, now + Duration::from_secs(3), false));
+
+        assert!(banner.show(
+            &mut renderer,
+            BannerText::new("Manual".into()).unwrap(),
+            now
+        ));
+        let manual = render(&mut renderer);
+        assert!(!show_audio_notices(
+            &mut banner,
+            &mut renderer,
+            wanted,
+            edge(),
+            now
+        ));
+        assert_eq!(render(&mut renderer), manual);
+        assert!(banner.maintain(&mut renderer, now + Duration::from_secs(3), false));
+        assert!(!show_audio_notices(
+            &mut banner,
+            &mut renderer,
+            wanted,
+            Default::default(),
+            now
+        ));
+        assert_eq!(render(&mut renderer), plain);
+
+        assert!(show_audio_notices(
+            &mut banner,
+            &mut renderer,
+            wanted,
+            edge(),
+            now
+        ));
+        let mut sleep = SystemSleep::default();
+        sleep.observe(true, false);
+        sleep.observe(false, false);
+        assert!(sleep.stop_audio_on_entry(
+            &mut system_volume::Source::default(),
+            &mut banner,
+            &mut renderer
+        ));
+        assert_eq!(render(&mut renderer), plain);
+        assert!(!show_audio_notices(
+            &mut banner,
+            &mut renderer,
+            Default::default(),
+            edge(),
+            now
+        ));
+        assert_eq!(render(&mut renderer), plain);
     }
 
     #[test]

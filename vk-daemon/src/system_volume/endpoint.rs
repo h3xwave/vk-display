@@ -1,6 +1,6 @@
 //! Default eRender/eConsole endpoint setting notifications, never audio streams.
 use super::{
-    Level, Update,
+    Level, Notices, RouteIdentity, Update,
     feed::{Feed, Input},
 };
 use std::sync::{
@@ -18,11 +18,12 @@ use windows::{
                 IAudioEndpointVolume, IAudioEndpointVolumeCallback,
                 IAudioEndpointVolumeCallback_Impl,
             },
-            IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+            IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
             MMDeviceEnumerator, eConsole, eRender,
         },
         System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize,
         },
     },
     core::{PCWSTR, Result, implement},
@@ -32,6 +33,7 @@ use windows::{
 pub(super) struct Source {
     worker: Option<Worker>,
     attempted: bool,
+    wanted: Notices,
 }
 
 impl Source {
@@ -42,10 +44,15 @@ impl Source {
         }
     }
 
-    pub(super) fn update(&mut self, wanted: bool) -> Update {
-        if !wanted {
+    pub(super) fn configure(&mut self, wanted: Notices) {
+        if self.wanted != wanted {
             self.stop();
+            self.wanted = wanted;
         }
+    }
+
+    pub(super) fn update(&mut self, wanted: Notices) -> Update {
+        self.configure(wanted);
         if self
             .worker
             .as_ref()
@@ -53,12 +60,12 @@ impl Source {
         {
             self.worker = None;
         }
-        if !wanted {
+        if !wanted.route && !wanted.volume {
             return Update::default();
         }
         if self.worker.is_none() && !self.attempted {
             self.attempted = true;
-            self.worker = Worker::start().ok();
+            self.worker = Worker::start(wanted).ok();
         }
         let Some(worker) = self
             .worker
@@ -80,7 +87,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn start() -> std::io::Result<Self> {
+    fn start(wanted: Notices) -> std::io::Result<Self> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let feed = Arc::new(Feed::default());
         let (wake, rx) = mpsc::sync_channel(1);
@@ -90,7 +97,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("vk-volume-notify".into())
             .spawn(move || {
-                let _ = watch(output, stop, signal, rx);
+                let _ = watch(output, stop, signal, rx, wanted);
             })?;
         Ok(Self {
             cancelled,
@@ -126,13 +133,20 @@ impl Drop for Apartment {
 struct DefaultOutput {
     output: Arc<Feed>,
     wake: SyncSender<()>,
+    observe_route: bool,
 }
 
 #[allow(non_snake_case)]
 impl IMMNotificationClient_Impl for DefaultOutput_Impl {
-    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        endpoint: &PCWSTR,
+    ) -> Result<()> {
         if flow == eRender && role == eConsole {
-            self.output.replace_endpoint();
+            self.output
+                .replace_endpoint(self.observe_route && endpoint.is_null());
             let _ = self.wake.try_send(());
         }
         Ok(())
@@ -194,14 +208,8 @@ struct VolumeBinding {
 }
 
 impl VolumeBinding {
-    fn open(devices: &IMMDeviceEnumerator, feed: &Arc<Feed>, era: u64) -> Option<Self> {
-        let endpoint: IAudioEndpointVolume = unsafe {
-            devices
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .ok()?
-                .Activate(CLSCTX_ALL, None)
-                .ok()?
-        };
+    fn open(device: &IMMDevice, feed: &Arc<Feed>, era: u64) -> Option<Self> {
+        let endpoint: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None).ok()? };
         // The first reading is a silent baseline for this endpoint/visibility run.
         let level = unsafe {
             Level::from_scalar(
@@ -221,11 +229,23 @@ impl Drop for VolumeBinding {
     }
 }
 
+// An opaque, worker-local equality key, never decoded or sent out as data.
+fn identity(device: &IMMDevice) -> Option<Vec<u16>> {
+    let key = unsafe { device.GetId().ok()? };
+    if key.is_null() {
+        return None;
+    }
+    let copy = unsafe { key.as_wide().to_vec() };
+    unsafe { CoTaskMemFree(Some(key.0.cast())) };
+    (!copy.is_empty()).then_some(copy)
+}
+
 fn watch(
     feed: Arc<Feed>,
     stop: Arc<AtomicBool>,
     wake: SyncSender<()>,
     rx: mpsc::Receiver<()>,
+    wanted: Notices,
 ) -> Result<()> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
@@ -237,18 +257,34 @@ fn watch(
     let callback: IMMNotificationClient = DefaultOutput {
         output: Arc::clone(&feed),
         wake,
+        observe_route: wanted.route,
     }
     .into();
     unsafe { devices.RegisterEndpointNotificationCallback(&callback)? };
     let watch = DeviceWatch { devices, callback };
     let mut seen = None;
     let mut binding = None;
+    let mut route = RouteIdentity::default();
     while !stop.load(Ordering::Acquire) {
         let era = feed.era();
         if seen != Some(era) {
             // Unsubscribe outside the COM callback before binding the new endpoint.
             drop(binding.take());
-            binding = VolumeBinding::open(&watch.devices, &feed, era);
+            let current = unsafe {
+                watch
+                    .devices
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .ok()
+            };
+            if wanted.route {
+                let key = current.as_ref().and_then(identity);
+                feed.observe_route(era, &mut route, key);
+            }
+            if wanted.volume {
+                binding = current
+                    .as_ref()
+                    .and_then(|device| VolumeBinding::open(device, &feed, era));
+            }
             seen = Some(era);
         }
         if rx.recv().is_err() {
@@ -264,6 +300,38 @@ mod tests {
     use windows::Win32::Media::Audio::{eCapture, eCommunications};
 
     #[test]
+    fn route_event_callback_uses_only_the_default_render_console_and_null_means_loss() {
+        let feed = Arc::new(Feed::default());
+        let mut seen = 0;
+        let mut route = RouteIdentity::default();
+        let (wake, _rx) = mpsc::sync_channel(1);
+        let device: IMMNotificationClient = DefaultOutput {
+            output: Arc::clone(&feed),
+            wake,
+            observe_route: true,
+        }
+        .into();
+        let present = windows::core::w!("ordinary mock endpoint");
+        feed.observe_route(feed.era(), &mut route, Some(vec![1]));
+        unsafe {
+            device
+                .OnDefaultDeviceChanged(eCapture, eConsole, present)
+                .unwrap();
+            device
+                .OnDefaultDeviceChanged(eRender, eCommunications, present)
+                .unwrap();
+        }
+        assert!(!feed.take(&mut seen).new_endpoint);
+        unsafe { device.OnDefaultDeviceChanged(eRender, eConsole, present) }.unwrap();
+        feed.observe_route(feed.era(), &mut route, Some(vec![2]));
+        assert!(feed.take(&mut seen).route_changed);
+        unsafe { device.OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null()) }.unwrap();
+        unsafe { device.OnDefaultDeviceChanged(eRender, eConsole, present) }.unwrap();
+        feed.observe_route(feed.era(), &mut route, Some(vec![3]));
+        assert!(!feed.take(&mut seen).route_changed);
+    }
+
+    #[test]
     fn ordinary_callback_payload_reads_only_master_and_filters_the_default_role() {
         let feed = Arc::new(Feed::default());
         let mut seen = 0;
@@ -271,6 +339,7 @@ mod tests {
         let device: IMMNotificationClient = DefaultOutput {
             output: Arc::clone(&feed),
             wake,
+            observe_route: false,
         }
         .into();
         let volume: IAudioEndpointVolumeCallback = MasterVolume(
