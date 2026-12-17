@@ -1473,6 +1473,7 @@ fn frame_rates(state: &State) -> String {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+    use crate::ui::tests::click;
     fn find_painted_label(output: &egui::FullOutput, label: &str) -> egui::Rect {
         fn in_shape(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
             match shape {
@@ -1598,16 +1599,6 @@ mod status_tests {
         out.send(Output::Offline).ok().unwrap();
         draw(&mut app);
         assert!(!app.online && app.frame_timing.is_none());
-    }
-
-    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
     }
 
     #[test]

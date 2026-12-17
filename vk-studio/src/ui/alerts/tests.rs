@@ -455,16 +455,7 @@ fn editor_clicks_enable_save_select_a_real_fan_and_open_the_local_banner() {
         let click = |app: &mut App, text: &str| {
             let _ = draw(app, vec![]);
             let pos = label(&draw(app, vec![]), text);
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            let _ = draw(
-                app,
-                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-            );
+            let _ = draw(app, crate::ui::tests::click(pos));
         };
         click(&mut app, "温度与风扇提醒  ·  已关闭");
         click(&mut app, "CPU 高温");

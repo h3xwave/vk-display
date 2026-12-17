@@ -250,6 +250,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::tests::click;
     use crate::ui::{Job, Output, tests::state};
     use std::{path::PathBuf, sync::mpsc};
 
@@ -318,16 +319,6 @@ mod tests {
 
     fn label(out: &egui::FullOutput, key: &str) -> Option<egui::Pos2> {
         text_layout(out, key).map(|(rect, _)| rect.center())
-    }
-
-    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
     }
 
     #[test]

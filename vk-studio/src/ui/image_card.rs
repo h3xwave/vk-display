@@ -605,16 +605,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("real inspector displays {label}"));
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                pressed,
-                button: egui::PointerButton::Primary,
-                modifiers: egui::Modifiers::NONE,
-            };
-            frame(
-                app,
-                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-            );
+            frame(app, crate::ui::tests::click(pos));
         };
         let begin_slot_import = |app: &mut App, slot: ImageSlot, path: &str| {
             app.image_import.input(slot).path = path.into();

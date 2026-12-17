@@ -391,16 +391,7 @@ mod tests {
                     _ => None,
                 })
                 .expect(label);
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            draw(
-                app,
-                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
-            );
+            draw(app, crate::ui::tests::click(pos));
         };
         click(&mut app, "完整显示");
         assert_eq!(app.draft.background.wallpaper_fit, WallpaperFit::Contain);

@@ -415,6 +415,7 @@ fn paint_board(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::tests::click;
     use crate::ui::{App, Job, PREVIEW_OFF, View};
     use std::sync::{Arc, atomic::Ordering, mpsc};
 
@@ -458,14 +459,6 @@ mod tests {
             })
             .expect("real board geometry");
         egui::pos2(left + (x + 0.5) * scale, top + (y + 0.5) * scale)
-    }
-
-    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
-        vec![
-            egui::Event::PointerMoved(pos),
-            button(pos, true),
-            button(pos, false),
-        ]
     }
 
     #[test]

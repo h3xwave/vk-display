@@ -375,6 +375,7 @@ impl App {
 mod tests {
     use super::super::tests::state;
     use super::*;
+    use crate::ui::tests::click as pointer;
 
     const DESKTOP: [f32; 2] = [1220., 780.];
     const COMPACT: [f32; 2] = [467., 360.];
@@ -427,16 +428,6 @@ mod tests {
             },
             |ctx| app.draw_workspace(ctx),
         )
-    }
-
-    fn pointer(pos: egui::Pos2) -> Vec<egui::Event> {
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
     }
 
     fn click(app: &mut App, ctx: &egui::Context, size: [f32; 2], label: &str) {

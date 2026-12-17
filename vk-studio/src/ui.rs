@@ -2788,6 +2788,16 @@ fn crop_from_drag(r: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Option<[u16; 4
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(super) fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
     #[test]
     fn pending_preview_does_not_hide_control_failure() {
         let (tx, _) = mpsc::sync_channel(4);
