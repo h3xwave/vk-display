@@ -33,6 +33,10 @@ impl App {
             ui.small(label);
             ui.add(egui::TextEdit::singleline(&mut self.text_font_path)
                 .hint_text(EXAMPLE).char_limit(255).desired_width(f32::INFINITY));
+            #[cfg(windows)]
+            if ui.button("字体素材库").clicked() {
+                self.open_asset_library(vk_core::asset_library::Target::Font);
+            }
             let choice = (!state.loading).then(|| Choice::new(self.text_font_path.trim().to_owned())).flatten();
             let change = ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(choice.is_some(), egui::Button::new(APPLY)).clicked() {

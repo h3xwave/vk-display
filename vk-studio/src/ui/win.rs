@@ -66,6 +66,10 @@ pub fn choose_card_image(slot: vk_core::image_card::ImageSlot) -> Option<String>
     })
 }
 
+pub fn choose_library_font() -> Option<String> {
+    choose_with_filter("TrueType 字体\0*.ttf\0\0")
+}
+
 fn choose_with_filter(filter: &str) -> Option<String> {
     let mut name = [0u16; 2048];
     let filters = wide(filter);

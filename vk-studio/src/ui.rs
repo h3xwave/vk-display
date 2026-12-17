@@ -1,5 +1,6 @@
 mod alerts;
 mod app_pages;
+mod asset_library;
 mod background;
 mod calibration;
 mod canvas_pages;
@@ -296,6 +297,7 @@ struct App {
     connection_guide: connection_guide::Guide,
     image_import: image_card::Import,
     image_reuse: Option<image_reuse::Picker>,
+    library: asset_library::Library,
     history: History,
     history_step: bool,
     active: usize,
@@ -391,6 +393,7 @@ impl App {
             connection_guide: connection_guide::Guide::default(),
             image_import: image_card::Import::default(),
             image_reuse: None,
+            library: asset_library::Library::default(),
             history: History::default(),
             history_step: false,
             active: 0,
@@ -1126,6 +1129,7 @@ impl App {
             .map(|state| state.config.background.path.as_str());
         let b = &mut self.draft.background;
         let mut reload_wallpaper = false;
+        let mut library_wallpaper = false;
 
         inspector::title(ui, "背景动效", paint);
         inspector::section(ui, paint, |u| {
@@ -1191,6 +1195,7 @@ impl App {
                 if u.button("清除").clicked() {
                     b.path.clear();
                 }
+                library_wallpaper = u.button("壁纸素材库").clicked();
                 self.wallpaper.load_button(u, &b.path, &self.path);
                 if u.add_enabled(
                     !b.path.is_empty() && backend_wallpaper == Some(b.path.as_str()),
@@ -1242,6 +1247,9 @@ impl App {
                 });
             });
         });
+        if library_wallpaper {
+            self.open_asset_library(vk_core::asset_library::Target::Wallpaper);
+        }
         if reload_wallpaper {
             self.send(Request::Probe);
         }
@@ -1887,6 +1895,7 @@ impl App {
             && (!ctx.wants_keyboard_input()
                 || self.placement_has_focus(ctx) && self.placement_keys_available(ctx))
             && !self.theme_preview.is_open()
+            && !self.library.is_open()
             && self.diagnostic_preview.is_none()
             && !self.touch_preview.is_open()
             && !self.safe_canvas.is_open()
@@ -2280,6 +2289,7 @@ impl App {
             .show(ctx, paint, self.view == View::Device, touch_reading);
         self.show_software_mode(ctx, paint);
         self.show_image_reuse(ctx, paint);
+        self.show_asset_library(ctx, paint);
         if self.view != View::Canvas {
             self.reset_placement_gesture(ctx);
         }

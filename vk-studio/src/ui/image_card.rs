@@ -38,7 +38,12 @@ impl Import {
     }
 
     pub(super) fn reset_main_slot_input(&mut self) {
-        self.main = SlotInput::default();
+        self.reset_slot(ImageSlot::Main);
+    }
+
+    pub(super) fn reset_slot(&mut self, slot: ImageSlot) {
+        *self.input(slot) = SlotInput::default();
+        self.notice = None;
     }
 
     fn input(&mut self, slot: ImageSlot) -> &mut SlotInput {
@@ -294,6 +299,14 @@ impl App {
                 && let Some(path) = super::win::choose_card_image(slot)
             {
                 self.image_import.input(slot).path = path;
+            }
+            let library = if slot.is_main() {
+                "主图素材库"
+            } else {
+                "备用图素材库"
+            };
+            if ui.button(library).clicked() {
+                self.open_asset_library(vk_core::asset_library::Target::Card(slot));
             }
             let current = self.draft.cards[self.active]
                 .image
