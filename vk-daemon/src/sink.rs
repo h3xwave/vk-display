@@ -8,6 +8,8 @@ use vk_core::{
     RGBA_BYTES,
     ipc::{Doctor, FrameStageTime},
 };
+#[cfg(any(windows, test))]
+use {std::time::Duration, vk_core::recovery::KEEPALIVE};
 #[derive(Clone, Debug)]
 pub struct Health {
     pub desc: String,
@@ -164,6 +166,40 @@ impl Reqs {
         }
     }
 }
+/// HID keepalives start only after the first complete frame on a connection.
+/// Bulk writes do not count as keepalives, even under continuous animation.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub struct Keepalive {
+    due: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl Keepalive {
+    pub fn frame_sent(&mut self, now: Instant) {
+        self.due.get_or_insert(now + KEEPALIVE);
+    }
+
+    pub fn poll(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        send: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.due.is_some_and(|due| clock() >= due) {
+            send()?;
+            // Rebase after the completed transfer, never catch up in bursts.
+            self.due = Some(clock() + KEEPALIVE);
+        }
+        Ok(())
+    }
+
+    pub fn limit_wait(&self, now: Instant, maximum: Duration) -> Duration {
+        self.due.map_or(maximum, |due| {
+            maximum.min(due.saturating_duration_since(now))
+        })
+    }
+}
+
 pub struct Mail {
     pub requests: Reqs,
     /// The newest pending frame number and its pixels coalesce together.
@@ -233,29 +269,40 @@ impl Sink {
         }
         Ok(())
     }
+    /// Apply restrictions immediately. Keep the last mask in place until
+    /// the renderer supplies visible pixels, even across a reconnect/resend.
+    pub fn set_masks(&self, pause: bool, black: bool, automatic_blank: bool) -> io::Result<()> {
+        self.control(|q| {
+            if pause || black || automatic_blank {
+                q.pause = pause;
+                q.black = black;
+                q.automatic_blank = automatic_blank;
+            }
+        })
+    }
+
     pub fn latest(&self, number: u64, rgba: &[u8], blackout: bool) {
-        // The USB worker sends its own pre-encoded black frame in response to
-        // control; never replace its normal image cache with preview black.
-        if !blackout || !self.hard {
-            let _ = self.submit(number, rgba, false); // Failure is shown in device health.
+        // The worker has pre-encoded black. Preview black must never
+        // replace the normal image cache or lift an output mask.
+        if !blackout {
+            let _ = self.resume_with_frame(number, rgba); // Failure is shown in device health.
+        } else if !self.hard {
+            self.health.lock().unwrap().count += 1;
         }
     }
 
     pub fn resume_with_frame(&self, number: u64, rgba: &[u8]) -> io::Result<()> {
-        self.submit(number, rgba, true)
-    }
-
-    fn submit(&self, number: u64, rgba: &[u8], resume: bool) -> io::Result<()> {
+        let mut q = self.mail.lock().unwrap();
+        // A visible frame and the release of the last mask form one mailbox
+        // transaction. The worker can never observe unmasked, stale RGB.
+        q.requests.pause = false;
+        q.requests.black = false;
+        q.requests.automatic_blank = false;
         if !self.hard {
-            if resume {
-                let mut q = self.mail.lock().unwrap();
-                q.requests.pause = false;
-                q.requests.black = false;
-            }
+            drop(q);
             self.health.lock().unwrap().count += 1;
             return Ok(());
         }
-        let mut q = self.mail.lock().unwrap();
         let mut v = q
             .next
             .take()
@@ -266,12 +313,6 @@ impl Sink {
         }
         v.copy_from_slice(rgba);
         q.next = Some((number, v));
-        if resume {
-            // Release a paused black frame only with the real replacement in
-            // the same mailbox transaction; the worker cannot see stale RGB.
-            q.requests.pause = false;
-            q.requests.black = false;
-        }
         drop(q);
         self.notify()
     }
@@ -479,55 +520,129 @@ mod shutdown_tests {
     }
 
     #[test]
-    fn resume_before_the_next_render_restores_the_last_normal_frame_and_timing_id() {
+    fn releasing_the_last_mask_requires_a_replacement_in_the_same_mailbox_transaction() {
         use vk_core::{FRAME_BYTES, Rotation, encode};
 
         let mut sink = Sink::new(false).unwrap();
         sink.hard = true; // Exercise the mailbox and encoder without starting USB.
-        sink.latest(3, &vec![128; RGBA_BYTES], false);
-        let (last_number, last_pixels) = sink.mail.lock().unwrap().next.take().unwrap();
-        let mut wire = vec![0; FRAME_BYTES];
-        let mut black_wire = vec![0; FRAME_BYTES];
+        let previous = vec![128; RGBA_BYTES];
+        let replacement = vec![255; RGBA_BYTES];
         let black_pixels = vec![0; RGBA_BYTES];
-        encode(&black_pixels, &mut black_wire, Rotation::Cw90).unwrap();
-        let (normal, _) = Reqs::default()
-            .wire_frame(true, &last_pixels, &mut wire, &black_wire)
-            .unwrap();
-        let normal_wire = normal.to_vec();
-
-        sink.control(|q| q.black = true).unwrap();
-        sink.latest(4, &black_pixels, true); // Published to preview, not the USB mailbox.
-        {
+        let mut wire = vec![0; FRAME_BYTES];
+        let mut black = vec![0; FRAME_BYTES];
+        encode(&black_pixels, &mut black, Rotation::Cw90).unwrap();
+        let mut expected = vec![0; FRAME_BYTES];
+        encode(&replacement, &mut expected, Rotation::Cw90).unwrap();
+        for (manual, automatic) in [(true, false), (false, true), (true, true)] {
+            sink.latest(3, &previous, false);
+            let (_, old) = sink.mail.lock().unwrap().next.take().unwrap();
+            sink.set_masks(false, manual, automatic).unwrap();
+            sink.latest(4, &black_pixels, true);
+            sink.set_masks(false, false, false).unwrap();
+            // The worker may wake or reconnect before the renderer catches up.
             let mut mail = sink.mail.lock().unwrap();
-            assert!(mail.next.take().is_none());
-            let blackout = mail.requests.take_pending();
-            assert!(blackout.should_send(true, true, false));
-            let (packet, elapsed) = blackout
-                .wire_frame(true, &last_pixels, &mut wire, &black_wire)
-                .unwrap();
-            assert_eq!(packet, black_wire);
-            assert_eq!(elapsed, None);
-        }
+            assert!(mail.next.is_none());
+            let waiting = mail.requests.take_pending();
+            assert!(waiting.blackout());
+            let (packet, timing) = waiting.wire_frame(true, &old, &mut wire, &black).unwrap();
+            assert_eq!(packet, black);
+            assert_eq!(timing, None);
+            drop(mail);
 
-        sink.control(|q| {
-            q.pause = false;
-            q.black = false;
-        })
-        .unwrap();
+            sink.latest(5, &replacement, false);
+            let mut mail = sink.mail.lock().unwrap();
+            let resume = mail.requests.take_pending();
+            let (number, pixels) = mail.next.take().unwrap();
+            assert!(!resume.blackout() && !resume.pause);
+            assert!(resume.should_send(true, true, false));
+            let (packet, timing) = resume.wire_frame(true, &pixels, &mut wire, &black).unwrap();
+            assert_eq!(number, 5);
+            assert_eq!(packet, expected);
+            assert!(timing.is_some());
+        }
+    }
+
+    #[test]
+    fn manual_pause_supersedes_a_pending_release_and_preserves_control_edges() {
+        let mut sink = Sink::new(false).unwrap();
+        sink.hard = true;
+        sink.set_masks(false, true, false).unwrap();
+        sink.set_masks(false, false, false).unwrap();
+        sink.set_masks(true, false, false).unwrap();
+        let paused = sink.mail.lock().unwrap().requests.take_pending();
+        assert!(paused.pause && !paused.should_send(true, true, true));
+        sink.control(|q| q.reconnect = true).unwrap();
+        sink.set_masks(false, false, false).unwrap();
+        assert!(sink.mail.lock().unwrap().requests.pause);
+        // Even a fully black layout is a real replacement when rendered unmasked.
+        sink.latest(8, &vec![0; RGBA_BYTES], false);
         let mut mail = sink.mail.lock().unwrap();
-        assert!(
-            mail.next.take().is_none(),
-            "worker woke before the next render"
-        );
-        let resume = mail.requests.take_pending();
-        assert!(resume.should_send(true, true, false));
-        let (packet, elapsed) = resume
-            .wire_frame(true, &last_pixels, &mut wire, &black_wire)
+        let resumed = mail.requests.take_pending();
+        assert!(resumed.reconnect && !resumed.pause && !resumed.blackout());
+        assert_eq!(mail.next.take().unwrap().0, 8);
+    }
+
+    #[test]
+    fn bulk_frames_never_postpone_due_keepalives() {
+        let start = Instant::now();
+        // 10 FPS is the regression: every keepalive coincides with a new frame.
+        for frame_ms in [20, 100, 1000] {
+            let mut timer = Keepalive::default();
+            timer
+                .poll(|| start, || panic!("no frame sent yet"))
+                .unwrap();
+            timer.frame_sent(start);
+            let mut transfers = Vec::new();
+            for ms in (20..=5000).step_by(20) {
+                let now = start + Duration::from_millis(ms);
+                timer
+                    .poll(
+                        || now,
+                        || {
+                            transfers.push(ms);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                if ms % frame_ms == 0 {
+                    timer.frame_sent(now);
+                }
+            }
+            assert_eq!(transfers, (200..=5000).step_by(200).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn keepalives_wait_for_completion_propagate_errors_and_reset_on_reconnect() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let mut timer = Keepalive::default();
+        let cap = Duration::from_millis(40);
+        timer.frame_sent(start);
+        let due = start + KEEPALIVE;
+        assert_eq!(timer.limit_wait(start, cap), cap);
+        assert_eq!(timer.limit_wait(due - cap / 2, cap), cap / 2);
+        assert_eq!(timer.limit_wait(due, cap), Duration::ZERO);
+
+        let clock = Cell::new(due);
+        timer
+            .poll(
+                || clock.get(),
+                || {
+                    clock.set(due + KEEPALIVE * 2);
+                    Ok(())
+                },
+            )
             .unwrap();
-        assert_eq!(packet, normal_wire);
-        assert_ne!(packet, black_wire);
-        assert!(elapsed.is_some());
-        assert_eq!(last_number, 3); // Any measured re-encode is still for the normal frame.
+        let now = clock.get();
+        timer.poll(|| now, || panic!("no catch-up bursts")).unwrap();
+        let error = timer.poll(|| now + KEEPALIVE, || Err(io::ErrorKind::BrokenPipe.into()));
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        // Each new connection starts cold until the first successful payload.
+        timer = Keepalive::default();
+        timer
+            .poll(|| now + KEEPALIVE, || panic!("cold panel"))
+            .unwrap();
     }
 
     #[test]

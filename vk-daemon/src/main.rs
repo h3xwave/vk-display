@@ -8,6 +8,7 @@ mod output_spectrum;
 mod page_rotation;
 #[cfg(any(windows, test))]
 mod preset_menu;
+mod render;
 mod sensor_extrema;
 mod sensors;
 mod service;
@@ -34,13 +35,8 @@ mod media;
 #[cfg(any(windows, test))]
 mod nvml;
 mod sink;
-use std::{env, error::Error, fs::File, io::BufWriter, path::Path, process::ExitCode};
-use vk_core::{
-    FRAME_BYTES, RGBA_BYTES, Rotation,
-    config::Config,
-    encode,
-    preview::{test_chart, write_bmp},
-};
+use std::{env, error::Error, path::Path, process::ExitCode};
+use vk_core::{FRAME_BYTES, Rotation, config::Config};
 
 #[cfg(windows)]
 mod windows_usb;
@@ -165,19 +161,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err("unexpected extra arguments".into());
             }
-            let mut src = vec![0; RGBA_BYTES];
-            test_chart(&mut src)?;
-            let mut out = vec![0; FRAME_BYTES];
-            encode(&src, &mut out, rotation)?;
-            use std::io::Write;
-            let mut writer = BufWriter::new(File::create_new(Path::new(&bmp))?);
-            write_bmp(&mut writer, &src)?;
-            writer.flush()?;
-            let mut writer = File::create_new(Path::new(&binary))?;
-            writer.write_all(&out)?;
+            render::export(Path::new(&bmp), Path::new(&binary), rotation)?;
             println!(
                 "Offline: 960x360 BMP and {}-byte VK03 wire frame; no USB access.",
-                out.len()
+                FRAME_BYTES
             );
         }
         Some("probe") if args.next().is_none() => {

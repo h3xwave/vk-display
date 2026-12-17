@@ -12,7 +12,7 @@ use crate::{
 use interprocess::local_socket::prelude::*;
 use std::{
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -68,17 +68,72 @@ impl Default for Options {
 }
 
 #[derive(Debug)]
+struct PendingSave {
+    due: Instant,
+    retry_after: Duration,
+    error: Option<String>,
+}
+
+#[derive(Debug)]
 struct Version {
     number: u64,
-    dirty: bool,
+    // An accepted revision stays dirty (and scheduled) until it reaches disk.
+    pending: Option<PendingSave>,
 }
 impl Version {
+    fn new(number: u64) -> Self {
+        Self {
+            number,
+            pending: None,
+        }
+    }
+
     fn accept(&mut self, base: u64) -> io::Result<()> {
         if base != self.number {
             return Err(io::Error::other("配置已被其他编辑器修改，请刷新后重试"));
         }
         self.number += 1;
-        self.dirty = true;
+        // Debounce normal edits. Once a write fails, keep its retry deadline:
+        // more edits must neither postpone recovery nor defeat the backoff.
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|save| save.error.is_none())
+        {
+            self.pending = Some(PendingSave {
+                due: Instant::now() + Duration::from_millis(300),
+                retry_after: Duration::from_secs(1),
+                error: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, cfg: &Config, path: &Path) -> io::Result<()> {
+        if let Err(e) = cfg.save(path) {
+            if let Some(pending) = &mut self.pending {
+                pending.error = Some(format!("保存失败：{e}"));
+                pending.due = Instant::now() + pending.retry_after;
+                pending.retry_after = (pending.retry_after * 2).min(Duration::from_secs(30));
+            }
+            return Err(e);
+        }
+        self.pending = None;
+        Ok(())
+    }
+
+    fn autosave(&mut self, cfg: &Config, path: &Path, now: Instant) {
+        if self.pending.as_ref().is_some_and(|p| now >= p.due) {
+            // save records the diagnostic and reschedules a failed write.
+            let _ = self.save(cfg, path);
+        }
+    }
+
+    fn request_quit(&mut self, cfg: &Config, path: &Path, quit: &AtomicBool) -> io::Result<()> {
+        if self.pending.is_some() {
+            self.save(cfg, path)?;
+        }
+        quit.store(true, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -438,10 +493,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
         Config::load(&p)?
     };
     let trace = opts.demo && std::env::var_os("VK_DISPLAY_MOCK_TRACE").is_some();
-    let mut version = Version {
-        number: 1,
-        dirty: false,
-    };
+    let mut version = Version::new(1);
     let profile_root = p
         .parent()
         .ok_or_else(|| io::Error::other("profile must have a directory"))?;
@@ -534,7 +586,6 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     let mut frozen_seen = None::<Instant>;
     let mut paused = false;
     let mut black_resume = BlackResume::default();
-    let mut save_due: Option<Instant> = None;
     let mut diagnostics = None;
     let mut map: Option<(String, FrameWriter)> = None;
     let mut last_preview: Option<Instant> = None;
@@ -606,7 +657,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     sleep_edge |= suspended && !sleeping && sleep_enabled(&cfg);
                     sleeping = suspended;
                 }
-                Event::Quit => quit.store(true, Ordering::Relaxed),
+                Event::Quit => match version.request_quit(&cfg, &p, &quit) {
+                    Ok(()) => break,
+                    Err(_) => desktop.quit_save_failed(),
+                },
                 Event::SessionEnd(ack) => {
                     session_ack = Some(ack);
                     quit.store(true, Ordering::Relaxed);
@@ -622,7 +676,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 }
                 Event::Pause => {
                     if black_resume.cancel() {
-                        if let Err(e) = sink.control(|q| q.black = black) {
+                        if let Err(e) = sink.set_masks(paused, black, automatic_blank.active()) {
                             diagnostics = Some(e.to_string());
                         }
                         continue;
@@ -649,10 +703,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         output_stopped(&cfg, &session_blank, sleeping, paused, black),
                         &mut reading,
                     );
-                    if let Err(e) = sink.control(|q| {
-                        q.pause = paused;
-                        q.black = black;
-                    }) {
+                    if let Err(e) = sink.set_masks(paused, black, automatic_blank.active()) {
                         diagnostics = Some(e.to_string());
                     }
                     controls_changed = true;
@@ -683,7 +734,6 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                                     output_stopped(&cfg, &session_blank, sleeping, paused, black),
                                     &mut reading,
                                 );
-                                save_due = Some(now + Duration::from_millis(300));
                                 updated = true;
                                 controls_changed = true;
                                 sensor_due = now;
@@ -721,7 +771,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 updated |= local_json.bind_output(rotation.output(&cfg), true, &mut reading);
                 image_clock.stop(now);
             }
-            if let Err(e) = sink.control(|q| q.automatic_blank = auto_blank) {
+            if let Err(e) = sink.set_masks(paused, black, auto_blank) {
                 diagnostics = Some(e.to_string());
             }
             controls_changed = true;
@@ -866,16 +916,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             rate_start = now;
             health_due = now + Duration::from_secs(1);
         }
-        if save_due.is_some_and(|when| now >= when) {
-            match cfg.save(&p) {
-                Ok(()) => {
-                    version.dirty = false;
-                    diagnostics = None;
-                }
-                Err(e) => diagnostics = Some(format!("保存失败：{e}")),
-            }
-            save_due = None;
-        }
+        version.autosave(&cfg, &p, now);
         let resume_ready = paused && black_resume.ready(output_black);
         let redraw_now = resume_ready || controls_changed || (night_level_changed && !output_black);
         gif_rates_dirty |= controls_changed || resume_ready;
@@ -1007,7 +1048,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     }
                     Err(e) => {
                         // The worker is gone, so no ordinary pixels were sent.
-                        let _ = sink.control(|q| q.pause = true);
+                        let _ = sink.set_masks(true, black, auto_blank);
                         diagnostics = Some(e.to_string());
                         false
                     }
@@ -1035,6 +1076,8 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     sink.latest(frame_no, &frame, output_black);
                 }
             } else if !resume_committed && controls_changed && !paused && !output_black {
+                // A mask release still needs a complete replacement even if
+                // the editor's pixels (e.g. a pure black canvas) did not change.
                 sink.latest(frame_no, &frame, false);
             }
             updated = false;
@@ -1375,7 +1418,6 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         }
                         updated = true;
                         controls_changed = true;
-                        save_due = Some(now + Duration::from_millis(300));
                     }
                 }
                 Request::HoldPageRotation {
@@ -1398,16 +1440,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                         );
                     }
                 }
-                Request::Save => match cfg.save(&p) {
-                    Ok(()) => {
-                        version.dirty = false;
-                        save_due = None;
-                        diagnostics = None;
+                Request::Save => {
+                    if let Err(e) = version.save(&cfg, &p) {
+                        response = Response::err(e);
                     }
-                    Err(e) => response = Response::err(e),
-                },
+                }
                 Request::Pause => {
-                    let cancelled = black_resume.cancel();
+                    black_resume.cancel();
                     if !paused {
                         frozen = (frame_no != 0).then(|| frame.clone());
                         frozen_page = frozen.as_ref().and(presented_page.clone());
@@ -1421,12 +1460,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     banner.dismiss(&mut renderer);
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
-                    if let Err(e) = sink.control(|q| {
-                        q.pause = true;
-                        if cancelled {
-                            q.black = black;
-                        }
-                    }) {
+                    if let Err(e) = sink.set_masks(paused, black, auto_blank) {
                         response = Response::err(e);
                     }
                 }
@@ -1446,10 +1480,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                             output_stopped(&cfg, &session_blank, sleeping, paused, black),
                             &mut reading,
                         );
-                        if let Err(e) = sink.control(|q| {
-                            q.pause = false;
-                            q.black = false;
-                        }) {
+                        if let Err(e) = sink.set_masks(paused, black, auto_blank) {
                             response = Response::err(e);
                         }
                         controls_changed = true;
@@ -1463,7 +1494,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     banner.dismiss(&mut renderer);
                     image_clock.stop(Instant::now());
                     rotation.restart_wait();
-                    if let Err(e) = sink.control(|q| q.black = true) {
+                    if let Err(e) = sink.set_masks(paused, black, auto_blank) {
                         response = Response::err(e);
                     }
                     controls_changed = true;
@@ -1474,20 +1505,14 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     }
                     Err(e) => response = Response::err(e),
                 },
-                Request::Quit => quit.store(true, Ordering::Relaxed),
-                Request::QuitMock { instance: expected } => {
-                    if !mock_restart_allowed(opts.usb, &instance, &expected) {
-                        response = Response::err("只允许重启当前已确认的模拟后台");
-                    } else {
-                        let saved = if version.dirty { cfg.save(&p) } else { Ok(()) };
-                        match saved {
-                            Ok(()) => {
-                                version.dirty = false;
-                                save_due = None;
-                                quit.store(true, Ordering::Relaxed);
-                            }
-                            Err(e) => response = Response::err(format!("重启前保存失败：{e}")),
-                        }
+                Request::QuitMock {
+                    instance: ref expected,
+                } if !mock_restart_allowed(opts.usb, &instance, expected) => {
+                    response = Response::err("只允许重启当前已确认的模拟后台");
+                }
+                Request::Quit | Request::QuitMock { .. } => {
+                    if let Err(e) = version.request_quit(&cfg, &p, &quit) {
+                        response = Response::err(format!("退出前保存失败，后台仍在运行：{e}"));
                     }
                 }
 
@@ -1564,7 +1589,7 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     daemon_build: vk_core::build_commit().map(str::to_owned),
                     instance: instance.clone(),
                     revision: version.number,
-                    persisted: !version.dirty,
+                    persisted: version.pending.is_none(),
                     config: cfg.clone(),
                     reading: sampling.status_reading(&reading),
                     device: health.desc,
@@ -1578,8 +1603,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                     sleep_blanked: sleep_supported.then_some(sleep_blanked),
                     demo: opts.demo,
                     mock: !opts.usb,
-                    diagnostic: diagnostics
-                        .clone()
+                    diagnostic: version
+                        .pending
+                        .as_ref()
+                        .and_then(|p| p.error.clone())
+                        .or_else(|| diagnostics.clone())
                         .or_else(|| renderer.wallpaper_warning.clone()),
                     doctor: health.doctor,
                     working_set: ws,
@@ -1633,6 +1661,10 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             {
                 eprintln!("mock response failed: {e}");
             }
+            // No later request in this batch may dirty the revision we just saved.
+            if quit.load(Ordering::Relaxed) {
+                break;
+            }
         }
         if quit.load(Ordering::Relaxed) {
             break;
@@ -1652,7 +1684,12 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     if let Some(ack) = session_ack {
         let _ = ack.try_send(());
     }
-    let save = if version.dirty { cfg.save(&p) } else { Ok(()) };
+    // Session end and external termination still get a final best-effort write.
+    let save = if version.pending.is_some() {
+        cfg.save(&p)
+    } else {
+        Ok(())
+    };
     log_event(profile_root, &format!("daemon stopped: {result:?}"));
     save
 }
@@ -2550,7 +2587,7 @@ mod tests {
     fn batched_resume_then_pause_keeps_black_without_advancing_until_the_real_resume() {
         let mut sink = Sink::new(false).unwrap();
         sink.hard = true; // Inspect the normal USB worker mailbox without opening a device.
-        sink.control(|q| q.pause = true).unwrap();
+        sink.set_masks(true, false, false).unwrap();
         let mut action = BlackResume::default();
         let mut black = vec![0; RGBA_BYTES];
         let mut color = vec![0; RGBA_BYTES];
@@ -3112,10 +3149,7 @@ mod tests {
             let mut reading = Reading::default();
             let mut source = crate::local_json::Source::test_settings(&["work", "app"]);
             let mut renderer = Renderer::new();
-            let mut version = Version {
-                number: 7,
-                dirty: false,
-            };
+            let mut version = Version::new(7);
             let bind = |source: &mut crate::local_json::Source,
                         rotation: &Rotation,
                         working: &Config,
@@ -3146,7 +3180,7 @@ mod tests {
                     .is_err()
                 );
                 assert_eq!(version.number, 7);
-                assert!(!version.dirty);
+                assert!(version.pending.is_none());
                 assert!(!rotation.status().held);
                 assert_eq!(rotation.page(), Some("App view"));
                 assert_eq!(source.test_keys(), ["app"]);
@@ -3171,7 +3205,7 @@ mod tests {
             initial.presets[which].apply(&mut next);
             accept_config_update(&mut working, next, &mut version, 8, &mut rotation, true).unwrap();
             assert_eq!(version.number, 9);
-            assert!(version.dirty && rotation.status().held);
+            assert!(version.pending.is_some() && rotation.status().held);
             assert_eq!(rotation.page(), None);
             assert_eq!(working.display.flip, flipped);
             assert_eq!(working.display.color.gamma_pct, 150);
@@ -3537,10 +3571,7 @@ mod tests {
         use vk_core::ipc::RuntimePermission;
 
         let mut cfg = Config::default();
-        let mut version = Version {
-            number: 1,
-            dirty: false,
-        };
+        let mut version = Version::new(1);
         let mut rotation = Rotation::with_app_source(false);
         let mut spectrum = crate::output_spectrum::Session::new(true);
         let instance = "current-daemon-run";
@@ -4550,14 +4581,70 @@ mod tests {
     }
 
     #[test]
+    fn failed_save_keeps_changes_and_blocks_quit_until_persisted() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(random_id().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // A directory cannot be atomically replaced by a file, even as root.
+        fs::create_dir(&path).unwrap();
+        let quit = AtomicBool::new(false);
+        let mut cfg = Config::default();
+        cfg.display.flip = true;
+        let mut version = Version::new(1);
+        version.accept(1).unwrap();
+        let due = version.pending.as_ref().unwrap().due;
+        version.autosave(&cfg, &path, due);
+        let retry = version.pending.as_ref().unwrap();
+        assert!(retry.error.as_deref().unwrap().contains("保存失败"));
+        assert!(retry.due > due);
+        assert_eq!(retry.retry_after, Duration::from_secs(2));
+        let retry_due = retry.due;
+        // More edits during an outage keep the scheduled retry and save the
+        // latest revision, not a snapshot of the first failed write.
+        version.accept(2).unwrap();
+        cfg.display.dirty_check = !cfg.display.dirty_check;
+        assert_eq!(version.pending.as_ref().unwrap().due, retry_due);
+        assert!(version.request_quit(&cfg, &path, &quit).is_err());
+        assert!(!quit.load(Ordering::Relaxed));
+
+        fs::remove_dir(&path).unwrap();
+        let due = version.pending.as_ref().unwrap().due;
+        version.autosave(&cfg, &path, due - Duration::from_millis(1));
+        assert!(!path.exists());
+        version.autosave(&cfg, &path, due);
+        assert!(version.pending.is_none());
+        assert_eq!(Config::load(&path).unwrap(), cfg);
+
+        // Quit must flush a new edit even if its timer has not fired.
+        version.accept(3).unwrap();
+        cfg.display.flip = false;
+        version.request_quit(&cfg, &path, &quit).unwrap();
+        assert!(quit.load(Ordering::Relaxed));
+        assert!(version.pending.is_none());
+        assert!(!Config::load(&path).unwrap().display.flip);
+        fs::remove_file(path).unwrap();
+        // Failed writes must not leave temporary files.
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn clean_quit_does_not_write_a_config() {
+        let quit = AtomicBool::new(false);
+        let path = std::env::temp_dir().join(random_id().unwrap());
+        Version::new(1)
+            .request_quit(&Config::default(), &path, &quit)
+            .unwrap();
+        assert!(quit.load(Ordering::Relaxed));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn rejects_outdated_edit() {
-        let mut v = Version {
-            number: 1,
-            dirty: false,
-        };
+        let mut v = Version::new(1);
         v.accept(1).unwrap();
         assert!(v.accept(1).is_err());
         assert_eq!(v.number, 2);
-        assert!(v.dirty);
+        assert!(v.pending.is_some());
     }
 }

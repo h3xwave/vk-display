@@ -5,6 +5,7 @@ mod calibration;
 mod canvas_pages;
 mod canvas_stage;
 mod card_temperature;
+mod close;
 mod diagnostic_export;
 mod dual_fan;
 mod image_card;
@@ -291,6 +292,8 @@ struct App {
     pending_since: Option<Instant>,
     pending_manual_preset: bool,
     draft_base: Option<DraftBase>,
+    unpersisted: Option<DraftBase>,
+    close: close::Close,
     draft_error: Option<String>,
     media_ticket: u64,
     media_flight: Option<MediaFlight>,
@@ -380,6 +383,8 @@ impl App {
             pending_since: None,
             pending_manual_preset: false,
             draft_base: None,
+            unpersisted: None,
+            close: close::Close::Open,
             draft_error: None,
             media_ticket: 0,
             media_flight: None,
@@ -517,12 +522,15 @@ impl App {
                 self.texture = Some(ctx.load_texture("daemon_rgba", frame.image, FILTER));
             }
         }
+        self.submit_draft(false);
+    }
+    fn submit_draft(&mut self, flush: bool) {
         if self.online
             && !self.inflight
             && !self.draft_conflicted()
             && self
                 .pending_since
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(55))
+                .is_some_and(|t| flush || t.elapsed() >= Duration::from_millis(55))
             && let Some(DraftBase::Known { instance, revision }) = &self.draft_base
         {
             let request = Request::Update {
@@ -596,6 +604,19 @@ impl App {
             self.sensor_page = None;
             self.sensor_refresh = None;
         }
+        // Update accepts a revision before it reaches disk. Keep our copy until
+        // that revision is persisted, even across a daemon restart.
+        if let Some(base) = &self.unpersisted {
+            if !base.matches(&s) {
+                self.draft_base = self.unpersisted.take();
+                self.save_next = false;
+            } else if s.persisted {
+                // A status poll can confirm the write in the same UI pass
+                // as the Update reply, before the queued Save is submitted.
+                self.unpersisted = None;
+                self.save_next = false;
+            }
+        }
         if self.draft_base.is_none() {
             if self
                 .state
@@ -630,6 +651,11 @@ impl App {
                     self.draft_base = Some(DraftBase::from_state(Some(&s)));
                 } else {
                     self.draft_base = None;
+                    self.unpersisted = (!s.persisted).then(|| DraftBase::from_state(Some(&s)));
+                    // A close flushes only the latest accepted draft, never an
+                    // intermediate revision or one already confirmed on disk.
+                    self.save_next |=
+                        !s.persisted && matches!(self.close, close::Close::Waiting(_));
                     self.draft = s.config.clone();
                 }
                 self.apply_status(*s);
@@ -640,6 +666,7 @@ impl App {
     fn mark_draft_edited(&mut self, now: Instant) {
         self.draft_base
             .get_or_insert_with(|| DraftBase::from_state(self.state.as_ref()));
+        self.unpersisted = None;
         self.pending_since = Some(now);
         self.draft_error = None;
     }
@@ -651,6 +678,7 @@ impl App {
             self.placement_focus = None;
             self.active = self.active.min(self.draft.cards.len().saturating_sub(1));
             self.draft_base = None;
+            self.unpersisted = None;
             self.draft_error = None;
             self.pending_since = None;
             self.pending_manual_preset = false;
@@ -1693,6 +1721,9 @@ impl App {
         }
     }
     fn draw_workspace(&mut self, ctx: &egui::Context) {
+        if matches!(self.close, close::Close::Discard) {
+            return;
+        }
         self.poll(ctx);
         self.begin_local_banner_input(ctx);
         if self.view != View::Themes {
@@ -1804,6 +1835,7 @@ impl App {
         }
         self.history_step = false;
         if self.online
+            && matches!(self.close, close::Close::Open)
             && (!ctx.wants_keyboard_input()
                 || self.placement_has_focus(ctx) && self.placement_keys_available(ctx))
             && !self.theme_preview.is_open()
@@ -2239,6 +2271,8 @@ impl App {
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.history.end_gesture();
         }
+        // An edit and the native close request can arrive in the same frame.
+        self.close_editor(ctx);
         if let Some(p) = &self.smoke {
             let done =
                 self.smoke_revision

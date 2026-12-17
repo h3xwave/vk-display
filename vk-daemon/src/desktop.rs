@@ -66,13 +66,22 @@ impl Desktop {
     }
 
     pub fn stale_menu(&self) {
+        self.notify("预设已更新，未切换布局。请重新打开托盘菜单。");
+    }
+
+    pub fn quit_save_failed(&self) {
+        self.notify("配置保存失败，后台仍在运行。请检查配置目录后重试退出。");
+    }
+
+    fn notify(&self, message: &str) {
         let mut n: NOTIFYICONDATAW = unsafe { zeroed() };
         n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         n.hWnd = self.hwnd as HWND;
         n.uID = 1;
         n.uFlags = NIF_INFO;
-        let hint = w("预设已更新，未切换布局。请重新打开托盘菜单。");
-        n.szInfo[..hint.len()].copy_from_slice(&hint);
+        let hint = w(message);
+        let len = hint.len().min(n.szInfo.len() - 1);
+        n.szInfo[..len].copy_from_slice(&hint[..len]);
         let title = w("VK Display");
         n.szInfoTitle[..title.len()].copy_from_slice(&title);
         unsafe {

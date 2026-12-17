@@ -402,6 +402,7 @@ pub fn production(
     rx: std::sync::mpsc::Receiver<()>,
     started: std::sync::mpsc::SyncSender<()>,
 ) {
+    use crate::sink::Keepalive;
     use vk_core::{ipc::FrameStageTime, recovery::ReconnectGate};
     let mut gate = ReconnectGate::default();
     // Locals drop in reverse order: always release the panel before its owner.
@@ -418,11 +419,10 @@ pub fn production(
     let mut dirty = false;
     let mut rgb_frame_no = None;
     let mut was_black = false;
-    let mut alive_due = Instant::now();
+    let mut keepalive = Keepalive::default();
     let mut check_due = Instant::now();
     let mut resend_due = Instant::now();
     let mut last_check_ok = false;
-    let mut had_payload = false;
     loop {
         let (q, buf) = {
             let mut m = mail.lock().unwrap();
@@ -472,7 +472,6 @@ pub fn production(
         }
         if q.reconnect || q.wake {
             let deadline = gate.release(&mut panel);
-            had_payload = false;
             health
                 .lock()
                 .unwrap()
@@ -487,7 +486,6 @@ pub fn production(
                     if panel.is_some() {
                         let deadline = gate.release(&mut panel);
                         health.lock().unwrap().cooldown_until = Some(deadline);
-                        had_payload = false;
                     }
                     let mut h = health.lock().unwrap();
                     h.fault = Some("blocked");
@@ -504,7 +502,7 @@ pub fn production(
                 Ok(p) => {
                     panel = Some(p);
                     dirty = true;
-                    had_payload = false;
+                    keepalive = Keepalive::default();
                     let mut h = health.lock().unwrap();
                     h.fault = None;
                     h.cooldown_until = None;
@@ -519,14 +517,18 @@ pub fn production(
                 }
             }
         }
+        let mut wait = Duration::from_millis(40);
         if let Some(p) = panel.as_mut() {
             let send = q.should_send(rgb_frame_no.is_some(), dirty, now >= resend_due);
-            let mut confirmed = false;
             let mut encoded = None;
-            let result = if send {
-                guard().and_then(|_| {
+            let result: io::Result<()> = (|| {
+                // Service a due HID report even when a new bulk frame is ready.
+                // Failure stops both transfers and enters the normal cooldown.
+                keepalive.poll(Instant::now, || p.keepalive())?;
+                if send {
+                    guard()?;
                     let (packet, elapsed_us) = q
-                        .wire_frame(dirty || !had_payload, &rgb, &mut wire, &black)
+                        .wire_frame(dirty, &rgb, &mut wire, &black)
                         .map_err(ioerr)?;
                     encoded =
                         rgb_frame_no
@@ -536,32 +538,25 @@ pub fn production(
                                 elapsed_us,
                             });
                     p.frame(packet)?;
-                    confirmed = true;
-                    Ok(())
-                })
-            } else if had_payload && now >= alive_due {
-                p.keepalive()
-            } else {
+                }
                 Ok(())
-            };
+            })();
             match result {
                 Ok(()) => {
-                    if confirmed {
-                        had_payload = true;
+                    if send {
+                        let finished = Instant::now();
+                        keepalive.frame_sent(finished);
                         dirty = false;
-                        resend_due = Instant::now() + Duration::from_secs(1);
+                        resend_due = finished + Duration::from_secs(1);
                         let mut h = health.lock().unwrap();
                         h.count += 1;
                         h.last_encode = encoded.or(h.last_encode);
                         h.desc = "已发送到 MS9132".into();
                     }
-                    if had_payload && now >= alive_due || confirmed {
-                        alive_due = Instant::now() + KEEPALIVE;
-                    }
+                    wait = keepalive.limit_wait(Instant::now(), wait);
                 }
                 Err(e) => {
                     let deadline = gate.release(&mut panel);
-                    had_payload = false;
                     let mut h = health.lock().unwrap();
                     h.last_encode = encoded.or(h.last_encode);
                     h.set_cooldown(deadline, format!("传输停止／冷却：{e}"));
@@ -569,7 +564,7 @@ pub fn production(
             }
         }
         if matches!(
-            rx.recv_timeout(Duration::from_millis(40)),
+            rx.recv_timeout(wait),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         ) {
             return;
