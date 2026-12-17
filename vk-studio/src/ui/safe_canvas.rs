@@ -40,7 +40,7 @@ impl Preview {
         ui.add_space(10.);
     }
 
-    fn open(&mut self, ctx: &egui::Context) {
+    pub(super) fn open(&mut self, ctx: &egui::Context) {
         self.open = true;
         if !matches!(self.frame, Frame::Empty) {
             return;

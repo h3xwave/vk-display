@@ -507,7 +507,13 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     if opts.boot_profile {
         event_log::record(profile_root, "protected boot profile started; IPC disabled");
     }
-    let instance = random_id()?;
+    let launch_instance = managed_mock_instance(
+        opts.usb,
+        opts.boot_profile,
+        std::env::var(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV).ok(),
+    );
+    let studio_managed = launch_instance.is_some();
+    let instance = launch_instance.map_or_else(random_id, Ok)?;
     let mut sink = Sink::new(opts.usb)?;
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
@@ -1518,7 +1524,21 @@ pub fn run(mut opts: Options) -> io::Result<()> {
                 } if !mock_restart_allowed(opts.usb, &instance, expected) => {
                     response = Response::err("只允许重启当前已确认的模拟后台");
                 }
-                Request::Quit | Request::QuitMock { .. } => {
+                Request::QuitMockAt {
+                    instance: ref expected,
+                    revision,
+                } if !mock_mode_switch_allowed(
+                    studio_managed,
+                    opts.usb,
+                    &instance,
+                    expected,
+                    &version,
+                    revision,
+                ) =>
+                {
+                    response = Response::err("已保存的模拟后台或配置已变化，未切换模式");
+                }
+                Request::Quit | Request::QuitMock { .. } | Request::QuitMockAt { .. } => {
                     if let Err(e) = version.request_quit(&cfg, &p, &quit) {
                         response = Response::err(format!("退出前保存失败，后台仍在运行：{e}"));
                     }
@@ -1890,6 +1910,72 @@ fn rejects_unconfirmed_changed_and_demo_autostart_targets() {
 
 fn mock_restart_allowed(usb: bool, current: &str, expected: &str) -> bool {
     !usb && current == expected
+}
+
+fn managed_mock_instance(
+    usb: bool,
+    boot_profile: bool,
+    launch_id: Option<String>,
+) -> Option<String> {
+    launch_id.filter(|id| {
+        !usb && !boot_profile
+            && id.len() == 32
+            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn mock_mode_switch_allowed(
+    studio_managed: bool,
+    usb: bool,
+    current: &str,
+    expected: &str,
+    version: &Version,
+    revision: u64,
+) -> bool {
+    studio_managed
+        && mock_restart_allowed(usb, current, expected)
+        && version.number == revision
+        && version.pending.is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn switching_modes_requires_the_same_saved_mock_revision() {
+    let mut version = Version::new(1);
+    assert!(mock_mode_switch_allowed(true, false, "A", "A", &version, 1));
+    assert!(!mock_mode_switch_allowed(
+        false, false, "A", "A", &version, 1
+    ));
+    assert!(!mock_mode_switch_allowed(true, true, "A", "A", &version, 1));
+    assert!(!mock_mode_switch_allowed(
+        true, false, "B", "A", &version, 1
+    ));
+    version.accept(1).unwrap();
+    assert!(!mock_mode_switch_allowed(
+        true, false, "A", "A", &version, 1
+    ));
+    assert!(!mock_mode_switch_allowed(
+        true, false, "A", "A", &version, 2
+    ));
+    version.pending = None;
+    assert!(!mock_mode_switch_allowed(
+        true, false, "A", "A", &version, 1
+    ));
+    assert!(mock_mode_switch_allowed(true, false, "A", "A", &version, 2));
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_software_daemon_can_use_a_well_formed_studio_launch_instance() {
+    let id = "6d".repeat(16);
+    assert_eq!(
+        managed_mock_instance(false, false, Some(id.clone())),
+        Some(id.clone())
+    );
+    assert!(managed_mock_instance(true, false, Some(id.clone())).is_none());
+    assert!(managed_mock_instance(false, true, Some(id)).is_none());
+    assert!(managed_mock_instance(false, false, None).is_none());
+    assert!(managed_mock_instance(false, false, Some("invalid".into())).is_none());
 }
 
 #[cfg(test)]

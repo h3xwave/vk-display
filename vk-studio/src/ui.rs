@@ -13,6 +13,7 @@ mod image_card;
 mod inspector;
 mod local_json;
 mod local_number;
+mod mode_selection;
 mod output_spectrum;
 mod page_rotation;
 mod panels;
@@ -67,6 +68,7 @@ enum Job {
     Media { ticket: u64, request: Request },
     WakePreview,
     RestartMock { instance: String, demo: bool },
+    SwitchSoftwareMode(mode_selection::Plan),
 }
 enum Output {
     Status {
@@ -78,6 +80,7 @@ enum Output {
     Sensors(vk_core::ipc::SensorPage),
     Ack(Box<State>),
     DraftResult(Result<Box<State>, String>),
+    SoftwareModeResult(Result<Box<State>, mode_selection::Fault>),
     MediaResult {
         ticket: u64,
         result: Result<Box<State>, MediaControlError>,
@@ -264,6 +267,8 @@ struct App {
     preview_demand: Arc<AtomicU8>,
     ui_scale: u16,
     confirm_restart: Option<(String, bool)>,
+    software_mode_dialog: Option<mode_selection::Dialog>,
+    software_owned_instance: Option<String>,
     appearance: Appearance,
     accent: usize,
     search: String,
@@ -349,6 +354,8 @@ impl App {
             preview_demand: Arc::new(AtomicU8::new(PREVIEW_CANVAS)),
             ui_scale: runtime::ui_scale(preferences.ui_scale),
             confirm_restart: None,
+            software_mode_dialog: None,
+            software_owned_instance: None,
             appearance: match preferences.appearance.as_deref() {
                 Some("light") => Appearance::Light,
                 Some("system") => Appearance::System,
@@ -474,6 +481,7 @@ impl App {
                     self.error = None;
                 }
                 Output::DraftResult(result) => self.apply_draft_result(result),
+                Output::SoftwareModeResult(result) => self.finish_software_mode(result),
                 Output::MediaResult { ticket, result } => {
                     if self
                         .media_flight
@@ -690,12 +698,6 @@ impl App {
             self.pending_since = None;
             self.pending_manual_preset = false;
             self.save_next = false;
-        }
-    }
-    fn launch_mock(&mut self, demo: bool) {
-        let r = runtime::launch_mock_at(&self.path, demo);
-        if let Err(e) = r {
-            self.error = Some(format!("无法启动模拟后台：{e}"));
         }
     }
     fn reset_placement_gesture(&mut self, ctx: &egui::Context) {
@@ -1250,6 +1252,9 @@ impl App {
     }
 
     fn device(&mut self, ui: &mut egui::Ui, paint: Paint) {
+        if self.software_mode_dialog.is_some() {
+            return;
+        }
         self.page_rotation_settings(ui, paint);
         self.app_page_settings(ui, paint);
         self.live_banner_test_button(ui, paint);
@@ -1847,6 +1852,7 @@ impl App {
         self.history_step = false;
         if self.online
             && matches!(self.close, close::Close::Open)
+            && self.software_mode_dialog.is_none()
             && (!ctx.wants_keyboard_input()
                 || self.placement_has_focus(ctx) && self.placement_keys_available(ctx))
             && !self.theme_preview.is_open()
@@ -2011,20 +2017,9 @@ impl App {
                 .frame(paint.panel(paint.inspector, 11))
                 .show(ctx, |u| {
                     u.label("预览只在软件窗口显示，不会写入 USB 设备。");
-                    u.horizontal_wrapped(|u| {
-                        if u.button("用本机数据预览")
-                            .on_hover_text("读取本机传感器数据，模拟屏幕输出。")
-                            .clicked()
-                        {
-                            self.launch_mock(false);
-                        }
-                        if u.button("用样例数据演练")
-                            .on_hover_text("显示样例读数，不显示本机实时数据。")
-                            .clicked()
-                        {
-                            self.launch_mock(true);
-                        }
-                    });
+                    if u.button("选择软件预览或样例演练…").clicked() {
+                        self.open_software_mode();
+                    }
                 });
         }
         if !self.inflight && (self.draft_conflicted() || self.draft_error.is_some()) {
@@ -2253,6 +2248,7 @@ impl App {
             .map(|s| (s.instance.as_str(), &s.reading));
         self.touch_preview
             .show(ctx, paint, self.view == View::Device, touch_reading);
+        self.show_software_mode(ctx, paint);
         if self.view != View::Canvas {
             self.reset_placement_gesture(ctx);
         }
@@ -2461,6 +2457,7 @@ fn worker(
     let mut connected = false;
     let mut stream = 0u64;
     let mut instance: Option<String> = None;
+    let mut software_child = mode_selection::ManagedChild::default();
     let notify = |o| {
         if tx.send(o).is_ok() {
             ctx.request_repaint();
@@ -2478,6 +2475,17 @@ fn worker(
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if let Some(Job::SwitchSoftwareMode(plan)) = job {
+            let result = mode_selection::transition(&path, plan, &mut software_child);
+            if result.is_ok() {
+                connected = false;
+                map = None;
+                seq = 0;
+            }
+            notify(Output::SoftwareModeResult(result));
+            status_at = Instant::now();
+            continue;
+        }
         let draft_update = matches!(job, Some(Job::DraftUpdate(_)));
         let ep = match Endpoint::client(&path) {
             Ok(e) => e,
@@ -2588,6 +2596,7 @@ fn worker(
                 }
                 status_at = Instant::now();
             }
+            Some(Job::SwitchSoftwareMode(_)) => unreachable!("handled before opening an endpoint"),
             None => {}
         }
         if Instant::now() >= status_at {

@@ -69,6 +69,7 @@ impl App {
                 "实体 USB"
             }
         });
+        let mut show_modes = false;
         u.menu_button(label, |u| {
             u.label(format!("Studio {local} · 后台 {remote}"));
             if mismatch {
@@ -120,9 +121,16 @@ impl App {
             } else if state.is_some_and(|s| !s.mock) {
                 u.small("实体 USB 后台不会从这里重启。");
             }
+            if u.button("选择软件预览或样例演练…").clicked() {
+                show_modes = true;
+                u.close();
+            }
         })
         .response
         .on_hover_text(format!("Studio {local} · 后台 {remote}"));
+        if show_modes {
+            self.open_software_mode();
+        }
     }
 
     pub(super) fn restart_dialog(&mut self, ctx: &egui::Context) {
@@ -315,15 +323,40 @@ fn diagnostic_text(
     text
 }
 
-pub(super) fn launch_mock_at(path: &std::path::Path, demo: bool) -> std::io::Result<()> {
+fn neighboring_daemon() -> std::io::Result<PathBuf> {
     let studio = std::env::current_exe()?;
-    let daemon = studio.with_file_name(if cfg!(windows) {
+    Ok(studio.with_file_name(if cfg!(windows) {
         "vk-daemon.exe"
     } else {
         "vk-daemon"
-    });
+    }))
+}
+
+pub(super) fn launch_mock_at(path: &std::path::Path, demo: bool) -> std::io::Result<()> {
+    mock_command(&neighboring_daemon()?, path, demo)
+        .spawn()
+        .map(|_| ())
+}
+
+pub(super) fn launch_managed_mock_at(
+    path: &std::path::Path,
+    demo: bool,
+    instance: &str,
+) -> std::io::Result<std::process::Child> {
+    mock_command(&neighboring_daemon()?, path, demo)
+        .env(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV, instance)
+        .spawn()
+}
+
+fn mock_command(
+    daemon: &std::path::Path,
+    path: &std::path::Path,
+    demo: bool,
+) -> std::process::Command {
     let mut cmd = std::process::Command::new(daemon);
     cmd.arg("serve").arg("--config").arg(path);
+    // A window launched by an already managed daemon must not reuse its marker.
+    cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV);
     if demo {
         cmd.arg("--demo");
     }
@@ -332,12 +365,30 @@ pub(super) fn launch_mock_at(path: &std::path::Path, demo: bool) -> std::io::Res
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    cmd.spawn().map(|_| ())
+    cmd
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_choices_use_the_existing_mock_command_without_usb_or_boot_flags() {
+        let daemon = std::path::Path::new("vk-daemon");
+        let profile = std::path::Path::new("path with space.toml");
+        for demo in [false, true] {
+            let cmd = mock_command(daemon, profile, demo);
+            let mut expected = vec!["serve", "--config", "path with space.toml"];
+            if demo {
+                expected.push("--demo");
+            }
+            assert_eq!(cmd.get_program(), daemon);
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), expected);
+            assert!(cmd.get_envs().any(|(key, val)| {
+                key == vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV && val.is_none()
+            }));
+        }
+    }
     #[test]
     fn diagnostic_summary_only_copies_whitelisted_operation_fields() {
         let mut state = super::super::tests::state("private-instance", 1);

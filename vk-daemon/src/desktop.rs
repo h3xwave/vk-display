@@ -423,7 +423,8 @@ fn open(d: &mut Local, id: usize) {
         ID_OPEN | ID_MONITOR => {
             if let Ok(exe) = env::current_exe() {
                 let mut cmd = Command::new(exe.with_file_name("vk-studio.exe"));
-                cmd.arg("--config")
+                cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
+                    .arg("--config")
                     .arg(&d.cfg)
                     .creation_flags(CREATE_NO_WINDOW);
                 if id == ID_MONITOR {
@@ -436,7 +437,10 @@ fn open(d: &mut Local, id: usize) {
             if let Ok(root) = win_root()
                 && let Some(dir) = d.cfg.parent()
             {
-                let _ = Command::new(root.join("explorer.exe")).arg(dir).spawn();
+                let _ = Command::new(root.join("explorer.exe"))
+                    .env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
+                    .arg(dir)
+                    .spawn();
             }
         }
         ID_PAUSE => {
@@ -685,7 +689,8 @@ impl crate::startup::Scheduler for LoginTask {
                 .join("System32")
                 .join("schtasks.exe"),
         );
-        cmd.creation_flags(CREATE_NO_WINDOW)
+        cmd.env_remove(vk_core::ipc::MANAGED_MOCK_INSTANCE_ENV)
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

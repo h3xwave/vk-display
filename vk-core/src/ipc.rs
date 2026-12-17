@@ -17,6 +17,8 @@ use std::{
 
 const IO_LIMIT: usize = MAX_CONFIG * 2;
 const TIMEOUT: Duration = Duration::from_millis(1800);
+/// Local launch provenance for a software child; not a profile path or wire field.
+pub const MANAGED_MOCK_INSTANCE_ENV: &str = "VK_DISPLAY_STUDIO_MANAGED_MOCK_INSTANCE";
 const PACKET_TIMEOUT: Duration = Duration::from_millis(700);
 #[cfg(windows)]
 const WINDOWS_WRITE_CHUNK: usize = 256;
@@ -115,6 +117,11 @@ pub enum Request {
     Quit,
     QuitMock {
         instance: String,
+    },
+    /// Retire a Studio-managed software daemon only if the confirmed revision is still saved.
+    QuitMockAt {
+        instance: String,
+        revision: u64,
     },
     MediaControl {
         instance: String,
