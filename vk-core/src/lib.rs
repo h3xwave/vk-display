@@ -24,6 +24,7 @@ pub mod spectrum;
 pub mod text_font;
 pub mod theme_file;
 pub mod theme_package;
+pub mod usb_onboarding;
 pub mod video_wallpaper;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
