@@ -1231,11 +1231,21 @@ fn layer_menu(ui: &mut egui::Ui, cards: &[Card], index: usize) -> Option<LayerAc
         Some(LayerAction::Lock)
     } else {
         let top = cards.len() - 1;
+        // The compositor paints from the bottom layer to the top layer.
+        let up = index + 1;
+        let down = index.saturating_sub(1);
+        let up_blocked = "图层已锁定、已在最上层，或移动后会超过四行";
         [
+            (top, "置顶", reordered(cards, index, top).ok_or(up_blocked)),
             (
-                top,
-                "置顶",
-                reordered(cards, index, top).ok_or("图层已锁定、已在最上层，或移动后会超过四行"),
+                up,
+                "上移一层",
+                reordered(cards, index, up).ok_or(up_blocked),
+            ),
+            (
+                down,
+                "下移一层",
+                reordered(cards, index, down).ok_or("图层已锁定、已在最底层，或移动后会超过四行"),
             ),
             (0, "置底", send_layer_to_bottom(cards, index)),
         ]
