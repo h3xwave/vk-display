@@ -73,10 +73,25 @@ pub(super) fn tokens(text: &str) -> Option<Vec<Range<usize>>> {
     if text.contains(fullwidth_digit) {
         // A fullwidth reading has exactly one compact integer. Do not apply
         // the ASCII path to only part of a line that mixes the two widths.
-        return tight_east_asian_token(text, FULLWIDTH_DIGITS).map(|span| vec![span]);
+        return tight_east_asian_token(text, text.find(fullwidth_digit)?, true)
+            .map(|span| vec![span]);
     }
-    delimited_tokens(text)
-        .or_else(|| tight_east_asian_token(text, ASCII_DIGITS).map(|span| vec![span]))
+    // A newly supported compact signed/decimal value must be the only reading.
+    // Do not let the delimited path select only another reading on that line.
+    if let Some(start) = text.char_indices().find_map(|(start, ch)| match ch {
+        '+' | '-' | '0'..='9' if text[..start].ends_with(han_or_kana) => {
+            let rest = &text[start..];
+            let len = number_len(rest)?;
+            (matches!(ch, '+' | '-') || rest[..len].contains('.')).then_some(start)
+        }
+        _ => None,
+    }) {
+        return tight_east_asian_token(text, start, false).map(|span| vec![span]);
+    }
+    delimited_tokens(text).or_else(|| {
+        tight_east_asian_token(text, text.find(|ch: char| ch.is_ascii_digit())?, false)
+            .map(|span| vec![span])
+    })
 }
 
 fn unit_tail(text: &str) -> Option<&str> {
@@ -132,8 +147,7 @@ fn fullwidth_digit(ch: char) -> bool {
     FULLWIDTH_DIGITS.contains(&ch)
 }
 
-fn tight_east_asian_token(text: &str, digits: RangeInclusive<char>) -> Option<Range<usize>> {
-    let start = text.find(|ch| digits.contains(&ch))?;
+fn tight_east_asian_token(text: &str, start: usize, fullwidth: bool) -> Option<Range<usize>> {
     let label = &text[..start];
     if !label.ends_with(han_or_kana)
         || !label
@@ -142,11 +156,14 @@ fn tight_east_asian_token(text: &str, digits: RangeInclusive<char>) -> Option<Ra
     {
         return None;
     }
-    // This fallback only adds one adjoining unsigned integer. Signed, decimal
-    // and multiple readings still require the standard leading separators.
-    let end = text[start..]
-        .find(|ch| !digits.contains(&ch))
-        .map_or(text.len(), |len| start + len);
+    let rest = &text[start..];
+    let end = start
+        + if fullwidth {
+            // Keep the existing fullwidth path unsigned and integer-only.
+            rest.find(|ch| !fullwidth_digit(ch)).unwrap_or(rest.len())
+        } else {
+            number_len(rest)?
+        };
     let tail = unit_tail(&text[end..])?;
     (!tail.chars().any(char::is_numeric)).then_some(start..end)
 }
@@ -261,6 +278,36 @@ mod tests {
     }
 
     #[test]
+    fn accepts_one_compact_ascii_signed_or_decimal_number_only_with_a_known_unit() {
+        for (line, value) in [
+            ("温度-3.5°C，正常", "-3.5"),
+            ("パワー+11 W。", "+11"),
+            ("功耗52.7 W", "52.7"),
+            ("負荷+0.0%", "+0.0"),
+        ] {
+            let spans = tokens(line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(spans.len(), 1);
+            assert_eq!(&line[spans[0].clone()], value, "{line}");
+        }
+        for line in [
+            "温度-3.5°C，GPU 12 W",
+            "GPU 12 W，温度-3.5°C",
+            "温度-3.5°C，負荷8.2%",
+            "温度-3.5°C，1台",
+            "温度−3.5°C",
+            "温度-.5°C",
+            "温度11.°C",
+            "温度11.5.3°C",
+            "温度-11.5 XYZ",
+            "温度-11.5°Celsius",
+            "温度-11.5°C\u{202e}",
+            "パワー＋11 W",
+        ] {
+            assert!(tokens(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
     fn recognizes_only_one_unmixed_fullwidth_integer_against_a_compact_label() {
         for (line, expected) in [
             ("温度４８°C，正常", "４８"),
@@ -299,9 +346,6 @@ mod tests {
         for line in [
             "CPU11°C",
             "온도11°C",
-            "温度-11°C",
-            "温度+11°C",
-            "温度11.5°C",
             "温度11,000 W",
             "温度11°C，負荷88%",
             "温度11°C，11台",
