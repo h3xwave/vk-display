@@ -854,7 +854,7 @@ impl App {
             })
             .collect();
     }
-    pub(super) fn device_overview(&self, ui: &mut egui::Ui, paint: Paint) {
+    pub(super) fn device_overview(&mut self, ui: &mut egui::Ui, paint: Paint) {
         let state = self.state.as_ref().filter(|_| self.online);
         paint.group(16).show(ui, |u| {
             u.horizontal(|u| {
@@ -890,6 +890,8 @@ impl App {
                 }
             }
         });
+        ui.add_space(8.);
+        self.connection_guide.entry(ui, paint);
         ui.add_space(14.);
     }
     pub(super) fn global_status(&mut self, ui: &mut egui::Ui, paint: Paint) {

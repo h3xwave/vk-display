@@ -6,6 +6,7 @@ mod canvas_pages;
 mod canvas_stage;
 mod card_temperature;
 mod close;
+mod connection_guide;
 mod diagnostic_export;
 mod dual_fan;
 mod image_card;
@@ -283,6 +284,7 @@ struct App {
     theme_io: theme_io::ThemeIo,
     diagnostic_preview: Option<diagnostic_export::Preview>,
     safe_canvas: safe_canvas::Preview,
+    connection_guide: connection_guide::Guide,
     image_import: image_card::Import,
     history: History,
     history_step: bool,
@@ -374,6 +376,7 @@ impl App {
             theme_io: theme_io::ThemeIo::default(),
             diagnostic_preview: None,
             safe_canvas: safe_canvas::Preview::default(),
+            connection_guide: connection_guide::Guide::default(),
             image_import: image_card::Import::default(),
             history: History::default(),
             history_step: false,
@@ -1850,6 +1853,7 @@ impl App {
             && self.diagnostic_preview.is_none()
             && !self.touch_preview.is_open()
             && !self.safe_canvas.is_open()
+            && !self.connection_guide.is_open()
         {
             let undo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
             let redo = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
@@ -2184,10 +2188,11 @@ impl App {
                                         self.safe_canvas.entry(ui, paint);
                                         self.touch_preview.entry(ui, paint, &self.draft);
                                         self.alert_controls(ui, paint);
-                                        // Do not issue live sensor-page requests behind this local preview.
+                                        // Do not issue live sensor-page requests behind these local dialogs.
                                         if self.online
                                             && !self.safe_canvas.is_open()
                                             && !self.touch_preview.is_open()
+                                            && !self.connection_guide.is_open()
                                         {
                                             self.device(ui, paint);
                                         }
@@ -2234,6 +2239,12 @@ impl App {
         }
         self.restart_dialog(ctx);
         self.show_diagnostic_preview(ctx, paint);
+        self.connection_guide.show(
+            ctx,
+            paint,
+            self.view == View::Device,
+            self.state.as_ref().filter(|_| self.online),
+        );
         self.safe_canvas.show(ctx, paint, self.view == View::Device);
         let touch_reading = self
             .state
