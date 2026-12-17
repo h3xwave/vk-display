@@ -1087,10 +1087,11 @@ pub fn run(
                 image_page_changed,
                 controls_changed || resume_ready,
             );
+            let video_card = renderer.video_card_active(output_cfg, profile_root);
             let mut next_motion = FrameMotion::current(
                 output_cfg,
                 &reading,
-                animated_image,
+                animated_image || video_card,
                 paused && !resume_ready,
                 output_black,
                 || {
@@ -1111,7 +1112,7 @@ pub fn run(
             }
             motion = next_motion;
             image_time = image_clock.at(Instant::now(), motion.picture_clock(output_cfg));
-            if motion.image && std::mem::take(&mut gif_rates_dirty) {
+            if motion.image && animated_image && std::mem::take(&mut gif_rates_dirty) {
                 renderer.update_gif_rates(output_cfg, &reading, profile_root, image_time);
                 if !image_page_changed {
                     next_image = renderer.next_image_frame();
@@ -1125,6 +1126,7 @@ pub fn run(
                     || motion.instrument
                     || motion.temperature
                     || image_due
+                    || (motion.image && video_card)
                     || (renderer.loading_video() && !paused && !output_black)
                     || updated
                     || !cfg.display.dirty_check,

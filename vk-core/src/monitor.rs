@@ -715,11 +715,26 @@ fn dim_channel(value: u8, dim: u8) -> u8 {
     (u16::from(value) * u16::from(100 - dim) / 100) as u8
 }
 
+struct VideoCardPlayback {
+    root: PathBuf,
+    name: String,
+    pixels: Option<image::RgbaImage>,
+    requested_at: Option<Duration>,
+}
+
+impl VideoCardPlayback {
+    fn matches(&self, root: &Path, name: &str) -> bool {
+        self.root == root && self.name == name
+    }
+}
+
 pub struct Renderer {
     frame: Pixmap,
     image_cards: crate::image_card::Cache,
     wallpaper: Option<Pixmap>,
     video: crate::video_wallpaper::Player,
+    video_card: Option<VideoCardPlayback>,
+    video_card_tick: Option<Duration>,
     wallpaper_source: Option<Vec<u8>>,
     cached: Option<(PathBuf, Background)>,
     wallpaper_dim: Option<u8>,
@@ -748,6 +763,8 @@ impl Renderer {
             image_cards: Default::default(),
             wallpaper: None,
             video: Default::default(),
+            video_card: None,
+            video_card_tick: None,
             wallpaper_source: None,
             cached: None,
             wallpaper_dim: None,
@@ -856,14 +873,88 @@ impl Renderer {
     /// Immediate control redraws do not advance an animation.
     pub fn set_image_time(&mut self, elapsed: Duration, advance: bool) {
         self.image_cards.set_time(elapsed, advance);
+        self.video_card_tick = advance.then_some(elapsed);
         if advance {
             self.video.set_time(elapsed);
         }
     }
 
-    /// Avoid ticking a failed cache at the animation rate until an explicit reload.
+    fn selected_video_card(config: &Config) -> Option<(usize, &str)> {
+        // A wallpaper wins without opening a second decoder. If a scene
+        // contains copied cards, only the frontmost visible one plays.
+        if !cfg!(any(windows, test)) || crate::video_wallpaper::is_clip(&config.background.path) {
+            return None;
+        }
+        config.cards.iter().enumerate().rev().find_map(|(i, card)| {
+            let image = card.image.as_ref()?;
+            (card.visible
+                && card.metric == Metric::Image
+                && image.opacity > 0
+                && image.video_clip())
+            .then_some((i, image.path.as_str()))
+        })
+    }
+
+    /// Used only on the existing display tick; a failed or invisible clip can
+    /// neither request extra frames nor increase the display cadence.
+    pub fn video_card_active(&self, config: &Config, root: &Path) -> bool {
+        Self::selected_video_card(config).is_some_and(|(_, name)| {
+            !self.video.failed()
+                || !self
+                    .video_card
+                    .as_ref()
+                    .is_some_and(|v| v.matches(root, name))
+        })
+    }
+
+    fn set_video_card(&mut self, config: &Config, root: &Path) -> Option<usize> {
+        let wanted = Self::selected_video_card(config);
+        let current = self.video_card.as_ref();
+        if !match (current, wanted) {
+            (Some(v), Some((_, name))) => v.matches(root, name),
+            (None, None) => true,
+            _ => false,
+        } {
+            self.video.reset();
+            self.video_card = wanted.map(|(_, name)| VideoCardPlayback {
+                root: root.to_owned(),
+                name: name.to_owned(),
+                pixels: None,
+                requested_at: None,
+            });
+        }
+        wanted.map(|(index, _)| index)
+    }
+
+    fn step_video_card(&mut self, fps: u8) {
+        let Some(time) = self.video_card_tick.take() else {
+            return;
+        };
+        let Some(card) = &mut self.video_card else {
+            return;
+        };
+        // An already faster background effect may redraw the card in
+        // between samples; reuse its last pixels and don't queue a decode.
+        let period = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(fps.max(1))));
+        let due = card
+            .requested_at
+            .is_none_or(|at| time.saturating_sub(at) >= period);
+        if due {
+            card.requested_at = Some(time);
+        }
+        if let Ok(Some(frame)) = self.video.update_card(&card.name, &card.root, due) {
+            card.pixels = Some(frame);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn video_player_for_test(&self) -> &crate::video_wallpaper::Player {
+        &self.video
+    }
+
+    /// Avoid ticking a failed wallpaper until an explicit reload.
     pub fn video_failed(&self) -> bool {
-        self.video.failed()
+        self.video_card.is_none() && self.video.failed()
     }
 
     pub fn loading_video(&self) -> bool {
@@ -883,9 +974,15 @@ impl Renderer {
                 || b.wallpaper_fit != background.wallpaper_fit
                 || b.blur != background.blur
         }) {
+            let was_video = self
+                .cached
+                .as_ref()
+                .is_some_and(|(_, b)| crate::video_wallpaper::is_clip(&b.path));
             self.cached = Some((root.to_path_buf(), background.clone()));
             self.wallpaper_dim = None;
-            self.video.reset();
+            if video || was_video {
+                self.video.reset();
+            }
             self.wallpaper_source = match if video {
                 Ok(None)
             } else {
@@ -1060,7 +1157,9 @@ impl Renderer {
         use crate::image_card::ImageSlot;
         use temperature_warning::Tint;
         self.warning_breathing.truncate(c.cards.len());
+        let video_card = self.set_video_card(c, root);
         self.paint_background(&c.background, root);
+        self.step_video_card(c.display.fps);
         effects(&mut self.frame, &c.background, frame_no);
         let bright = c.background.light_lcd;
         let main_ink = if bright {
@@ -1081,7 +1180,7 @@ impl Renderer {
                 .iter()
                 .filter(|card| card.visible)
                 .filter_map(|card| card.image.as_ref())
-                .filter(|image| image.opacity != 0)
+                .filter(|image| image.opacity != 0 && !image.video_clip())
                 .flat_map(|image| {
                     [ImageSlot::Main, ImageSlot::Alternate]
                         .into_iter()
@@ -1095,6 +1194,36 @@ impl Renderer {
             }
             let warning = self.warning_breathing.tint(index, card, r, warning_moment);
             if card.metric == Metric::Image {
+                if let Some(image) = card.image.as_ref().filter(|image| image.video_clip()) {
+                    if image.opacity != 0 {
+                        let message = if video_card == Some(index) {
+                            if let Some(pixels) =
+                                self.video_card.as_ref().and_then(|v| v.pixels.as_ref())
+                            {
+                                crate::image_card::paint_picture(&mut self.frame, b, image, pixels);
+                                continue;
+                            }
+                            if self.video.failed() {
+                                "短视频不可用"
+                            } else {
+                                "等待短视频实时画面"
+                            }
+                        } else if crate::video_wallpaper::is_clip(&c.background.path) {
+                            "已选视频壁纸，短片停用"
+                        } else {
+                            "本页仅播放一个短片"
+                        };
+                        self.txt(
+                            b.x + 8,
+                            b.y + 8,
+                            0,
+                            message,
+                            b.w.saturating_sub(12),
+                            sub_ink,
+                        );
+                    }
+                    continue;
+                }
                 if !card
                     .image
                     .as_ref()

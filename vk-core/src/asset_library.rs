@@ -74,7 +74,8 @@ impl Target {
             Self::Card(slot) => {
                 kind == Kind::Png
                     || (cfg!(windows) && kind == Kind::Svg)
-                    || (slot == ImageSlot::Main && kind == Kind::Gif)
+                    || (slot == ImageSlot::Main
+                        && (kind == Kind::Gif || cfg!(windows) && kind == Kind::Clip))
             }
             Self::Wallpaper => matches!(kind, Kind::Png | Kind::Wallpaper | Kind::Clip),
             Self::Font => cfg!(windows) && kind == Kind::Font,
@@ -85,8 +86,14 @@ impl Target {
     /// renderer’s real limits and decode failures, including when re-selecting
     /// a stale bookmark. A successful font check does not install the font.
     pub fn check(self, name: &str, root: &Path) -> io::Result<Option<image::RgbaImage>> {
-        if !Kind::of(name).is_some_and(|kind| self.permits(kind)) {
-            return Err(io::ErrorKind::InvalidInput.into());
+        let kind = Kind::of(name)
+            .filter(|kind| self.permits(*kind))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if kind == Kind::Clip && self == Self::Card(ImageSlot::Main) {
+            // First-frame validation uses the same bounded profile-local
+            // reader as playback. Do not send this through the image loader.
+            return crate::video_wallpaper::first(name, root)
+                .map(|clip| Some(clip.thumbnail(288, 132).into_rgba8()));
         }
         let path = root.join(name);
         #[cfg(windows)]
@@ -369,7 +376,8 @@ mod tests {
             assert!(target.check(path, &root).unwrap().is_some());
         }
         assert!(main.permits(Kind::Gif) && !alt.permits(Kind::Gif));
-        assert!(Target::Wallpaper.permits(Kind::Clip) && !main.permits(Kind::Clip));
+        assert!(Target::Wallpaper.permits(Kind::Clip) && !alt.permits(Kind::Clip));
+        assert_eq!(main.permits(Kind::Clip), cfg!(windows));
         assert!(!Target::Wallpaper.permits(Kind::Svg));
         assert!(!Target::Font.permits(Kind::Png));
         library.insert(path.into()).unwrap();

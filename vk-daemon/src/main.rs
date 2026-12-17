@@ -281,18 +281,29 @@ fn format_ctl_reply(reply: &mut vk_core::ipc::Response) -> serde_json::Result<St
 // A CLI display projection only. Authorized Studio editing and the working
 // profile retain the selected assets and their text bindings.
 fn redact_ctl_config(config: &mut Config) {
+    for background in std::iter::once(&mut config.background).chain(
+        config
+            .presets
+            .iter_mut()
+            .filter_map(|preset| preset.visual.as_mut().map(|visual| &mut visual.background)),
+    ) {
+        if vk_core::video_wallpaper::is_cache_ref(&background.path) {
+            background.path.clear();
+        }
+    }
     for card in config.cards.iter_mut().chain(
         config
             .presets
             .iter_mut()
             .flat_map(|preset| &mut preset.cards),
     ) {
-        if let Some(rule) = card
-            .image
-            .as_mut()
-            .and_then(|image| image.temperature_swap.as_mut())
-        {
-            rule.alternate_path.clear();
+        if let Some(image) = &mut card.image {
+            if image.video_clip() {
+                image.path.clear();
+            }
+            if let Some(rule) = &mut image.temperature_swap {
+                rule.alternate_path.clear();
+            }
         }
         vk_core::monitor::template::strip_cli_number_binding(&mut card.text_template);
     }
@@ -413,6 +424,28 @@ mod cli_tests {
         assert!(working.to_toml().unwrap().contains("#{cli.value}"));
         saved.apply(&mut working);
         assert_eq!(working.cards[0], saved.cards[0]);
+    }
+
+    #[test]
+    fn ctl_projects_local_video_cache_out_of_active_and_saved_surfaces() {
+        const CLIP: &str = "vk-clip-1a23456789abcdef0123456789abcdef.vkwall";
+        let mut movie = Card::metric(Metric::Image);
+        movie.image.as_mut().unwrap().path = CLIP.into();
+        let mut still = Card::metric(Metric::Image);
+        still.image.as_mut().unwrap().path = "ordinary.png".into();
+        let mut working = Config {
+            cards: vec![movie, still],
+            ..Default::default()
+        };
+        working.background.path = CLIP.into();
+        working.presets = vec![Preset::capture("Local clip".into(), &working)];
+        let mut shown = working.clone();
+        redact_ctl_config(&mut shown);
+        assert!(!serde_json::to_string(&shown).unwrap().contains(CLIP));
+        assert!(shown.background.path.is_empty());
+        assert_eq!(shown.cards[1].image.as_ref().unwrap().path, "ordinary.png");
+        assert_eq!(working.cards[0].image.as_ref().unwrap().path, CLIP);
+        assert_eq!(working.background.path, CLIP);
     }
 
     #[test]

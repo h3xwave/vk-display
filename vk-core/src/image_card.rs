@@ -68,7 +68,9 @@ impl ImageCard {
     pub(crate) fn valid(&self) -> bool {
         (10..=200).contains(&self.scale)
             && self.opacity <= 100
-            && (self.path.is_empty() || local_format(&self.path).is_some())
+            && (self.path.is_empty()
+                || local_format(&self.path).is_some()
+                || cfg!(windows) && self.video_clip())
             && (self.gif_speed_role.is_none() || self.supports_gif_speed())
             && self
                 .gif_speed_bands
@@ -133,6 +135,12 @@ impl ImageCard {
             && packable_static(local_format(&self.path))
             && packable_static(local_format(&rule.alternate_path)))
         .then_some(rule)
+    }
+
+    /// A video card references only the profile-local name minted by the
+    /// existing importer, never the original MP4 path or an arbitrary cache.
+    pub fn video_clip(&self) -> bool {
+        crate::video_wallpaper::is_cache_ref(&self.path)
     }
 
     pub fn supports_gif_speed(&self) -> bool {
@@ -626,58 +634,62 @@ impl Cache {
             }
             None => return false,
         };
-        // Preserve aspect ratio; over 100% zoom crops symmetrically to the card.
-        let (iw, ih) = (f64::from(source.width()), f64::from(source.height()));
-        let fit = (f64::from(tile.w) / iw).min(f64::from(tile.h) / ih);
-        let scale = fit * f64::from(card.scale) / 100.;
-        let (cx, cy) = (
-            f64::from(tile.x) + f64::from(tile.w) / 2.,
-            f64::from(tile.y) + f64::from(tile.h) / 2.,
-        );
-        let right = (tile.x + tile.w).min(WIDTH as u32);
-        let bottom = (tile.y + tile.h).min(HEIGHT as u32);
-        let dst = frame.data_mut().as_chunks_mut::<4>().0;
-        let tint = card.tint;
-        let corner = if card.rounded_clip {
-            rounded_corner(tile)
-        } else {
-            None
-        };
-        for y in tile.y..bottom {
-            let sy = (f64::from(y) + 0.5 - cy) / scale + ih / 2.;
-            if !(0. ..ih).contains(&sy) {
+        paint_picture(frame, tile, card, source);
+        true
+    }
+}
+
+pub(crate) fn paint_picture(frame: &mut Pixmap, tile: Tile, card: &ImageCard, source: &RgbaImage) {
+    // Preserve aspect ratio; over 100% zoom crops symmetrically to the card.
+    let (iw, ih) = (f64::from(source.width()), f64::from(source.height()));
+    let fit = (f64::from(tile.w) / iw).min(f64::from(tile.h) / ih);
+    let scale = fit * f64::from(card.scale) / 100.;
+    let (cx, cy) = (
+        f64::from(tile.x) + f64::from(tile.w) / 2.,
+        f64::from(tile.y) + f64::from(tile.h) / 2.,
+    );
+    let right = (tile.x + tile.w).min(WIDTH as u32);
+    let bottom = (tile.y + tile.h).min(HEIGHT as u32);
+    let dst = frame.data_mut().as_chunks_mut::<4>().0;
+    let tint = card.tint;
+    let corner = if card.rounded_clip {
+        rounded_corner(tile)
+    } else {
+        None
+    };
+    for y in tile.y..bottom {
+        let sy = (f64::from(y) + 0.5 - cy) / scale + ih / 2.;
+        if !(0. ..ih).contains(&sy) {
+            continue;
+        }
+        let corner_row = corner.and_then(|mask| {
+            mask.data()
+                .chunks_exact(mask.width() as usize)
+                .nth(distance_to_edge(y, tile.y, tile.h))
+        });
+        for x in tile.x..right {
+            let sx = (f64::from(x) + 0.5 - cx) / scale + iw / 2.;
+            if !(0. ..iw).contains(&sx) {
                 continue;
             }
-            let corner_row = corner.and_then(|mask| {
-                mask.data()
-                    .chunks_exact(mask.width() as usize)
-                    .nth(distance_to_edge(y, tile.y, tile.h))
-            });
-            for x in tile.x..right {
-                let sx = (f64::from(x) + 0.5 - cx) / scale + iw / 2.;
-                if !(0. ..iw).contains(&sx) {
+            let src = source.get_pixel(sx as u32, sy as u32).0;
+            let mut alpha = u16::from(src[3]) * u16::from(card.opacity) / 100;
+            if let Some(row) = corner_row
+                && let Some(&coverage) = row.get(distance_to_edge(x, tile.x, tile.w))
+            {
+                if coverage == 0 {
                     continue;
                 }
-                let src = source.get_pixel(sx as u32, sy as u32).0;
-                let mut alpha = u16::from(src[3]) * u16::from(card.opacity) / 100;
-                if let Some(row) = corner_row
-                    && let Some(&coverage) = row.get(distance_to_edge(x, tile.x, tile.w))
-                {
-                    if coverage == 0 {
-                        continue;
-                    }
-                    alpha = (alpha * u16::from(coverage) + 127) / 255;
-                }
-                let out = &mut dst[y as usize * WIDTH + x as usize];
-                let rgb = tint.unwrap_or([src[0], src[1], src[2]]);
-                for (channel, color) in rgb.into_iter().enumerate() {
-                    out[channel] =
-                        ((u16::from(color) * alpha + u16::from(out[channel]) * (255 - alpha) + 127)
-                            / 255) as u8;
-                }
+                alpha = (alpha * u16::from(coverage) + 127) / 255;
+            }
+            let out = &mut dst[y as usize * WIDTH + x as usize];
+            let rgb = tint.unwrap_or([src[0], src[1], src[2]]);
+            for (channel, color) in rgb.into_iter().enumerate() {
+                out[channel] =
+                    ((u16::from(color) * alpha + u16::from(out[channel]) * (255 - alpha) + 127)
+                        / 255) as u8;
             }
         }
-        true
     }
 }
 

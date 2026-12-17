@@ -26,7 +26,7 @@
 - 表盘和环形仪表可在属性检查器「显示选项 → 中心图标」选用内置图标，不会打开素材文件或执行图标代表的动作。隐藏图标或换成其他形状后，可在「显示选项」点「恢复默认图标」。
 - 组件栏可添加[本地 PNG、GIF 和 Windows 静态 SVG](evidence/PNG_COMPONENT.md)，调整缩放和不透明度，可选单色着色和圆角裁切；GIF 按文件的节奏在实时画布播放，也可选[跟随本页明确分配角色的风扇转速](evidence/PNG_COMPONENT.md)。静态图片可在 CPU／GPU 温度、CPU／GPU 当前负载或系统内存占用率达到阈值时切换到备用图；Windows 的主备图可混用本地 PNG 和静态 SVG。原地换图后点「重新导入图片」刷新。
 - [本地素材库](evidence/LOCAL_MEDIA.md#素材库)保存主动加入的命名文件引用，可跨画布复用，不扫描目录、不复制或删除源文件。
-- Windows 可[导入短视频壁纸](evidence/LOCAL_MEDIA.md#mp4webm-动态壁纸windows)：用用户明确选择的可信 FFmpeg／ffprobe 把 MP4/H.264 或 WebM/VP8、VP9 转成无声的本地缓存，播放不需要解码工具。视频不随主题分享。
+- Windows 可[导入短视频壁纸](evidence/LOCAL_MEDIA.md#mp4webm-动态壁纸windows)：用用户明确选择的可信 FFmpeg／ffprobe 把 MP4/H.264 或 WebM/VP8、VP9 转成无声的本地缓存，播放不需要解码工具。同一配置下还可从主图素材库[用于短视频组件](evidence/LOCAL_MEDIA.md#短视频组件windows)。视频不随主题分享。
 - [分享主题](evidence/VK_THEME_PACKAGE.md)只用 `.vktheme`。默认包含静态壁纸，不自动附带组件素材或字体。组件可选择 PNG、静态 SVG 或 GIF 主图，另勾选对应静态备用图才带 CPU/GPU 温度条件；一个持久嵌入许可相符的 TTF 可在明示确认后随主题恢复。「只分享布局和样式」不读取或附带素材或字体。
 - Studio 的「背景 → 副屏底色」可设置纯色或线性／径向双色渐变。渐变进入实时预览和输出，可调颜色与方向或范围；壁纸可用时仍优先。默认不启用渐变。
 - 新存的视觉预设保存卡片与配色、图层状态、壁纸裁切、双色渐变、动效和画面方向，从 Studio 或托盘均可恢复。纯布局预设只恢复卡片；预设不会修改传感器、自启或设备保护设置。
