@@ -474,8 +474,10 @@ mod tests {
                 return;
             }
             assert!(!matches!(trial.frame, Frame::Failed));
-            assert!(start.elapsed() < Duration::from_secs(10));
-            thread::yield_now();
+            // A shared runner can keep the preview worker off the CPU for
+            // seconds; only a real hang should fail here.
+            assert!(start.elapsed() < Duration::from_secs(120));
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -656,7 +658,7 @@ mod tests {
             let start = Instant::now();
             while app.theme_io.busy() {
                 draw(app, &ctx, DESKTOP, vec![]);
-                assert!(start.elapsed() < Duration::from_secs(10));
+                assert!(start.elapsed() < Duration::from_secs(120));
                 thread::sleep(Duration::from_millis(3));
             }
             assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
