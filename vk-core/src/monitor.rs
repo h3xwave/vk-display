@@ -18,6 +18,8 @@ mod clock;
 mod instruments;
 mod live_banner;
 mod music;
+#[cfg(test)]
+mod reference_baseline;
 mod temperature_warning;
 pub mod template;
 mod text_font;
@@ -705,7 +707,10 @@ pub struct Renderer {
 }
 impl Renderer {
     pub fn new() -> Self {
-        let mut font = FontSystem::new();
+        Self::with_fonts(FontSystem::new())
+    }
+
+    fn with_fonts(mut font: FontSystem) -> Self {
         Self {
             frame: Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap(),
             image_cards: Default::default(),
