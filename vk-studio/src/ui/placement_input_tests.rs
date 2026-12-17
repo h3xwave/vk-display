@@ -1303,3 +1303,304 @@ fn layer_rail_leaves_other_payload_types_to_egui() {
     assert!(!c.app.history.available(false));
     assert!(!egui::DragAndDrop::has_any_payload(&c.ctx));
 }
+
+fn click_layer_position(c: &mut Canvas, pos: Pos2, pointer: egui::PointerButton) {
+    let click = |pressed| Event::PointerButton {
+        pos,
+        button: pointer,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    c.frame(vec![Event::PointerMoved(pos), click(true)]);
+    c.frame(vec![click(false)]);
+}
+
+fn click_layer_menu(c: &mut Canvas, label: &str) {
+    let pos =
+        locate_layer_menu(&c.frame(vec![]), label).unwrap_or_else(|| panic!("missing {label}"));
+    click_layer_position(c, pos, egui::PointerButton::Primary);
+}
+
+fn locate_layer_menu(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+    fn locate(shape: &egui::Shape, clip: Rect, label: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                let pos = t.pos + t.galley.size() / 2.;
+                clip.contains(pos).then_some(pos)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| locate(shape, clip, label)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| locate(&shape.shape, shape.clip_rect, label))
+}
+
+fn fixture_layers(c: &mut Canvas, cards: Vec<Card>) -> Config {
+    let mut s = tests::state("placement", 4);
+    s.config.cards = cards;
+    s.config.validate().unwrap();
+    let cfg = s.config.clone();
+    c.app.apply_status(s);
+    c.frame(vec![]);
+    cfg
+}
+
+fn layer_position(c: &mut Canvas, metric: Metric) -> Pos2 {
+    let frame = c.frame(vec![]);
+    let rows = rail_test_rows(&frame, c.screen.left(), metric.label());
+    assert_eq!(rows.len(), 1, "test layer must be unique");
+    rows[0]
+}
+
+#[test]
+fn send_to_bottom_preserves_the_selected_layer_through_revisioned_commit_and_undo() {
+    let mut c = rail_reorder_editor(false);
+    let borders = [[248, 71, 60, 255], [70, 205, 95, 255], [12, 122, 241, 255]];
+    let cards = [Metric::Cpu, Metric::Memory, Metric::Gpu]
+        .into_iter()
+        .zip(borders)
+        .enumerate()
+        .map(|(i, (metric, border))| Card {
+            placement: Some(ORIGINAL),
+            border: Some(border),
+            locked: i == 0,
+            visible: i != 1,
+            ..Card::metric(metric)
+        })
+        .collect();
+    let original = fixture_layers(&mut c, cards);
+    let gpu = layer_position(&mut c, Metric::Gpu);
+    click_layer_position(&mut c, gpu, egui::PointerButton::Primary);
+    assert_eq!(c.app.active, 2);
+    click_layer_menu(&mut c, "图层选项");
+    click_layer_menu(&mut c, "置底");
+
+    let mut expected = original.clone();
+    expected.cards.rotate_right(1);
+    assert_eq!(c.app.active, 0);
+    assert_eq!(c.app.draft.cards[0], original.cards[2]);
+    assert_eq!(c.app.draft, expected);
+    c.app.draft.validate().unwrap();
+    assert!(c.app.history.available(false));
+
+    // The actual compositor draws the stack in this order. The hidden
+    // green layer stays hidden; the locked red layer is not edited.
+    let mut renderer = vk_core::monitor::Renderer::new();
+    for (cfg, color) in [(&original, borders[2]), (&expected, borders[0])] {
+        let frame = renderer.render(cfg, &Default::default(), std::path::Path::new("."), 0);
+        let offset = ((ORIGINAL.y as usize + 1) * WIDTH + ORIGINAL.x as usize + 10) * 4;
+        assert_eq!(&frame[offset..offset + 4], &color);
+    }
+
+    c.app.pending_since = Some(Instant::now() - Duration::from_millis(80));
+    c.frame(vec![]);
+    let Some(Job::DraftUpdate(Request::Update {
+        instance,
+        base,
+        config,
+        manual_preset,
+    })) = c.jobs.try_recv().ok()
+    else {
+        panic!("the real menu action must use the normal draft-update queue");
+    };
+    assert_eq!((instance.as_str(), base), ("placement", 4));
+    assert_eq!(*config, expected);
+    assert!(!manual_preset);
+    assert!(c.jobs.try_recv().is_err());
+    let mut acknowledged = tests::state(&instance, base + 1);
+    acknowledged.config = *config;
+    c.backend
+        .try_send(Output::DraftResult(Ok(Box::new(acknowledged))))
+        .ok()
+        .unwrap();
+    c.frame(vec![]);
+    assert_eq!(c.app.draft, expected);
+
+    c.frame(vec![key(Key::Z, Modifiers::COMMAND)]);
+    assert_eq!(c.app.draft, original);
+    assert!(
+        !c.app.history.available(false),
+        "one click is one undo step"
+    );
+    c.frame(vec![key(Key::Y, Modifiers::COMMAND)]);
+    assert_eq!(c.app.draft, expected);
+}
+
+#[test]
+fn send_to_bottom_from_the_row_menu_targets_that_row_even_when_hidden() {
+    let mut c = rail_reorder_editor(false);
+    let original = fixture_layers(
+        &mut c,
+        vec![
+            Card::metric(Metric::Cpu),
+            Card {
+                locked: true,
+                ..Card::metric(Metric::Memory)
+            },
+            Card {
+                placement: Some(ORIGINAL),
+                visible: false,
+                ..Card::metric(Metric::Gpu)
+            },
+        ],
+    );
+    assert_eq!(c.app.active, 0);
+    let gpu = layer_position(&mut c, Metric::Gpu);
+    click_layer_position(&mut c, gpu, egui::PointerButton::Secondary);
+    click_layer_menu(&mut c, "置底");
+    let mut expected = original.clone();
+    expected.cards.rotate_right(1);
+    assert_eq!((c.app.active, &c.app.draft), (0, &expected));
+    assert!(!c.app.draft.cards[0].visible);
+    let mut expected_tiles = tiles(&original);
+    expected_tiles.rotate_right(1);
+    assert_eq!(tiles(&c.app.draft), expected_tiles);
+
+    // The existing bring-to-front action still targets the last draw slot.
+    click_layer_menu(&mut c, "图层选项");
+    click_layer_menu(&mut c, "置顶");
+    assert_eq!((c.app.active, &c.app.draft), (2, &original));
+}
+
+#[test]
+fn send_to_bottom_is_disabled_at_boundary_on_lock_and_before_a_fifth_row() {
+    for scenario in [0, 1, 2] {
+        let mut c = rail_reorder_editor(false);
+        let (cards, selected) = match scenario {
+            0 => (
+                vec![Card::metric(Metric::Cpu), Card::metric(Metric::Gpu)],
+                Metric::Cpu,
+            ),
+            1 => (
+                vec![
+                    Card::metric(Metric::Cpu),
+                    Card {
+                        locked: true,
+                        ..Card::metric(Metric::Gpu)
+                    },
+                ],
+                Metric::Gpu,
+            ),
+            _ => {
+                let cards = [
+                    Metric::Cpu,
+                    Metric::Memory,
+                    Metric::Gpu,
+                    Metric::Network,
+                    Metric::Disk,
+                ]
+                .into_iter()
+                .zip([3, 1, 3, 1, 1])
+                .map(|(metric, span)| Card {
+                    span,
+                    ..Card::metric(metric)
+                })
+                .collect();
+                (cards, Metric::Network)
+            }
+        };
+        let before = fixture_layers(&mut c, cards);
+        if scenario == 2 {
+            let mut illegal = before.cards.clone();
+            let selected = illegal.remove(3);
+            illegal.insert(0, selected);
+            assert_eq!(layout(&before.cards).1, 4);
+            assert_eq!(layout(&illegal).1, 5);
+        }
+        let row = layer_position(&mut c, selected);
+        click_layer_position(&mut c, row, egui::PointerButton::Primary);
+        click_layer_menu(&mut c, "图层选项");
+        click_layer_menu(&mut c, "置底");
+        assert_eq!(c.app.draft, before, "disabled case {scenario}");
+        assert!(!c.app.history.available(false));
+        assert!(c.app.pending_since.is_none());
+        assert!(c.jobs.try_recv().is_err());
+    }
+}
+
+#[test]
+fn send_to_bottom_can_move_an_automatic_layer_past_only_fixed_cards() {
+    let mut c = rail_reorder_editor(false);
+    let original = fixture_layers(
+        &mut c,
+        vec![
+            Card {
+                placement: Some(ORIGINAL),
+                locked: true,
+                ..Card::metric(Metric::Cpu)
+            },
+            Card::metric(Metric::Gpu),
+        ],
+    );
+    let gpu = layer_position(&mut c, Metric::Gpu);
+    click_layer_position(&mut c, gpu, egui::PointerButton::Primary);
+    click_layer_menu(&mut c, "图层选项");
+    click_layer_menu(&mut c, "置底");
+    let mut expected = original.clone();
+    expected.cards.swap(0, 1);
+    assert_eq!(c.app.draft, expected);
+    let mut expected_tiles = tiles(&original);
+    expected_tiles.swap(0, 1);
+    assert_eq!(tiles(&c.app.draft), expected_tiles);
+    assert_eq!(c.app.active, 0);
+    assert!(c.app.history.available(false));
+}
+
+#[test]
+fn send_to_bottom_rejects_automatic_reflow_even_if_the_moved_layer_is_hidden() {
+    for visible in [false, true] {
+        let mut c = rail_reorder_editor(false);
+        let original = fixture_layers(
+            &mut c,
+            vec![
+                Card {
+                    locked: true,
+                    ..Card::metric(Metric::Cpu)
+                },
+                Card {
+                    placement: Some(ORIGINAL),
+                    ..Card::metric(Metric::Memory)
+                },
+                Card {
+                    visible,
+                    ..Card::metric(Metric::Gpu)
+                },
+            ],
+        );
+        let mut moved = original.clone();
+        moved.cards.rotate_right(1);
+        let expected_lock = tiles(&original)[0];
+        assert_ne!(
+            tiles(&moved)[1],
+            expected_lock,
+            "the renderer would move the locked neighbor"
+        );
+        let gpu = layer_position(&mut c, Metric::Gpu);
+        click_layer_position(&mut c, gpu, egui::PointerButton::Primary);
+        click_layer_menu(&mut c, "图层选项");
+        assert!(
+            locate_layer_menu(
+                &c.frame(vec![]),
+                "置底会改变卡片摆放；可先在画布右键选择「自由放置」。"
+            )
+            .is_some()
+        );
+        click_layer_menu(&mut c, "置底");
+        assert_eq!(c.app.draft, original);
+        assert_eq!(tiles(&c.app.draft)[0], expected_lock);
+        let mut renderer = vk_core::monitor::Renderer::new();
+        let root = std::path::Path::new(".");
+        let original_frame = renderer
+            .render(&original, &Default::default(), root, 0)
+            .to_vec();
+        let after_frame = renderer.render(&c.app.draft, &Default::default(), root, 0);
+        assert_eq!(original_frame.as_slice(), after_frame);
+        assert_eq!(c.app.active, 2);
+        assert!(!c.app.history.available(false));
+        assert!(c.app.pending_since.is_none());
+        assert!(c.jobs.try_recv().is_err());
+    }
+}

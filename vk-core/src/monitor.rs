@@ -1,7 +1,8 @@
 use crate::{
     HEIGHT, WIDTH,
     config::{
-        Background, BackgroundGradient, CardStyle, Config, Effect, Metric, WallpaperFit, layout,
+        Background, BackgroundGradient, Card, CardStyle, Config, Effect, Metric, WallpaperFit,
+        layout,
     },
 };
 use cosmic_text::{
@@ -636,12 +637,17 @@ pub fn column_guides() -> [u32; 2] {
     [1, 2].map(|i| i * (TILE_COLUMN + TILE_GUTTER) + TILE_GUTTER / 2)
 }
 pub fn tiles(c: &Config) -> Vec<Tile> {
-    let (entries, rows) = layout(&c.cards);
+    card_tiles(&c.cards)
+}
+
+/// The logical rectangles used for preview, hit tests and software output.
+pub fn card_tiles(cards: &[Card]) -> Vec<Tile> {
+    let (entries, rows) = layout(cards);
     let row =
         (HEIGHT as u32 - 52 - u32::from(rows.saturating_sub(1)) * 10) / u32::from(rows.max(1));
     entries
         .into_iter()
-        .zip(&c.cards)
+        .zip(cards)
         .map(|((y, x, s), card)| {
             if let Some(p) = card.placement.filter(|p| p.valid()) {
                 Tile {

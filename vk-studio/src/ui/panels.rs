@@ -283,8 +283,8 @@ impl App {
                 match action {
                     LayerAction::Visibility => self.draft.cards[index].visible ^= true,
                     LayerAction::Lock => self.draft.cards[index].locked ^= true,
-                    LayerAction::Front(cards) => {
-                        self.active = cards.len() - 1;
+                    LayerAction::Reorder { to, cards } => {
+                        self.active = to;
                         self.draft.cards = cards;
                     }
                 }
@@ -1116,7 +1116,30 @@ pub(super) fn canvas_dock_columns(available: f32) -> usize {
 enum LayerAction {
     Visibility,
     Lock,
-    Front(Vec<Card>),
+    Reorder { to: usize, cards: Vec<Card> },
+}
+
+const BOTTOM_REFLOW: &str = "置底会改变卡片摆放；可先在画布右键选择「自由放置」。";
+
+fn send_layer_to_bottom(cards: &[Card], from: usize) -> Result<Vec<Card>, &'static str> {
+    let after = reordered(cards, from, 0).ok_or("图层已锁定、已在最底层，或移动后会超过四行")?;
+    let before_tiles = vk_core::monitor::card_tiles(cards);
+    let after_tiles = vk_core::monitor::card_tiles(&after);
+    // Compare each card with its own old rectangle, not with the rectangle
+    // at the old list index. Hidden cards still occupy automatic cells.
+    let same_geometry = before_tiles.iter().enumerate().all(|(old, tile)| {
+        let new = match old.cmp(&from) {
+            std::cmp::Ordering::Less => old + 1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => old,
+        };
+        *tile == after_tiles[new]
+    });
+    if same_geometry {
+        Ok(after)
+    } else {
+        Err(BOTTOM_REFLOW)
+    }
 }
 
 fn layer_menu(ui: &mut egui::Ui, cards: &[Card], index: usize) -> Option<LayerAction> {
@@ -1131,19 +1154,35 @@ fn layer_menu(ui: &mut egui::Ui, cards: &[Card], index: usize) -> Option<LayerAc
     } else {
         "锁定图层"
     };
-    let front = reordered(cards, index, cards.len() - 1);
     let action = if ui.button(label).clicked() {
         Some(LayerAction::Visibility)
     } else if ui.button(lock_label).clicked() {
         Some(LayerAction::Lock)
-    } else if ui
-        .add_enabled(front.is_some(), egui::Button::new("置顶"))
-        .on_disabled_hover_text("图层已锁定、已在最上层，或移动后会超过四行")
-        .clicked()
-    {
-        front.map(LayerAction::Front)
     } else {
-        None
+        let top = cards.len() - 1;
+        [
+            (
+                top,
+                "置顶",
+                reordered(cards, index, top).ok_or("图层已锁定、已在最上层，或移动后会超过四行"),
+            ),
+            (0, "置底", send_layer_to_bottom(cards, index)),
+        ]
+        .into_iter()
+        .find_map(|(to, label, moved)| {
+            let response = ui.add_enabled(moved.is_ok(), egui::Button::new(label));
+            match moved {
+                Ok(cards) if response.clicked() => Some(LayerAction::Reorder { to, cards }),
+                Err(reason) => {
+                    response.on_disabled_hover_text(reason);
+                    if reason == BOTTOM_REFLOW {
+                        ui.small(reason);
+                    }
+                    None
+                }
+                Ok(_) => None,
+            }
+        })
     };
     if action.is_some() {
         ui.close();
