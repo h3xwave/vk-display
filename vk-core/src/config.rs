@@ -369,6 +369,9 @@ pub struct Card {
     pub text_template: String,
     #[serde(skip_serializing_if = "disabled")]
     pub text_tabular_digits: bool,
+    /// Opt in to equal-width ASCII figures in supported number-and-unit tokens.
+    #[serde(skip_serializing_if = "disabled")]
+    pub text_tabular_units: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_sum: Option<TextSum>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -405,6 +408,7 @@ impl Default for Card {
             placement: None,
             text_template: String::new(),
             text_tabular_digits: false,
+            text_tabular_units: false,
             text_sum: None,
             disk_letter: None,
             image: None,
@@ -416,7 +420,8 @@ impl Card {
         if self.metric != Metric::Text {
             return self.text_template.is_empty()
                 && self.text_sum.is_none()
-                && !self.text_tabular_digits;
+                && !self.text_tabular_digits
+                && !self.text_tabular_units;
         }
         self.instrument.is_none()
             && self.text_template.chars().count() <= TEXT_TEMPLATE_LIMIT

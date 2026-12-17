@@ -1,5 +1,5 @@
 //! An isolated shaping/raster cache, used only for text-card content.
-use super::{Tile, fit_display_text, text_pixels};
+use super::{Tile, fit_display_text, text_numbers::NumberLayout, text_pixels};
 use crate::text_font::Choice;
 use cosmic_text::{
     Attrs, AttrsOwned, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
@@ -73,6 +73,7 @@ impl TextFont {
         tile: Tile,
         line: &str,
         ink: [u8; 4],
+        layout: &NumberLayout,
     ) -> bool {
         let attrs = self.attrs.as_attrs();
         super::text_numbers::draw(
@@ -83,6 +84,7 @@ impl TextFont {
             (&mut self.font, &mut self.swash),
             (frame, tile, ink),
             line,
+            layout,
         )
     }
 
@@ -334,6 +336,133 @@ mod tests {
         assert_ne!(
             renderer.render_live(&cfg, &readings, root, 0, 0, None),
             fixed
+        );
+    }
+
+    #[test]
+    fn unit_numbers_keep_the_full_shaper_glyphs_and_stabilize_the_unit_position() {
+        let mut font =
+            TextFont::from_bytes(epaint_default_fonts::UBUNTU_LIGHT.to_vec(), "en".into()).unwrap();
+        font.attrs
+            .font_features
+            .enable(cosmic_text::FeatureTag::new(b"pnum"));
+        let attrs = font.attrs.as_attrs();
+        let mut sample = |line: &str| {
+            let buffer = &mut font.sizes[2];
+            buffer.set_wrap(&mut font.font, Wrap::None);
+            buffer.set_size(&mut font.font, None, None);
+            buffer.set_text(&mut font.font, line, &attrs, Shaping::Advanced);
+            let run = buffer.layout_runs().next().unwrap();
+            let original_width = run.line_w;
+            let original = run
+                .glyphs
+                .iter()
+                .map(|g| (g.start, g.physical((0.0, 0.0), 1.0)))
+                .collect::<Vec<_>>();
+            let layout = NumberLayout::for_line(line, false, true).unwrap();
+            let (width, adjusted) = layout
+                .place(&mut font.font, run)
+                .expect("Ubuntu Light mixed LTR fixture");
+            assert_eq!(adjusted.len(), original.len());
+            let mut degree_x = None;
+            for ((at, old), new) in original.iter().zip(adjusted) {
+                assert_eq!(
+                    (
+                        old.cache_key.font_id,
+                        old.cache_key.glyph_id,
+                        old.cache_key.font_size_bits
+                    ),
+                    (
+                        new.cache_key.font_id,
+                        new.cache_key.glyph_id,
+                        new.cache_key.font_size_bits
+                    ),
+                );
+                assert_eq!(old.cache_key.y_bin, new.cache_key.y_bin);
+                if *at < line.find('-').unwrap() {
+                    assert_eq!((old.x, old.cache_key.x_bin), (new.x, new.cache_key.x_bin));
+                }
+                if line[*at..].starts_with('°') {
+                    degree_x = Some((new.x, new.cache_key.x_bin));
+                }
+            }
+            (original_width, width, degree_x.unwrap())
+        };
+        let narrow = sample("Δ AV (-111.1°C): 5 W");
+        let wide = sample("Δ AV (-888.8°C): 5 W");
+        assert_ne!(
+            narrow.0, wide.0,
+            "fixture must have ordinary proportional figures"
+        );
+        assert!((narrow.1 - wide.1).abs() < 0.01, "{narrow:?} vs {wide:?}");
+        assert_eq!(narrow.2, wide.2);
+    }
+
+    #[test]
+    fn unit_opt_in_draws_live_and_leaves_unsupported_or_elided_lines_unchanged() {
+        let mut renderer = Renderer::new();
+        let mut font = TextFont::from_bytes(
+            epaint_default_fonts::UBUNTU_LIGHT.to_vec(),
+            renderer.text_font_locale().to_owned(),
+        )
+        .unwrap();
+        font.attrs
+            .font_features
+            .enable(cosmic_text::FeatureTag::new(b"pnum"));
+        renderer.set_text_font(Some(font));
+        let reading = Reading {
+            gpu_temp: Some(11),
+            ..Default::default()
+        };
+        let root = Path::new(".");
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "Δ GPU #{gpu_temp}°C".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Default::default()
+        };
+        let normal = renderer
+            .render_live(&cfg, &reading, root, 0, 0, None)
+            .to_vec();
+        cfg.cards[0].text_tabular_units = true;
+        assert_ne!(
+            renderer.render_live(&cfg, &reading, root, 0, 0, None),
+            normal
+        );
+        for line in [
+            "GPU #{gpu_temp} XYZ",
+            "العربية #{gpu_temp} W",
+            "GPU #{gpu_temp}°C ／ １ W",
+            "GPU #{gpu_temp}°C / .5 W",
+        ] {
+            cfg.cards[0].text_template = line.into();
+            cfg.cards[0].text_tabular_units = false;
+            let before = renderer
+                .render_live(&cfg, &reading, root, 0, 0, None)
+                .to_vec();
+            cfg.cards[0].text_tabular_units = true;
+            assert_eq!(
+                renderer.render_live(&cfg, &reading, root, 0, 0, None),
+                before,
+                "{line}"
+            );
+        }
+        cfg.cards[0].text_template = "GPU 11111111111111111111111111111111 W".into();
+        cfg.cards[0].placement = Some(CardPlacement {
+            x: 8,
+            y: 30,
+            width: CardPlacement::MIN_WIDTH,
+            height: CardPlacement::MIN_HEIGHT,
+        });
+        cfg.cards[0].text_tabular_units = false;
+        let elided = renderer
+            .render_live(&cfg, &reading, root, 0, 0, None)
+            .to_vec();
+        cfg.cards[0].text_tabular_units = true;
+        assert_eq!(
+            renderer.render_live(&cfg, &reading, root, 0, 0, None),
+            elided
         );
     }
 

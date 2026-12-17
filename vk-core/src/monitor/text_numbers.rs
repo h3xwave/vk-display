@@ -1,10 +1,41 @@
-//! Optional layout for a whole ASCII number; mixed text never takes this path.
+//! Independent opt-ins for whole ASCII numbers and recognized number/unit tokens.
+mod units;
+
 use super::{Tile, text_pixels};
 use cosmic_text::{
     Attrs, Buffer, Color, FontSystem, LayoutRun, PhysicalGlyph, Shaping, SwashCache, Wrap,
     ttf_parser,
 };
+use std::ops::Range;
 use tiny_skia::Pixmap;
+
+pub(super) enum NumberLayout {
+    Whole,
+    Units(Vec<Range<usize>>),
+}
+
+impl NumberLayout {
+    pub(super) fn for_line(line: &str, whole: bool, with_units: bool) -> Option<Self> {
+        if whole && eligible(line) {
+            Some(Self::Whole)
+        } else if with_units {
+            units::tokens(line).map(Self::Units)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn place(
+        &self,
+        font: &mut FontSystem,
+        run: LayoutRun<'_>,
+    ) -> Option<(f32, Vec<PhysicalGlyph>)> {
+        match self {
+            Self::Whole => place(font, run),
+            Self::Units(spans) => units::place(font, run, spans),
+        }
+    }
+}
 
 pub(super) fn eligible(text: &str) -> bool {
     let body = text.strip_prefix(['+', '-']).unwrap_or(text);
@@ -69,6 +100,7 @@ pub(super) fn draw<'a, 'b>(
     (font, swash): (&mut FontSystem, &mut SwashCache),
     (frame, tile, ink): (&mut Pixmap, Tile, [u8; 4]),
     line: &str,
+    layout: &NumberLayout,
 ) -> bool {
     if ink[3] == 0 {
         return true;
@@ -82,8 +114,12 @@ pub(super) fn draw<'a, 'b>(
         buffer.set_wrap(font, Wrap::None);
         buffer.set_size(font, None, None);
         buffer.set_text(font, line, &attrs, Shaping::Advanced);
-        let Some((used, placed)) = buffer.layout_runs().next().and_then(|run| place(font, run))
-        else {
+        let Some((used, placed)) = buffer.layout_runs().next().and_then(|run| {
+            if run.text != line {
+                return None;
+            }
+            layout.place(font, run)
+        }) else {
             continue;
         };
         if used > width as f32 {

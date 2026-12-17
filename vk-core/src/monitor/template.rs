@@ -189,16 +189,22 @@ impl Renderer {
         ink: [u8; 4],
     ) {
         let line = expand_card(card, reading);
-        let tabular = card.text_tabular_digits && super::text_numbers::eligible(&line);
+        let layout = super::text_numbers::NumberLayout::for_line(
+            &line,
+            card.text_tabular_digits,
+            card.text_tabular_units,
+        );
         if let Some(font) = &mut self.text_font {
-            if (tabular && font.draw_number(&mut self.frame, tile, &line, ink))
+            if layout
+                .as_ref()
+                .is_some_and(|layout| font.draw_number(&mut self.frame, tile, &line, ink, layout))
                 || font.draw(&mut self.frame, tile, &line, ink)
             {
                 return;
             }
             // A selected face with missing glyphs retains the normal
             // whole-line system fallback regardless of the option.
-        } else if tabular {
+        } else if let Some(layout) = &layout {
             use cosmic_text::{Attrs, Family, Weight};
             let normal = Attrs::new().family(Family::SansSerif);
             if super::text_numbers::draw(
@@ -210,6 +216,7 @@ impl Renderer {
                 (&mut self.font, &mut self.swash),
                 (&mut self.frame, tile, ink),
                 &line,
+                layout,
             ) {
                 return;
             }
@@ -284,7 +291,13 @@ mod tests {
         )
         .unwrap();
         let tile = super::super::tiles(&c)[0];
-        assert!(!selected.draw_number(&mut renderer.frame, tile, "-111.1", [255; 4]));
+        assert!(!selected.draw_number(
+            &mut renderer.frame,
+            tile,
+            "-111.1",
+            [255; 4],
+            &super::super::text_numbers::NumberLayout::Whole
+        ));
         assert!(!selected.draw(&mut renderer.frame, tile, "-111.1", [255; 4]));
         assert!(renderer.set_text_font(Some(selected)));
         for enabled in [true, false] {
@@ -321,6 +334,45 @@ mod tests {
             assert_eq!(decoded.cards, c.cards);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unit_number_option_loads_old_config_and_roundtrips_only_when_enabled() {
+        let mut config = Config {
+            cards: vec![Card {
+                text_template: "GPU #{gpu_temp}°C".into(),
+                text_tabular_digits: true,
+                ..Card::metric(Metric::Text)
+            }],
+            ..Default::default()
+        };
+        let legacy = config.to_toml().unwrap();
+        assert!(!legacy.contains("text_tabular_units"));
+        let decoded_legacy = toml::from_str::<Config>(&legacy).unwrap();
+        assert!(decoded_legacy.cards[0].text_tabular_digits);
+        assert!(!decoded_legacy.cards[0].text_tabular_units);
+        config.cards[0].text_tabular_units = true;
+        let enabled = config.to_toml().unwrap();
+        assert!(enabled.contains("text_tabular_units = true"));
+        assert_eq!(toml::from_str::<Config>(&enabled).unwrap(), config);
+        let root = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("WithUnits.vktheme");
+        crate::theme_package::export(&path, &root, Preset::capture("With units".into(), &config))
+            .unwrap();
+        let (preset, assets) = crate::theme_package::import(&path)
+            .unwrap()
+            .prepare(&root)
+            .unwrap();
+        assert!(assets.is_none());
+        assert_eq!(preset.cards, config.cards);
+        std::fs::remove_dir_all(root).unwrap();
+
+        config.cards[0] = Card {
+            text_tabular_units: true,
+            ..Card::metric(Metric::Gpu)
+        };
+        assert!(config.validate().is_err());
     }
 
     #[test]

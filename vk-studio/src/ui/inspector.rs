@@ -456,6 +456,7 @@ impl App {
                     card.text_template.clear();
                     card.text_sum = None;
                     card.text_tabular_digits = false;
+                    card.text_tabular_units = false;
                 }
                 if matches!(card.metric, Metric::Disk | Metric::Text | Metric::Spectrum) {
                     card.instrument = None;
