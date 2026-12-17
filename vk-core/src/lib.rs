@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod app_pages;
+pub mod asset_library;
 pub mod calibration;
 pub mod config;
 pub mod diagnostics;
