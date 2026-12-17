@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "linux"))]
+mod config_identity_deadline;
 mod diagnostic_profile;
 mod shared;
 use crate::{
@@ -797,6 +799,24 @@ impl Endpoint {
         Ok(reply.config_identity_matches)
     }
 
+    /// Confirm an already-computed configuration proof under one IPC budget.
+    ///
+    /// The local connection is attempted once without waiting for a busy
+    /// listener. The authenticated request and its complete typed reply share
+    /// the same deadline; a reply at or after it never confirms a match.
+    /// Creating the endpoint and computing the proof are separate local file
+    /// operations and are not part of this IPC budget. This is for the local
+    /// endpoint on Windows or Linux only, not arbitrary pipe/socket paths or a
+    /// real-time OS scheduling guarantee.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn confirm_config_identity_with_timeout(
+        &self,
+        expected: ConfigIdentity,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        config_identity_deadline::confirm(self, expected, timeout)
+    }
+
     /// Only call on an explicit local opt-in. No capability probe or status
     /// poll calls this operation; legacy daemons may not recognize it.
     pub fn diagnostic_context(
@@ -1011,10 +1031,13 @@ fn write_packet<T: Serialize>(out: &mut impl Write, data: &T) -> io::Result<()> 
     out.write_all(&bytes)
 }
 fn read_packet<T: DeserializeOwned>(input: &mut impl Read) -> io::Result<T> {
+    read_packet_bounded(input, IO_LIMIT)
+}
+fn read_packet_bounded<T: DeserializeOwned>(input: &mut impl Read, max: usize) -> io::Result<T> {
     let mut h = [0; 4];
     input.read_exact(&mut h)?;
     let l = u32::from_le_bytes(h) as usize;
-    if l == 0 || l > IO_LIMIT {
+    if l == 0 || l > max {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "bad IPC packet length",
