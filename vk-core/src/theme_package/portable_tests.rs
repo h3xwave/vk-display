@@ -596,6 +596,36 @@ fn picture_tint_and_clip_roundtrip_with_and_without_shared_artwork() {
 }
 
 #[test]
+fn picture_ellipse_roundtrips_without_packaging_local_source_by_default() {
+    let (parent, source, clean) = profile_pair();
+    let filename = "original-ellipse.png";
+    png(&source.join(filename), MAIN);
+    let mut cfg = template(vec![picture(filename, 50)]);
+    let image = cfg.cards[0].image.as_mut().unwrap();
+    let old = serde_json::to_string(image).unwrap();
+    assert!(!old.contains("ellipse_clip"));
+    image.rounded_clip = true;
+    let round = serde_json::to_string(image).unwrap();
+    assert!(round.contains("rounded_clip") && !round.contains("ellipse_clip"));
+    image.ellipse_clip = true;
+    assert!(cfg.validate().is_err());
+    cfg.cards[0].image.as_mut().unwrap().rounded_clip = false;
+    assert!(cfg.validate().is_ok());
+    let preset = Preset::capture("Ellipse".into(), &cfg);
+    for (name, selection) in [("plain.vktheme", &[][..]), ("picture.vktheme", &[0][..])] {
+        let path = parent.join(name);
+        export(&path, &source, preset.clone(), selection, &[]).unwrap();
+        expected_private(&fs::read(&path).unwrap(), &[filename, "sender-directory"]);
+        let (loaded, assets) = import(&path).unwrap().prepare(&clean).unwrap();
+        let image = loaded.cards[0].image.as_ref().unwrap();
+        assert!(image.ellipse_clip && !image.rounded_clip);
+        assert_eq!(image.path.is_empty(), selection.is_empty());
+        assert_eq!(assets.is_none(), selection.is_empty());
+    }
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn ordinary_late_collision_or_cancellation_leaves_no_partial_theme_assets() {
     let (parent, source, clean) = profile_pair();
     png(&source.join("one.png"), MAIN);
