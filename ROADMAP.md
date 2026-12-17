@@ -1,8 +1,8 @@
 # vk-display 路线图与交付状态
 
-状态快照：核验基线为公开 `master` 的 [`561537e`](https://github.com/h3xwave/vk-display/commit/561537e441376cf71200ae05de8243a89537944b2593e9e2819c763b500d88bb)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
+状态快照：核验基线为公开 `master` 的 [`010aca9`](https://github.com/h3xwave/vk-display/commit/010aca973e809be7689f6e455c2c173e072c67c39ce26e184533b9e432118a80)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
 
-[PR #36](https://github.com/h3xwave/vk-display/pull/36) 仅归档三项未实现原因，[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50162635547) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50162676131) 各 4/4，双审后已合入上述核验基线；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50166594864) 单独跟踪。
+[PR #36](https://github.com/h3xwave/vk-display/pull/36) 仅归档三项未实现原因，[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50162635547) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50162676131) 各 4/4，双审后已合入 `561537e`；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50166594864) 首轮 Windows GIF 软件模拟超时，未改检查而正常重跑后 4/4，根因未确认。
 
 产品化旧批次表头的参考基线仍为 [`22d7eb4`](https://github.com/h3xwave/vk-display/commit/22d7eb4b0e3df299a64a5a27b3119a42dfce1c1b93b3c38889204c9526dac936)，包含第四、第五批；第六批 ZIP 已交付，但不计入该旧批次基线，其前置和待验范围见[产品化清单](PRODUCTIZATION.md)。
 
@@ -93,7 +93,7 @@
 | P1：组合指标一期 · CPU + GPU 功耗估算（文本卡内置；任一路缺测显示 --；不代表插座实测。双审与[Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49797270697)通过，[`e50cb13`](https://github.com/h3xwave/vk-display/commit/e50cb13f1a9b2231fbe7ba860e44d30022a36aca0b2971db5ff536cafa662b22) 已合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：文本卡可配置组合一期（可选 CPU＋GPU 显示功耗、网络收发或全机磁盘读写，只用现有样本；缺一显示 --。[`38950f2`](https://github.com/h3xwave/vk-display/commit/38950f2a5c01761ba161951f7bcf9881f0756c5c7dd16de5fb36157f80759f10) 已过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49828330442) 并合入；软件合成采样和渲染验证，不代表真实机器计数器或实体屏） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：更多有实际用途的组合指标（[`d4a5dae`](https://github.com/h3xwave/vk-display/commit/d4a5dae21ca1193ac8dda2d24e367b400f7f29cdec78e64561fcf617d9600f92) 已合入 CPU/GPU 已校准显示温度的较高值；缺一路显示 --，无额外采样或告警，不承诺通用公式；实机仍待） | — | — | 进行中 |
-| P1：文本卡自选两路温度（候选；仅 CPU/GPU 同一组当前已校准显示温度，支持有符号温差与较低值；缺一路显示 --，真零有效，不新增采样或公式。旧组合和默认布局不变，Windows 原生与实机待验） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：文本卡自选两路温度（只读现有 CPU／GPU 两路当前已校准显示温度，可取有符号温差或较低值；缺一路显示 --，真零有效；不新增采样、公式或默认布局变化。[PR #37](https://github.com/h3xwave/vk-display/pull/37) 双审通过，[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50167907385) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50167951178) 各 4/4，含 Windows 紧凑 Studio 检查器的合成温差；已合入 `010aca9`，[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50173271276) 单独跟踪，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：文本卡 CPU／GPU 较高负载（「追加指标」插入 `#{cpu_gpu_max_load}`；取现有两路当前负载中的较高值，缺一路显示 --，两路均为零显示 0。不新增采样或告警，也不表示历史峰值。[PR #5](https://github.com/h3xwave/vk-display/pull/5) 已通过独立双审、[候选分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50012281642) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50014506551) 各 4/4，已按 GitHub 合入 [`dcce2fe`](https://github.com/h3xwave/vk-display/commit/dcce2fefd2834c987573bd18853f47dc7e01fbb33f3f1993ebf419918c0cd066)；未验实机读数） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：本机 CLI 单数值推送一期（仅本次后台运行显式允许；复用认证 IPC，撤销清值、超时显示 --。只读文本卡，公开状态与主题不含本机标记或数值，无新采样；[`e55814e`](https://github.com/h3xwave/vk-display/commit/e55814ef030f0cdb973eb8e178e1bd5420a859a59e169e225abed043041e3be3) 已合入，[同一提交的 Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49850863297) 通过，Windows 覆盖合成 CLI／本机软件画面，不是实体屏验证） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：本机 CLI 固定成对数值推送（[`a75a1cc`](https://github.com/h3xwave/vk-display/commit/a75a1cca51c862213e57654aa4b65fb4ed41ac57bfc8541e64dbe885b19e0adf) 已合入位置参数入口、单独授权、两值同批替换与 15 秒过期；不开放 HTTP、任意键或脚本） | — | — | 已完成 |
@@ -126,7 +126,8 @@
 | P3：Studio 手动切换 Windows 电源计划（[PR #32](https://github.com/h3xwave/vk-display/pull/32) 已通过双审、[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50143958189) 与 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50144031945) 均 4/4，已合入上述核验基线；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50148490795) 另计，已通过 4/4。仅当前用户正在使用的系统计划；本窗前台、活动且解锁的 Windows 会话和睡眠门均确认后才操作。已有计划 GUID、一次确认、写后读回，离开设备页或面板不绘制就丢弃未完成的确认。仅软件合成验收，未操作真实电源计划或实体，不改计划内容，不接后台、IPC 或 HID） | GPT‑6.3 Astra | persistent | 已完成 |
 | P3：系统事件横幅、受控快捷动作、分应用混音 | — | — | 未开始 |
 | P3：推流前对比度／Gamma（默认原色；软件输出和实时／模拟预览同口径。双审与原生 CI 通过，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
-| P3：高速动态推流与像素偏移 | — | — | 未开始 |
+| P3：离线像素偏移软件坐标示意（复用只读色条、保留完整图；不改变实体输出、旋转、触控、纯黑和推流帧率。窄窗裁切返修已双预审，正式候选待独立复审与原生 CI，未验证防残影或实体） | GPT‑6.3 Astra | persistent | 进行中 |
+| P3：高速动态推流与定时实体像素偏移 | — | — | 未开始 |
 
 “已完成”用于已落地的流程、已通过准入且合入的功能，或有正式结果的实测。正在复审或等待 CI 的候选仍是“进行中”；被退回的版本不得合入。未派开发时标“—”，没有可确认的模型或 effort 时标“未确认”。 模型与 effort 按当前交付或复审配置记录，不追溯改写未确认的历史执行配置。
 
