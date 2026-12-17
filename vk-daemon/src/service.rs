@@ -33,7 +33,7 @@ use vk_core::{
     },
     monitor::{
         ClockDate, Reading, Renderer, append_trends, has_animated_instruments,
-        has_breathing_temperature_warnings, visible_reading_changed,
+        has_breathing_card_warnings, visible_reading_changed,
     },
     usb_onboarding::{Blocker, Target, valid_instance},
 };
@@ -430,7 +430,7 @@ fn timed_page_tick(
 struct FrameMotion {
     background: bool,
     instrument: bool,
-    temperature: bool,
+    card_warning: bool,
     image: bool,
 }
 impl FrameMotion {
@@ -449,7 +449,7 @@ impl FrameMotion {
             background: cfg.background.effect != Effect::Off
                 || vk_core::video_wallpaper::is_clip(&cfg.background.path),
             instrument: has_animated_instruments(cfg, reading),
-            temperature: has_breathing_temperature_warnings(cfg, reading),
+            card_warning: has_breathing_card_warnings(cfg, reading),
             image: animated_image,
         };
         if motion.active() && cfg.background.pause_fullscreen && fullscreen() {
@@ -463,13 +463,13 @@ impl FrameMotion {
     }
 
     fn active(&self) -> bool {
-        self.background || self.instrument || self.temperature || self.image
+        self.background || self.instrument || self.card_warning || self.image
     }
 
     fn fps(&self, cfg: &Config) -> u8 {
         if self.background {
             cfg.background.effect_fps
-        } else if self.temperature && !self.instrument {
+        } else if self.card_warning && !self.instrument {
             // A lone pulse needs enough samples to look smooth, without changing
             // the existing rates or phase steps of other animations.
             cfg.display.fps.max(4)
@@ -1107,8 +1107,8 @@ pub fn run(
             if renderer.video_failed() && output_cfg.background.effect == Effect::Off {
                 next_motion.background = false;
             }
-            if motion.temperature && !next_motion.temperature {
-                renderer.hold_temperature_breathing();
+            if motion.card_warning && !next_motion.card_warning {
+                renderer.hold_card_warning_breathing();
             }
             motion = next_motion;
             image_time = image_clock.at(Instant::now(), motion.picture_clock(output_cfg));
@@ -1124,7 +1124,7 @@ pub fn run(
                 motion.fps(output_cfg),
                 motion.background
                     || motion.instrument
-                    || motion.temperature
+                    || motion.card_warning
                     || image_due
                     || (motion.image && video_card)
                     || (renderer.loading_video() && !paused && !output_black)
@@ -1174,7 +1174,7 @@ pub fn run(
                     profile_root,
                     background_phase,
                     instrument_phase,
-                    motion.temperature.then_some(now),
+                    motion.card_warning.then_some(now),
                 );
                 let elapsed_us = started.elapsed().as_micros() as u64;
                 // One output buffer for the real USB path and shared (including mock) previews.
@@ -4257,6 +4257,65 @@ mod tests {
     }
 
     #[test]
+    fn load_warning_requests_only_real_visible_motion_and_respects_output_suppression() {
+        use vk_core::config::{Card, LoadWarning};
+        let mut cfg = Config {
+            cards: vec![Card::metric(Metric::Gpu)],
+            ..Config::default()
+        };
+        cfg.background.effect = Effect::Off;
+        cfg.background.pause_fullscreen = true;
+        cfg.display.fps = 1;
+        let rule = LoadWarning {
+            threshold_percent: 0,
+            breathe: true,
+            ..LoadWarning::default()
+        };
+        cfg.cards[0].load_warning = Some(rule);
+        let idle_gpu = Reading {
+            cpu_pct: Some(100),
+            gpu_pct: Some(0),
+            ..Default::default()
+        };
+        let motion = FrameMotion::current(&cfg, &idle_gpu, false, false, false, || false);
+        assert!(motion.card_warning && !motion.instrument && !motion.background);
+        assert_eq!(motion.fps(&cfg), 4);
+        for (paused, black, fullscreen) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(
+                !FrameMotion::current(&cfg, &idle_gpu, false, paused, black, || fullscreen)
+                    .active()
+            );
+        }
+        cfg.cards[0].visible = false;
+        assert!(
+            !FrameMotion::current(&cfg, &idle_gpu, false, false, false, || panic!("hidden"))
+                .active()
+        );
+        cfg.cards[0].visible = true;
+        let [r, g, b] = rule.high_color;
+        cfg.cards[0].border = Some([r, g, b, 255]);
+        assert!(
+            !FrameMotion::current(&cfg, &idle_gpu, false, false, false, || panic!(
+                "identical color"
+            ))
+            .active()
+        );
+        cfg.cards[0].border = None;
+        let missing = Reading {
+            gpu_pct: None,
+            ..idle_gpu
+        };
+        assert!(
+            !FrameMotion::current(&cfg, &missing, false, false, false, || panic!("missing"))
+                .active()
+        );
+    }
+
+    #[test]
     fn breathing_alone_requests_frames_only_while_a_visible_enabled_card_is_hot() {
         use vk_core::config::{Card, TemperatureWarning};
         let mut cfg = Config {
@@ -4300,7 +4359,7 @@ mod tests {
         cfg.cards[0].temperature_warning = Some(rule);
         let hot = reading(Some(96));
         let motion = FrameMotion::current(&cfg, &hot, false, false, false, || false);
-        assert!(motion.temperature && !motion.background && !motion.instrument);
+        assert!(motion.card_warning && !motion.background && !motion.instrument);
         assert_eq!(motion.fps(&cfg), 4);
         assert_eq!(
             cadence.frame(at(5000), motion.fps(&cfg), motion.active(), false),
@@ -4329,7 +4388,7 @@ mod tests {
         cfg.background.effect = Effect::Grid;
         cfg.background.effect_fps = 2;
         let animated = FrameMotion::current(&cfg, &hot, false, false, false, || false);
-        assert!(animated.temperature && animated.background);
+        assert!(animated.card_warning && animated.background);
         assert_eq!(
             animated.fps(&cfg),
             2,
@@ -4583,14 +4642,14 @@ mod tests {
             ..Default::default()
         };
         let motion = FrameMotion::current(&cfg, &hot, true, false, false, || false);
-        assert!(motion.temperature && motion.image);
+        assert!(motion.card_warning && motion.image);
         assert_eq!(motion.fps(&cfg), 4);
         let cold = Reading {
             cpu_temp: Some(70),
             ..Default::default()
         };
         let motion = FrameMotion::current(&cfg, &cold, true, false, false, || false);
-        assert!(motion.image && !motion.temperature);
+        assert!(motion.image && !motion.card_warning);
         assert_eq!(
             motion.fps(&cfg),
             1,
@@ -4708,7 +4767,7 @@ mod tests {
         let (deadline, gif) = gif_schedule(&renderer, output, true, true);
         assert_eq!(deadline, None);
         let motion = FrameMotion::current(output, &reading, gif, false, false, || false);
-        assert!(motion.image && motion.temperature);
+        assert!(motion.image && motion.card_warning);
         assert_eq!(motion.fps(output), 4);
         renderer.set_image_time(Duration::ZERO, false);
         let raw = renderer.render_live(output, &reading, &root, 0, 0, Some(at(5)));
@@ -4738,7 +4797,7 @@ mod tests {
         let motion = FrameMotion::current(output, &reading, gif, false, false, || false);
         assert!(!motion.active());
         assert_eq!(motion.fps(output), 1);
-        renderer.hold_temperature_breathing();
+        renderer.hold_card_warning_breathing();
         renderer.render_live(output, &reading, &root, 0, 0, None);
         assert_eq!(renderer.next_image_frame(), None);
         std::fs::remove_dir_all(root).unwrap();

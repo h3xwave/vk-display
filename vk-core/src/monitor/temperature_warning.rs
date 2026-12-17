@@ -1,5 +1,5 @@
 use super::Reading;
-use crate::config::{Card, Metric, TemperatureWarning};
+use crate::config::{Card, LoadWarning, Metric, TemperatureWarning};
 use std::time::{Duration, Instant};
 
 type Color = [u8; 4];
@@ -14,6 +14,45 @@ pub(super) fn hot_rule(card: &Card, reading: &Reading) -> Option<TemperatureWarn
         _ => None,
     }?;
     (temperature >= rule.threshold_c).then_some(rule)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BorderRule {
+    Temperature(TemperatureWarning),
+    Load(LoadWarning),
+}
+
+impl BorderRule {
+    pub(super) fn breathes(self) -> bool {
+        match self {
+            Self::Temperature(rule) => rule.breathe,
+            Self::Load(rule) => rule.breathe,
+        }
+    }
+
+    fn color(self) -> [u8; 3] {
+        match self {
+            Self::Temperature(rule) => rule.high_color,
+            Self::Load(rule) => rule.high_color,
+        }
+    }
+}
+
+/// Temperature retains its existing priority and semantics. Load never reads an alert
+/// provider or schedules a pulse identical to an explicitly opaque normal border.
+pub(super) fn active_border(card: &Card, reading: &Reading) -> Option<BorderRule> {
+    if let Some(rule) = hot_rule(card, reading) {
+        return Some(BorderRule::Temperature(rule));
+    }
+    let rule = card.load_warning?;
+    let load = match card.metric {
+        Metric::Cpu => reading.cpu_pct,
+        Metric::Gpu => reading.gpu_pct,
+        _ => None,
+    }?;
+    let [r, g, b] = rule.high_color;
+    (load <= 100 && load >= rule.threshold_percent && card.border != Some([r, g, b, 255]))
+        .then_some(BorderRule::Load(rule))
 }
 
 #[derive(Clone, Copy)]
@@ -45,7 +84,7 @@ impl Tint {
 }
 
 struct Pulse {
-    key: (Metric, TemperatureWarning),
+    key: (Metric, BorderRule),
     elapsed: Duration,
     last_frame: Option<Instant>,
 }
@@ -77,15 +116,15 @@ impl Breathing {
         reading: &Reading,
         moment: Moment,
     ) -> Option<Tint> {
-        let Some(rule) = hot_rule(card, reading) else {
+        let Some(rule) = active_border(card, reading) else {
             self.clear_card(index);
             return None;
         };
-        let [r, g, b] = rule.high_color;
+        let [r, g, b] = rule.color();
         let Moment::Live(time) = moment else {
             return Some(Tint::Steady([r, g, b, 255]));
         };
-        if !rule.breathe {
+        if !rule.breathes() {
             self.clear_card(index);
             return Some(Tint::Steady([r, g, b, 255]));
         }
@@ -129,6 +168,146 @@ mod tests {
         monitor::{AlertTemperatures, HwinfoAlertSample, Renderer, tiles, visible_reading_changed},
     };
     use std::path::Path;
+
+    #[test]
+    fn load_warning_uses_the_visible_card_channel_and_preserves_temperature_priority() {
+        use super::super::has_breathing_card_warnings;
+        use std::path::Path;
+        let mut config = Config {
+            cards: vec![Card::metric(Metric::Cpu), Card::metric(Metric::Gpu)],
+            ..Config::default()
+        };
+        config.background.effect = crate::config::Effect::Off;
+        let normal = [41, 90, 120, 255];
+        let rgba = |[r, g, b]: [u8; 3]| [r, g, b, 255];
+        let rule = LoadWarning {
+            threshold_percent: 0,
+            breathe: true,
+            ..LoadWarning::default()
+        };
+        config.cards[0].border = Some(normal);
+        config.cards[1].border = Some(normal);
+        let bounds = tiles(&config);
+        let edge = |frame: &[u8], i: usize| {
+            let b = bounds[i];
+            let idx = (b.y as usize * WIDTH + b.x as usize + 30) * 4;
+            <[u8; 4]>::try_from(&frame[idx..idx + 4]).unwrap()
+        };
+        let mut render = Renderer::new();
+        let root = Path::new(".");
+        let mut reading = Reading {
+            cpu_pct: Some(0),
+            gpu_pct: Some(99),
+            ..Default::default()
+        };
+        let no_rule = render.render(&config, &reading, root, 0).to_vec();
+        config.cards[0].load_warning = Some(rule);
+        config.cards[1].load_warning = Some(LoadWarning {
+            threshold_percent: 100,
+            ..rule
+        });
+        let configured = render.render(&config, &reading, root, 0);
+        assert_eq!(edge(configured, 0), rgba(rule.high_color));
+        assert_eq!(edge(configured, 1), edge(&no_rule, 1));
+        assert!(has_breathing_card_warnings(&config, &reading));
+        reading.cpu_pct = None;
+        assert!(!has_breathing_card_warnings(&config, &reading));
+        assert_eq!(edge(render.render(&config, &reading, root, 0), 0), normal);
+        reading.gpu_pct = Some(100);
+        assert_eq!(
+            edge(render.render(&config, &reading, root, 0), 1),
+            rgba(rule.high_color)
+        );
+        reading.gpu_pct = Some(101);
+        assert!(!has_breathing_card_warnings(&config, &reading));
+        assert_eq!(edge(render.render(&config, &reading, root, 0), 1), normal);
+
+        reading.gpu_pct = Some(100);
+        let t = Instant::now();
+        let at = |ms| Some(t + Duration::from_millis(ms));
+        let start = render
+            .render_live(&config, &reading, root, 0, 0, at(0))
+            .to_vec();
+        assert_eq!(edge(&start, 1), normal);
+        let peak = render
+            .render_live(&config, &reading, root, 0, 0, at(2000))
+            .to_vec();
+        assert_eq!(edge(&peak, 1), rgba(rule.high_color));
+        render.hold_card_warning_breathing();
+        assert_eq!(
+            render.render_live(&config, &reading, root, 0, 0, None),
+            peak
+        );
+        assert_eq!(
+            render.render_live(&config, &reading, root, 0, 0, at(9000)),
+            peak
+        );
+        assert_eq!(
+            render.render_live(&config, &reading, root, 0, 0, at(11000)),
+            start
+        );
+        config.cards[1].visible = false;
+        assert!(!has_breathing_card_warnings(&config, &reading));
+        config.cards[1].visible = true;
+        config.cards[1].border = Some(rgba(rule.high_color));
+        assert!(!has_breathing_card_warnings(&config, &reading));
+        let unchanged = render
+            .render_live(&config, &reading, root, 0, 0, at(12000))
+            .to_vec();
+        assert_eq!(
+            render.render_live(&config, &reading, root, 0, 0, at(14000)),
+            unchanged
+        );
+        config.cards[1].border = Some(normal);
+        reading.gpu_temp = Some(95);
+        let temp = TemperatureWarning::default();
+        config.cards[1].temperature_warning = Some(temp);
+        assert!(!has_breathing_card_warnings(&config, &reading));
+        assert_eq!(
+            edge(render.render(&config, &reading, root, 0), 1),
+            rgba(temp.high_color)
+        );
+        let mut cool = reading.clone();
+        cool.gpu_temp = None;
+        assert!(visible_reading_changed(&config, &reading, &cool));
+        assert!(has_breathing_card_warnings(&config, &cool));
+    }
+
+    #[test]
+    fn load_warning_round_trips_in_config_and_is_removed_from_shared_layouts() {
+        let mut config = Config::default();
+        assert!(!toml::to_string(&config).unwrap().contains("load_warning"));
+        config.cards = vec![Card::metric(Metric::Gpu)];
+        config.cards[0].load_warning = Some(LoadWarning {
+            threshold_percent: 100,
+            ..Default::default()
+        });
+        config.cards[0].temperature_warning = Some(TemperatureWarning::default());
+        config.validate().unwrap();
+        let saved: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(saved.cards, config.cards);
+        let mut preset = Preset::capture("组合告警".into(), &config);
+        assert_eq!(preset.cards[0].load_warning, config.cards[0].load_warning);
+        crate::theme_file::strip_local_paths(&mut preset);
+        assert_eq!(preset.cards[0].load_warning, None);
+        assert_eq!(
+            preset.cards[0].temperature_warning,
+            config.cards[0].temperature_warning
+        );
+        config.cards[0]
+            .load_warning
+            .as_mut()
+            .unwrap()
+            .threshold_percent = 101;
+        assert!(config.validate().is_err());
+        config.cards[0].load_warning = None;
+        config.cards[0].temperature_warning = None;
+        preset.cards[0].metric = Metric::Memory;
+        preset.cards[0].temperature_warning = None;
+        preset.cards[0].load_warning = Some(LoadWarning::default());
+        config.presets.push(preset);
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn old_config_and_presets_keep_the_default_render_and_new_rule_roundtrips() {
@@ -435,7 +614,7 @@ mod tests {
             .to_vec();
         assert_ne!(edge(&moving, 0), edge(&no_rule, 0));
         assert_eq!(edge(&moving, 1), edge(&no_rule, 1));
-        renderer.hold_temperature_breathing();
+        renderer.hold_card_warning_breathing();
         assert_eq!(
             renderer.render_live(&config, &reading, root, 0, 0, None),
             moving

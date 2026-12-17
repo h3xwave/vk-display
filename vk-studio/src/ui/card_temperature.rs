@@ -2,7 +2,7 @@ use super::{
     Paint, egui,
     inspector::{section, title},
 };
-use vk_core::config::{Card, TemperatureWarning};
+use vk_core::config::{Card, LoadWarning, TemperatureWarning};
 
 const ENABLE: &str = "启用副屏高温变色";
 const BREATHE: &str = "高温时缓慢呼吸";
@@ -33,6 +33,35 @@ pub(super) fn show(ui: &mut egui::Ui, paint: Paint, card: &mut Card) {
     });
 }
 
+const ENABLE_LOAD: &str = "启用副屏负载变色";
+const BREATHE_LOAD: &str = "高负载时缓慢呼吸";
+
+pub(super) fn show_load(ui: &mut egui::Ui, paint: Paint, card: &mut Card) {
+    title(ui, "副屏负载边框", paint);
+    section(ui, paint, |ui| {
+        let mut enabled = card.load_warning.is_some();
+        if ui.checkbox(&mut enabled, ENABLE_LOAD).changed() {
+            card.load_warning = enabled.then(LoadWarning::default);
+        }
+        if let Some(rule) = &mut card.load_warning {
+            ui.horizontal(|u| {
+                u.label("负载达到");
+                u.add(
+                    egui::DragValue::new(&mut rule.threshold_percent)
+                        .range(LoadWarning::RANGE_PERCENT)
+                        .suffix(" %"),
+                );
+            });
+            ui.horizontal(|u| {
+                u.label("负载边框颜色");
+                u.color_edit_button_srgb(&mut rule.high_color);
+            });
+            ui.checkbox(&mut rule.breathe, BREATHE_LOAD);
+            ui.small("使用本卡显示的 CPU／GPU 负载。高温边框优先；缺测恢复常色。不触发系统告警。");
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +83,127 @@ mod tests {
             egui::Shape::Vec(parts) => parts.iter().find_map(|p| swatch_center(p, color)),
             _ => None,
         }
+    }
+
+    #[test]
+    fn real_inspector_sets_load_warning_on_only_the_selected_card() {
+        use std::cell::Cell;
+        let ctx = egui::Context::default();
+        let paint = Paint::from(true, 0);
+        paint.apply(&ctx, true);
+        let (tx, _jobs) = mpsc::sync_channel(2);
+        let (_status_tx, rx) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, rx, Arc::default(), Default::default(), None);
+        let mut status = state("load-warning", 4);
+        status.config.cards = vec![Card::metric(Metric::Cpu), Card::metric(Metric::Gpu)];
+        app.apply_status(status);
+        app.active = 1;
+        let time = Cell::new(0.);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(990., 480.));
+        let cursor = egui::pos2(855., 230.);
+        let draw = |app: &mut App, events| {
+            time.set(time.get() + 0.1);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time.get()),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let locate = |app: &mut App, label| {
+            draw(app, vec![]).shapes.iter().find_map(|shape| {
+                match_shape(&shape.shape, label)
+                    .filter(|pos| shape.clip_rect.shrink(13.).contains(*pos))
+            })
+        };
+        let reveal = |app: &mut App, label| {
+            if let Some(pos) = locate(app, label) {
+                return pos;
+            }
+            for delta in [-100., 100.] {
+                for _ in 0..15 {
+                    draw(
+                        app,
+                        vec![
+                            egui::Event::PointerMoved(cursor),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0., delta),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    // Settle scrolling so the following click targets the drawn control.
+                    for _ in 0..3 {
+                        draw(app, vec![]);
+                    }
+                    if let Some(pos) = locate(app, label) {
+                        return pos;
+                    }
+                }
+            }
+            panic!("real compact inspector cannot reach {label} by scrolling");
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click = |app: &mut App, pos| {
+            draw(app, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+            draw(app, vec![button(pos, false)]);
+        };
+        assert_eq!(app.draft.cards[1].load_warning, None);
+        assert!(
+            locate(&mut app, ENABLE_LOAD).is_none(),
+            "the compact inspector must be scrolled first"
+        );
+        let enable = reveal(&mut app, ENABLE_LOAD);
+        click(&mut app, enable);
+        assert_eq!(
+            app.draft.cards[1].load_warning,
+            Some(LoadWarning::default())
+        );
+        assert_eq!(app.draft.cards[1].temperature_warning, None);
+        assert_eq!(app.draft.cards[0].load_warning, None);
+        let threshold = reveal(&mut app, "90 %");
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(threshold),
+                button(threshold, true),
+            ],
+        );
+        let limit = threshold + egui::vec2(75., 0.);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(threshold + egui::vec2(30., 0.))],
+        );
+        draw(&mut app, vec![egui::Event::PointerMoved(limit)]);
+        draw(&mut app, vec![button(limit, false)]);
+        assert_eq!(
+            app.draft.cards[1].load_warning.unwrap().threshold_percent,
+            100
+        );
+        let breathe = reveal(&mut app, BREATHE_LOAD);
+        click(&mut app, breathe);
+        assert!(app.draft.cards[1].load_warning.unwrap().breathe);
+        let enable = reveal(&mut app, ENABLE_LOAD);
+        click(&mut app, enable);
+        assert_eq!(app.draft.cards[1].load_warning, None);
+
+        app.active = 0;
+        let enable = reveal(&mut app, ENABLE_LOAD);
+        click(&mut app, enable);
+        assert_eq!(
+            app.draft.cards[0].load_warning,
+            Some(LoadWarning::default())
+        );
+        assert_eq!(app.draft.cards[1].load_warning, None);
     }
 
     #[test]
