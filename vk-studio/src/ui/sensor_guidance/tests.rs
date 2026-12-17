@@ -1,0 +1,210 @@
+use super::super::{App, Job, Output, View, tests::state};
+use super::*;
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::Instant,
+};
+use vk_core::{
+    ipc::{Request, SensorPage},
+    monitor::NvmlAdapter,
+};
+
+const SHARED_FAILED: &str = "HWiNFO 未开启共享内存或不可读取";
+const NVML_SELECT: &str = "检测到多张显卡或设备列表不完整；请选择 NVIDIA 显卡";
+
+fn fresh() -> State {
+    let mut s = state("sensors", 1);
+    s.sample_age_ms = Some(500);
+    s
+}
+
+fn windows_hint(state: &State) -> Option<Hint> {
+    evaluate(state, &state.config.sensor, true)
+}
+
+#[test]
+fn known_hwinfo_missing_and_expired_mean_different_next_steps() {
+    let mut s = fresh();
+    s.reading.hwinfo = SHARED_FAILED.into();
+    assert_eq!(windows_hint(&s), Some(Hint::HwinfoSharedMemory));
+    assert_eq!(
+        evaluate(&s, &s.config.sensor, false),
+        Some(Hint::OtherPlatform)
+    );
+    s.reading.hwinfo = "HWiNFO 读数已过期".into();
+    assert_eq!(windows_hint(&s), Some(Hint::HwinfoStale));
+    s.reading.hwinfo = "HWiNFO 不可用：未识别的诊断".into();
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    s.config.sensor.source = SensorSource::Basic;
+    assert_eq!(windows_hint(&s), Some(Hint::BasicSource));
+}
+
+#[test]
+fn configured_lhm_failure_gives_a_local_only_check() {
+    let mut s = fresh();
+    s.reading.lhm = "LHM 本机读取失败：测试错误，不应复制到提示中".into();
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    s.config.sensor.lhm_port = 8085;
+    assert_eq!(windows_hint(&s), Some(Hint::LhmConnection));
+    assert!(!Hint::LhmConnection.text().contains("测试错误"));
+
+    let mut draft = s.config.sensor.clone();
+    draft.lhm_port += 1;
+    assert_eq!(evaluate(&s, &draft, true), Some(Hint::SettingsUnconfirmed));
+    s.config.sensor.source = SensorSource::Hwinfo;
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+}
+
+#[test]
+fn adapter_guidance_requires_the_selected_source_and_real_ambiguity() {
+    let mut s = fresh();
+    s.config.sensor.source = SensorSource::Nvml;
+    s.reading.nvml = NVML_SELECT.into();
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+    let uuid = "GPU-00000000-0000-0000-0000-000000000000".to_owned();
+    s.reading.nvml_adapters.push(NvmlAdapter {
+        uuid: uuid.clone(),
+        name: "合成显卡".into(),
+    });
+    assert_eq!(windows_hint(&s), Some(Hint::NvmlSelect));
+    s.config.sensor.nvml_gpu_uuid = uuid;
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+
+    s.config.sensor.source = SensorSource::Adlx;
+    s.reading.adlx = "ADLX 检测到多张 AMD 显卡；请选择 ID：[1, 2]".into();
+    assert_eq!(windows_hint(&s), Some(Hint::AdlxSelect));
+    s.config.sensor.adlx_gpu_id = Some(2);
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+}
+
+#[test]
+fn stale_absent_or_demo_samples_cannot_report_a_provider_problem() {
+    let mut s = fresh();
+    s.reading.hwinfo = SHARED_FAILED.into();
+    s.sample_age_ms = None;
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownAge));
+    s.sample_stale = true;
+    assert_eq!(windows_hint(&s), Some(Hint::StaleSample));
+    s.demo = true;
+    assert_eq!(windows_hint(&s), Some(Hint::Demo));
+    s.sample_stale = false;
+    s.sample_age_ms = Some(50);
+    assert_eq!(windows_hint(&s), Some(Hint::Demo));
+}
+
+#[test]
+fn zero_is_a_real_temperature_and_does_not_trigger_a_fix() {
+    let mut s = fresh();
+    s.reading.cpu_temp = Some(0);
+    s.reading.gpu_temp = Some(0);
+    s.reading.hwinfo = SHARED_FAILED.into();
+    assert_eq!(windows_hint(&s), None);
+    assert_eq!(evaluate(&s, &s.config.sensor, false), None);
+    // A legacy daemon can provide the actual temperatures without reporting
+    // an age. Missing freshness alone must not make good readings look absent.
+    s.sample_age_ms = None;
+    assert_eq!(windows_hint(&s), None);
+    s.sample_age_ms = Some(500);
+
+    // Auto may use a different GPU provider; with CPU temperature present,
+    // the HWiNFO status does not establish why the GPU temperature is absent.
+    s.reading.gpu_temp = None;
+    assert_eq!(windows_hint(&s), Some(Hint::UnknownCause));
+}
+
+#[test]
+fn activating_new_collection_settings_invalidates_raw_sensor_pages() {
+    let (tx, _jobs) = mpsc::sync_channel(8);
+    let (_backend, rx) = mpsc::sync_channel(4);
+    let mut app = App::new(tx, rx, Arc::default(), PathBuf::new(), None);
+    let mut s = fresh();
+    app.apply_status(s.clone());
+    app.sensor_page = Some(SensorPage {
+        rows: Vec::new(),
+        offset: 0,
+        total: 0,
+    });
+    app.sensor_refresh = Some(Instant::now());
+
+    s.sample_age_ms = None;
+    s.config.sensor.source = SensorSource::Basic;
+    s.revision += 1;
+    app.apply_status(s);
+    assert!(app.sensor_page.is_none());
+    assert!(app.sensor_refresh.is_none());
+}
+
+#[test]
+fn device_view_refresh_reads_status_without_probing_and_updates_the_visible_hint() {
+    let (tx, jobs) = mpsc::sync_channel(8);
+    let (backend, rx) = mpsc::sync_channel(4);
+    let mut app = App::new(tx, rx, Arc::default(), PathBuf::new(), None);
+    app.view = View::Device;
+    let mut s = fresh();
+    s.sample_stale = true;
+    app.apply_status(s.clone());
+
+    let ctx = egui::Context::default();
+    Paint::from(true, 0).apply(&ctx, true);
+    let draw = |app: &mut App, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 2200.),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw_workspace(ctx),
+        )
+    };
+    let label = |out: &egui::FullOutput, target: &str| {
+        out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == target => {
+                let pos = text.pos + text.galley.size() / 2.;
+                shape.clip_rect.contains(pos).then_some(pos)
+            }
+            _ => None,
+        })
+    };
+
+    draw(&mut app, vec![]);
+    let first = draw(&mut app, vec![]);
+    assert!(label(&first, Hint::StaleSample.text()).is_some());
+    let pos = label(&first, "刷新传感器状态").expect("refresh is visible on the device page");
+    jobs.try_iter().for_each(drop);
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(
+        &mut app,
+        vec![egui::Event::PointerMoved(pos), pointer(true)],
+    );
+    draw(&mut app, vec![pointer(false)]);
+    assert!(matches!(
+        jobs.try_recv().ok(),
+        Some(Job::Request(Request::State))
+    ));
+    assert!(jobs.try_recv().is_err());
+
+    s.sample_stale = false;
+    s.reading.cpu_temp = Some(0);
+    s.reading.gpu_temp = Some(0);
+    let before = app.draft.clone();
+    backend.try_send(Output::Ack(Box::new(s))).ok().unwrap();
+    let recovered = draw(&mut app, vec![]);
+    assert!(label(&recovered, Hint::StaleSample.text()).is_none());
+    assert!(label(&recovered, "最近有效采样：0.5 秒前").is_some());
+    assert_eq!(app.draft, before);
+    assert!(app.draft_base.is_none());
+
+    backend.try_send(Output::Offline).ok().unwrap();
+    let offline = draw(&mut app, vec![]);
+    assert!(label(&offline, "刷新传感器状态").is_none());
+}

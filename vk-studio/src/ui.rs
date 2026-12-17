@@ -23,6 +23,7 @@ mod resize;
 mod runtime;
 mod safe_canvas;
 mod sensor_extrema;
+mod sensor_guidance;
 mod text_font;
 mod theme_io;
 mod theme_preview;
@@ -596,10 +597,11 @@ impl App {
             self.media_error = None;
         }
         if s.sample_stale
-            || self
-                .state
-                .as_ref()
-                .is_some_and(|old| old.sample_stale || old.instance != s.instance)
+            || self.state.as_ref().is_some_and(|old| {
+                old.sample_stale
+                    || old.instance != s.instance
+                    || !old.config.sensor.same_acquisition(&s.config.sensor)
+            })
         {
             self.sensor_page = None;
             self.sensor_refresh = None;
@@ -1636,24 +1638,22 @@ impl App {
         self.local_number_settings(ui);
         self.output_spectrum_settings(ui);
         ui.add_space(8.);
-        ui.label(RichText::new("实时传感器读数").strong());
-        ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");
-        sensor_extrema::show(
-            ui,
-            self.state
-                .as_ref()
-                .and_then(|state| state.reading.run_sensor_extrema),
-        );
-        if let Some(state) = &self.state {
-            if state.sample_stale {
-                ui.colored_label(paint.warning, "采样超时：当前读数不可用，等待恢复。");
-                if let Some(age) = state.sample_age_ms {
-                    ui.small(format!("最近有效采样：{:.1} 秒前", age as f64 / 1000.));
-                }
-                return;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("实时传感器读数").strong());
+            if ui
+                .button("刷新传感器状态")
+                .on_hover_text("只读取后台最近的状态，不触发额外采样、设备检测或设置更改。")
+                .clicked()
+            {
+                self.send(Request::State);
             }
-            if let Some(age) = state.sample_age_ms {
-                ui.small(format!("最近有效采样：{:.1} 秒前", age as f64 / 1000.));
+        });
+        ui.small("上方配置决定卡片使用的数据源；各来源的原始项另列。");
+        if let Some(state) = &self.state {
+            sensor_guidance::show(ui, paint, state, &self.draft.sensor);
+            sensor_extrema::show(ui, state.reading.run_sensor_extrema);
+            if state.sample_stale {
+                return;
             }
         }
         if self
