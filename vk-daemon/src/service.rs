@@ -514,6 +514,11 @@ pub fn run(mut opts: Options) -> io::Result<()> {
     );
     let studio_managed = launch_instance.is_some();
     let instance = launch_instance.map_or_else(random_id, Ok)?;
+    // Freeze the binding to the actual startup profile, rather than relying
+    // on a client having learned this instance through the shared endpoint.
+    let diagnostic_profile = control
+        .as_ref()
+        .and_then(|(ep, _)| ep.diagnostic_profile(&instance));
     let mut sink = Sink::new(opts.usb)?;
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
@@ -1137,6 +1142,27 @@ pub fn run(mut opts: Options) -> io::Result<()> {
             let mut live_preview_reply = false;
             match rq {
                 Request::State => {}
+                Request::DiagnosticContext {
+                    instance: requested,
+                    profile: requested_profile,
+                    include_recent_events,
+                } => {
+                    let counts = recent_context.consented_counts(
+                        Instant::now(),
+                        include_recent_events
+                            && diagnostic_profile == Some(requested_profile)
+                            && !opts.boot_profile
+                            && !quit.load(Ordering::Relaxed),
+                        &requested,
+                        &instance,
+                    );
+                    // Never fall through to an ordinary status/State response.
+                    let _ = ep.reply_diagnostic_context(&mut stream, counts);
+                    if quit.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    continue;
+                }
                 Request::ShowBanner {
                     instance: req,
                     base,

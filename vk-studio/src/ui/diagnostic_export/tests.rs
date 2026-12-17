@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::{Job, tests::state};
+use crate::ui::{Job, Output, tests::state};
 use egui::{Event, FullOutput, Pos2, Rect, Vec2, vec2};
 use std::{fs, sync::mpsc};
 
@@ -7,6 +7,7 @@ struct Fixture {
     app: App,
     ctx: egui::Context,
     jobs: mpsc::Receiver<Job>,
+    results: mpsc::SyncSender<Output>,
     window: Vec2,
     directory: PathBuf,
 }
@@ -19,7 +20,7 @@ impl Fixture {
         ));
         fs::create_dir(&directory).unwrap();
         let (tx, jobs) = mpsc::sync_channel(8);
-        let (_, read) = mpsc::sync_channel(1);
+        let (results, read) = mpsc::sync_channel(1);
         let mut app = App::new(
             tx,
             read,
@@ -55,6 +56,7 @@ impl Fixture {
             app,
             ctx,
             jobs,
+            results,
             window,
             directory,
         };
@@ -94,6 +96,16 @@ impl Fixture {
         let output = self.frame(vec![]);
         assert!(visible_text(&output, |s| s == TITLE).is_some());
         assert!(visible_text(&output, |s| s.contains("不是实体屏回读")).is_some());
+    }
+
+    fn context_request(&self) -> ContextRequest {
+        self.jobs
+            .try_iter()
+            .find_map(|job| match job {
+                Job::DiagnosticContext(context) => Some(context),
+                _ => None,
+            })
+            .expect("explicit opt-in queued the dedicated context request")
     }
 
     fn choose_path(&mut self, path: &Path) {
@@ -334,4 +346,128 @@ fn actual_zip_button_saves_only_the_frozen_preview_and_refuses_replacement() {
     assert!(visible_text(&rejected, |s| s == SaveError::Exists.label()).is_some());
     assert_eq!(f.directory.read_dir().unwrap().count(), 1);
     assert!(f.jobs.try_iter().all(|job| matches!(job, Job::WakePreview)));
+}
+
+fn stored_entries(mut bytes: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut entries = Vec::new();
+    while bytes.starts_with(b"PK\x03\x04") {
+        let length = u32::from_le_bytes(bytes[18..22].try_into().unwrap()) as usize;
+        let name_length = u16::from_le_bytes(bytes[26..28].try_into().unwrap()) as usize;
+        let start = 30 + name_length;
+        entries.push((&bytes[30..start], &bytes[start..start + length]));
+        bytes = &bytes[start + length..];
+    }
+    assert!(bytes.starts_with(b"PK\x01\x02"));
+    entries
+}
+
+#[test]
+fn zip_context_is_explicit_previewed_and_bound_to_the_same_daemon() {
+    let mut f = Fixture::new(vec2(467., 360.), true);
+    f.open_preview();
+    assert!(f.jobs.try_iter().all(|job| matches!(job, Job::WakePreview)));
+    f.click(|s| s == INCLUDE_CONTEXT);
+    let request = f.context_request();
+    assert_eq!(request.instance, "private-test-instance");
+    assert_eq!(
+        f.app.diagnostic_preview.as_ref().unwrap().save_zip(),
+        Err(SaveError::ContextPending)
+    );
+    let counts = RecentEventCounts {
+        daemon_started: 1,
+        device_fault_observed: 2,
+        ..RecentEventCounts::default()
+    };
+    f.results
+        .send(Output::DiagnosticContext(
+            request.finish(Some(counts)).unwrap(),
+        ))
+        .unwrap();
+    let frame = f.frame(vec![]);
+    assert!(visible_text(&frame, |s| s.contains("设备故障 2")).is_some());
+    let preview = f.app.diagnostic_preview.as_ref().unwrap().json.clone();
+
+    let zip = f.directory.join("with-counts.zip");
+    f.choose_path(&zip);
+    f.click(|s| s == SAVE_ZIP);
+    let bytes = fs::read(zip).unwrap();
+    let entries = stored_entries(&bytes);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0],
+        (b"diagnostic.json".as_slice(), preview.as_bytes())
+    );
+    assert_eq!(
+        entries[2],
+        (
+            b"event_counts.json".as_slice(),
+            counts.to_pretty_json().unwrap().as_bytes()
+        )
+    );
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-test"));
+
+    let json = f.directory.join("still-original.json");
+    f.app.diagnostic_preview.as_mut().unwrap().destination = json.to_str().unwrap().into();
+    f.click(|s| s == SAVE);
+    assert_eq!(fs::read(json).unwrap(), preview.as_bytes());
+}
+
+#[test]
+fn unchecking_discards_late_results_and_recovers_the_exact_default_zip() {
+    let mut f = Fixture::new(vec2(570., 420.), true);
+    f.open_preview();
+    let default = f.directory.join("default.zip");
+    f.choose_path(&default);
+    f.click(|s| s == SAVE_ZIP);
+    let expected = fs::read(default).unwrap();
+
+    f.click(|s| s == INCLUDE_CONTEXT);
+    let request = f.context_request();
+    let live = Arc::clone(&request.live);
+    let late = request
+        .finish(Some(RecentEventCounts {
+            device_fault_observed: 3,
+            ..RecentEventCounts::default()
+        }))
+        .unwrap();
+    f.click(|s| s == INCLUDE_CONTEXT);
+    assert!(!live.load(Ordering::Acquire));
+    f.results.send(Output::DiagnosticContext(late)).unwrap();
+    f.frame(vec![]);
+    let after = f.directory.join("cancelled-context.zip");
+    f.app.diagnostic_preview.as_mut().unwrap().destination = after.to_str().unwrap().into();
+    f.click(|s| s == SAVE_ZIP);
+    assert_eq!(fs::read(after).unwrap(), expected);
+}
+
+#[test]
+fn older_or_unavailable_daemon_does_not_make_the_zip_unusable() {
+    let mut f = Fixture::new(vec2(467., 360.), true);
+    f.open_preview();
+    f.click(|s| s == INCLUDE_CONTEXT);
+    let request = f.context_request();
+    f.results
+        .send(Output::DiagnosticContext(request.finish(None).unwrap()))
+        .unwrap();
+    let output = f.frame(vec![]);
+    assert!(visible_text(&output, |s| s == CONTEXT_UNAVAILABLE).is_some());
+    assert!(f.app.online);
+    let destination = f.directory.join("old-daemon.zip");
+    f.choose_path(&destination);
+    f.click(|s| s == SAVE_ZIP);
+    let bytes = fs::read(destination).unwrap();
+    assert_eq!(stored_entries(&bytes).len(), 2);
+}
+
+#[test]
+fn switching_daemon_before_opt_in_sends_no_context_request() {
+    let mut f = Fixture::new(vec2(570., 420.), true);
+    f.open_preview();
+    f.app.state.as_mut().unwrap().instance = "another-synthetic-run".into();
+    f.click(|s| s == INCLUDE_CONTEXT);
+    assert!(f.jobs.try_iter().all(|job| matches!(job, Job::WakePreview)));
+    assert!(matches!(
+        f.app.diagnostic_preview.as_ref().unwrap().context,
+        ContextSelection::Unavailable
+    ));
 }

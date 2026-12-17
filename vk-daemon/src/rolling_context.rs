@@ -2,16 +2,13 @@
 //!
 //! Only the service thread records transitions on its existing health tick.
 //! The buffer holds no payloads, paths, identifiers, or wall-clock time. It
-//! isn't serialized or shared, and is released on exit. Crash recovery and a
-//! user-approved, redacted export need their own storage/authorization design.
+//! isn't serialized or shared, and is released on exit. A dedicated,
+//! explicitly approved diagnostic request can receive only bounded counts.
 
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
+use std::{collections::VecDeque, time::Instant};
+use vk_core::diagnostics::context::{
+    RETAINED_EVENTS as MAX_EVENTS, RecentEventCounts, WINDOW as RETENTION,
 };
-
-const MAX_EVENTS: usize = 64;
-const RETENTION: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
@@ -79,6 +76,35 @@ impl RunContext {
         }
     }
 
+    /// Called only after the existing local endpoint authenticates the
+    /// request. Require its own opt-in and the same daemon run as the preview.
+    pub(super) fn consented_counts(
+        &self,
+        now: Instant,
+        consent: bool,
+        requested_instance: &str,
+        actual_instance: &str,
+    ) -> Option<RecentEventCounts> {
+        if !consent || requested_instance != actual_instance {
+            return None;
+        }
+        let mut counts = RecentEventCounts::default();
+        for (at, event) in &self.entries {
+            // The query need not land exactly on a pruning health tick.
+            if now.saturating_duration_since(*at) >= RETENTION {
+                continue;
+            }
+            match event {
+                Event::Started => counts.daemon_started += 1,
+                Event::DeviceFaultObserved => counts.device_fault_observed += 1,
+                Event::DeviceFaultCleared => counts.device_fault_cleared += 1,
+                Event::PendingSaveFailureObserved => counts.pending_save_failure_observed += 1,
+                Event::PendingSaveFailureCleared => counts.pending_save_failure_cleared += 1,
+            }
+        }
+        Some(counts)
+    }
+
     fn record(&mut self, now: Instant, event: Event) {
         if self.entries.len() == MAX_EVENTS {
             self.entries.pop_front();
@@ -90,6 +116,7 @@ impl RunContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn records_only_independent_health_edges() {
@@ -155,6 +182,65 @@ mod tests {
         assert_eq!(
             Vec::from(context.entries),
             [(recovered_at, Event::DeviceFaultCleared)]
+        );
+    }
+
+    #[test]
+    fn diagnostics_counts_require_consent_and_same_run_and_exclude_expired_edges() {
+        let start = Instant::now();
+        let time = |secs| start + Duration::from_secs(secs);
+        let mut context = RunContext::new(start);
+        context.observe_health(time(1), true, false);
+        context.observe_health(time(2), false, true);
+        context.observe_health(time(3), false, false);
+
+        assert_eq!(
+            context.consented_counts(time(4), false, "current", "current"),
+            None
+        );
+        assert_eq!(
+            context.consented_counts(time(4), true, "other", "current"),
+            None
+        );
+        assert_eq!(
+            context
+                .consented_counts(time(4), true, "current", "current")
+                .unwrap(),
+            RecentEventCounts {
+                daemon_started: 1,
+                device_fault_observed: 1,
+                device_fault_cleared: 1,
+                pending_save_failure_observed: 1,
+                pending_save_failure_cleared: 1,
+            }
+        );
+        // A request can arrive before the next ordinary pruning tick.
+        assert_eq!(
+            context
+                .consented_counts(time(2) + RETENTION, true, "current", "current")
+                .unwrap(),
+            RecentEventCounts {
+                pending_save_failure_cleared: 1,
+                ..RecentEventCounts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn diagnostics_counts_cannot_exceed_the_retained_capacity() {
+        let start = Instant::now();
+        let mut context = RunContext::new(start);
+        for i in 1..=300 {
+            context.observe_health(start + Duration::from_millis(i), i % 2 != 0, false);
+        }
+        let counts = context
+            .consented_counts(start + Duration::from_secs(1), true, "current", "current")
+            .unwrap();
+        assert!(counts.valid());
+        assert_eq!(counts.daemon_started, 0);
+        assert_eq!(
+            usize::from(counts.device_fault_observed + counts.device_fault_cleared),
+            MAX_EVENTS
         );
     }
 

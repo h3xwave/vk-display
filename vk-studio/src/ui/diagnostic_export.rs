@@ -1,11 +1,19 @@
-use super::{App, Paint, workspace};
+use super::{App, Job, Paint, workspace};
 use eframe::egui;
 use std::{
     fs::File,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
-use vk_core::{diagnostics::DiagnosticSnapshot, ipc::State};
+use vk_core::{
+    diagnostics::{DiagnosticSnapshot, context::RecentEventCounts},
+    ipc::{Endpoint, State},
+};
 
 pub(super) const OPEN: &str = "预览脱敏诊断";
 const TITLE: &str = "脱敏诊断预览";
@@ -13,6 +21,54 @@ const SAVE: &str = "保存 JSON";
 const SAVE_ZIP: &str = "保存诊断 ZIP";
 const CLOSE: &str = "关闭预览";
 const PATH_HINT: &str = "输入本机 .json 或 .zip 文件的完整路径";
+const INCLUDE_CONTEXT: &str = "在 ZIP 中加入最近运行事件概况";
+const CONTEXT_UNAVAILABLE: &str =
+    "无法确认后台与所选配置一致，或后台不支持事件概况。ZIP 仍可保存原快照。";
+
+pub(super) struct ContextRequest {
+    instance: String,
+    live: Arc<AtomicBool>,
+}
+
+pub(super) struct ContextReply {
+    live: Arc<AtomicBool>,
+    counts: Option<RecentEventCounts>,
+}
+
+impl ContextRequest {
+    pub(super) fn fetch(self, endpoint: &Endpoint) -> Option<ContextReply> {
+        if !self.live.load(Ordering::Acquire) {
+            return None;
+        }
+        let counts = endpoint
+            .diagnostic_context(self.instance.clone(), true)
+            .ok()
+            .flatten();
+        self.finish(counts)
+    }
+
+    pub(super) fn finish(self, counts: Option<RecentEventCounts>) -> Option<ContextReply> {
+        self.live.load(Ordering::Acquire).then_some(ContextReply {
+            live: self.live,
+            counts,
+        })
+    }
+}
+
+enum ContextSelection {
+    Off,
+    Waiting(Arc<AtomicBool>),
+    Ready(RecentEventCounts),
+    Unavailable,
+}
+
+impl ContextSelection {
+    fn cancel(&self) {
+        if let Self::Waiting(live) = self {
+            live.store(false, Ordering::Release);
+        }
+    }
+}
 
 enum Format {
     Json,
@@ -21,6 +77,8 @@ enum Format {
 
 pub(super) struct Preview {
     snapshot: DiagnosticSnapshot,
+    source_instance: Option<String>,
+    context: ContextSelection,
     json: String,
     destination: String,
     feedback: Option<Result<(), SaveError>>,
@@ -32,10 +90,63 @@ impl Preview {
         let json = snapshot.to_pretty_json().ok()?;
         Some(Self {
             snapshot,
+            source_instance: state.filter(|_| online).map(|s| s.instance.clone()),
+            context: ContextSelection::Off,
             json,
             destination: String::new(),
             feedback: None,
         })
+    }
+
+    fn select_context(
+        &mut self,
+        enabled: bool,
+        current_instance: Option<&str>,
+        tx: &mpsc::SyncSender<Job>,
+    ) {
+        self.context.cancel();
+        self.feedback = None;
+        if !enabled {
+            self.context = ContextSelection::Off;
+            return;
+        }
+        let Some(instance) = self
+            .source_instance
+            .as_ref()
+            .filter(|instance| Some(instance.as_str()) == current_instance)
+        else {
+            self.context = ContextSelection::Unavailable;
+            return;
+        };
+        let live = Arc::new(AtomicBool::new(true));
+        let request = ContextRequest {
+            instance: instance.clone(),
+            live: Arc::clone(&live),
+        };
+        self.context = if tx.try_send(Job::DiagnosticContext(request)).is_ok() {
+            ContextSelection::Waiting(live)
+        } else {
+            ContextSelection::Unavailable
+        };
+    }
+
+    pub(super) fn apply_context(&mut self, reply: ContextReply) {
+        if let ContextSelection::Waiting(current) = &self.context
+            && Arc::ptr_eq(current, &reply.live)
+            && current.load(Ordering::Acquire)
+        {
+            self.context = reply
+                .counts
+                .filter(|counts| counts.valid())
+                .map_or(ContextSelection::Unavailable, ContextSelection::Ready);
+        }
+    }
+
+    pub(super) fn context_offline(&mut self) {
+        if matches!(self.context, ContextSelection::Waiting(_)) {
+            self.context.cancel();
+            self.context = ContextSelection::Unavailable;
+        }
     }
 
     fn save(&self) -> Result<(), SaveError> {
@@ -48,15 +159,25 @@ impl Preview {
             .map_err(|_| SaveError::Incomplete)
     }
     fn save_zip(&self) -> Result<(), SaveError> {
-        self.snapshot
-            .save_zip(Path::new(self.destination.trim()))
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory => SaveError::LocalZip,
-                io::ErrorKind::AlreadyExists
-                | io::ErrorKind::NotFound
-                | io::ErrorKind::PermissionDenied => SaveError::open(error),
-                _ => SaveError::ZipUnavailable,
-            })
+        let path = Path::new(self.destination.trim());
+        let result = match self.context {
+            ContextSelection::Waiting(_) => return Err(SaveError::ContextPending),
+            ContextSelection::Ready(counts) => self.snapshot.save_zip_with_context(path, counts),
+            _ => self.snapshot.save_zip(path),
+        };
+        result.map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory => SaveError::LocalZip,
+            io::ErrorKind::AlreadyExists
+            | io::ErrorKind::NotFound
+            | io::ErrorKind::PermissionDenied => SaveError::open(error),
+            _ => SaveError::ZipUnavailable,
+        })
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.context.cancel();
     }
 }
 
@@ -65,6 +186,7 @@ enum SaveError {
     LocalJson,
     LocalZip,
     ZipUnavailable,
+    ContextPending,
     #[cfg(any(windows, test))]
     LinkedLocation,
     Exists,
@@ -89,6 +211,7 @@ impl SaveError {
             Self::LocalJson => "请输入本机 .json 文件的完整路径，不能使用网络位置。",
             Self::LocalZip => "请输入普通本机目录内 .zip 文件的完整路径，不能使用目录链接。",
             Self::ZipUnavailable => "未能保存诊断 ZIP。请换到可写的本机目录或另选文件名。",
+            Self::ContextPending => "正在获取事件概况；可以取消勾选后保存原快照。",
             #[cfg(any(windows, test))]
             Self::LinkedLocation => "保存位置经过目录链接，未保存。请选择实际的本机目录。",
             Self::Exists => "文件已存在，未覆盖。请换一个文件名。",
@@ -203,6 +326,11 @@ fn local_windows_drive(path: &Path) -> bool {
 
 impl App {
     pub(super) fn show_diagnostic_preview(&mut self, ctx: &egui::Context, paint: Paint) {
+        let current_instance = self
+            .state
+            .as_ref()
+            .filter(|_| self.online)
+            .map(|s| s.instance.as_str());
         let Some(preview) = self.diagnostic_preview.as_mut() else {
             return;
         };
@@ -215,8 +343,9 @@ impl App {
                 u.heading(TITLE);
                 u.small("不含日志、完整配置、IP 地址或设备序列号。");
                 u.small("输出策略是请求状态，不是实体屏回读。保存的是下面这份快照。");
+                let extra = if matches!(preview.context, ContextSelection::Off) { 22. } else { 52. };
                 egui::ScrollArea::both()
-                    .max_height((screen.height() - 220.).clamp(72., 350.))
+                    .max_height((screen.height() - 220. - extra).clamp(60., 350.))
                     .auto_shrink([false, false])
                     .show(u, |u| {
                         u.add(
@@ -225,6 +354,29 @@ impl App {
                                 .wrap_mode(egui::TextWrapMode::Extend),
                         );
                     });
+                let mut include = !matches!(preview.context, ContextSelection::Off);
+                if u.checkbox(&mut include, INCLUDE_CONTEXT).changed() {
+                    preview.select_context(include, current_instance, &self.tx);
+                }
+                match preview.context {
+                    ContextSelection::Off => {}
+                    ContextSelection::Waiting(_) => {
+                        u.small("正在获取事件概况；可取消勾选。");
+                    }
+                    ContextSelection::Unavailable => {
+                        u.small(CONTEXT_UNAVAILABLE);
+                    }
+                    ContextSelection::Ready(counts) => {
+                        u.small(format!(
+                            "最近 5 分钟内保留的事件：启动 {}；设备故障 {} / 解除 {}；保存失败 {} / 解除 {}。",
+                            counts.daemon_started,
+                            counts.device_fault_observed,
+                            counts.device_fault_cleared,
+                            counts.pending_save_failure_observed,
+                            counts.pending_save_failure_cleared,
+                        ));
+                    }
+                }
                 u.label("保存位置");
                 let destination = u.add(
                     egui::TextEdit::singleline(&mut preview.destination)
@@ -234,7 +386,7 @@ impl App {
                 if destination.changed() {
                     preview.feedback = None;
                 }
-                u.small("ZIP 只有上述 JSON 和内容清单，不含日志或转储。Windows 请选择本机固定盘。");
+                u.small("ZIP 不含原始日志或转储；单独保存的 JSON 不加入概况。Windows ZIP 请选择固定盘。");
                 u.small("应用不上传；已有文件不会被覆盖。");
                 if let Some(result) = &preview.feedback {
                     match result {
@@ -255,7 +407,9 @@ impl App {
                     }
                     for (label, format) in [(SAVE, Format::Json), (SAVE_ZIP, Format::Zip)] {
                         let button = u.add_enabled(
-                            !preview.destination.trim().is_empty(),
+                            !preview.destination.trim().is_empty()
+                                && !(matches!(format, Format::Zip)
+                                    && matches!(preview.context, ContextSelection::Waiting(_))),
                             egui::Button::new(label),
                         );
                         workspace::focus_ring(u, &button, paint, 7);

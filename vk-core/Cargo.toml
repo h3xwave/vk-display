@@ -17,6 +17,7 @@ interprocess = "2.2"
 getrandom = "0.3"
 memmap2 = "0.9"
 crc32fast = "1.5"
+siphasher = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

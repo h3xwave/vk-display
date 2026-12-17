@@ -1,14 +1,18 @@
+mod diagnostic_profile;
 mod shared;
 use crate::{
     config::{Config, MAX_CONFIG, random_id},
+    diagnostics::context::RecentEventCounts,
     monitor::Reading,
 };
+pub use diagnostic_profile::DiagnosticProfile;
 use interprocess::local_socket::{
     GenericNamespaced, Listener, ListenerNonblockingMode, ListenerOptions, Stream, prelude::*,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use shared::{FrameReader, FrameWriter};
 use std::{
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -132,6 +136,12 @@ pub enum Request {
         enable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<AutostartTarget>,
+    },
+    /// Dedicated, authenticated local opt-in; not a status/CLI request.
+    DiagnosticContext {
+        instance: String,
+        profile: DiagnosticProfile,
+        include_recent_events: bool,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,8 +561,16 @@ fn frame_timing_is_optional_and_keeps_independent_frame_numbers() {
     assert_eq!(decoded.frame_timing, reply.frame_timing);
 }
 
+// Separate wire reply so no event counts can enter State or an ordinary Response.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticContextReply {
+    event_counts: Option<RecentEventCounts>,
+}
+
 pub struct Endpoint {
     root: PathBuf,
+    profile_name: Option<OsString>,
     key: String,
 }
 impl Endpoint {
@@ -622,6 +640,7 @@ impl Endpoint {
         }
         Ok(Self {
             root: root.to_owned(),
+            profile_name: config.file_name().map(ToOwned::to_owned),
             key,
         })
     }
@@ -632,6 +651,35 @@ impl Endpoint {
         &self.root
     }
     pub fn send(&self, cmd: Request) -> io::Result<Response> {
+        self.transact(cmd)
+    }
+    /// Only call on an explicit local opt-in. No capability probe or status
+    /// poll calls this operation; legacy daemons may not recognize it.
+    pub fn diagnostic_context(
+        &self,
+        instance: String,
+        include_recent_events: bool,
+    ) -> io::Result<Option<RecentEventCounts>> {
+        if !include_recent_events {
+            return Ok(None);
+        }
+        let Some(profile) = self.diagnostic_profile(&instance) else {
+            return Ok(None);
+        };
+        let reply: DiagnosticContextReply = self.transact(Request::DiagnosticContext {
+            instance,
+            profile,
+            include_recent_events,
+        })?;
+        if reply.event_counts.is_some_and(|counts| !counts.valid()) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid event counts",
+            ));
+        }
+        Ok(reply.event_counts)
+    }
+    fn transact<T: DeserializeOwned>(&self, cmd: Request) -> io::Result<T> {
         let mut f = Stream::connect(self.name().to_ns_name::<GenericNamespaced>()?)?;
         f.set_nonblocking(true)?;
         let mut f = Deadline::new(&mut f, TIMEOUT);
@@ -657,6 +705,20 @@ impl Endpoint {
     }
     pub fn reply(&self, s: &mut Stream, r: &Response) -> io::Result<()> {
         write_packet(&mut Deadline::new(s, PACKET_TIMEOUT), r)
+    }
+
+    /// Reply only to the dedicated diagnostic request accepted by `request`.
+    pub fn reply_diagnostic_context(
+        &self,
+        s: &mut Stream,
+        event_counts: Option<RecentEventCounts>,
+    ) -> io::Result<()> {
+        write_packet(
+            &mut Deadline::new(s, PACKET_TIMEOUT),
+            &DiagnosticContextReply {
+                event_counts: event_counts.filter(|counts| counts.valid()),
+            },
+        )
     }
 }
 struct Deadline<'a> {
@@ -936,4 +998,45 @@ mod sensor_page_tests {
         assert!(SensorPage::from_rows(&[], 99).rows.is_empty());
         assert_eq!(SensorPage::from_rows(&rows, 35).offset, 32);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_dedicated_local_reply_has_event_counts() {
+    let ordinary = serde_json::to_value(Response::ok()).unwrap();
+    assert_eq!(
+        ordinary,
+        serde_json::json!({
+            "ok": true,
+            "error": null,
+            "state": null,
+            "frame_id": null
+        })
+    );
+    assert!(serde_json::from_value::<DiagnosticContextReply>(ordinary).is_err());
+    let reply = serde_json::to_value(DiagnosticContextReply {
+        event_counts: Some(RecentEventCounts::default()),
+    })
+    .unwrap();
+    assert_eq!(reply.as_object().unwrap().len(), 1);
+    assert_eq!(reply["event_counts"].as_object().unwrap().len(), 5);
+    assert!(serde_json::from_value::<Response>(reply).is_err());
+    let request = serde_json::to_value(Request::DiagnosticContext {
+        instance: "synthetic-current-run".into(),
+        profile: serde_json::from_str("[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]").unwrap(),
+        include_recent_events: true,
+    })
+    .unwrap();
+    assert_eq!(
+        request,
+        serde_json::json!({
+            "op": "diagnostic_context",
+            "instance": "synthetic-current-run",
+            "profile": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "include_recent_events": true
+        })
+    );
+    let mut legacy = request;
+    legacy.as_object_mut().unwrap().remove("profile");
+    assert!(serde_json::from_value::<Request>(legacy).is_err());
 }

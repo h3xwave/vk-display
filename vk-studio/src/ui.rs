@@ -63,6 +63,7 @@ use vk_core::{
 };
 use workspace::{Appearance, History, Paint, View, Visual, Zoom, active, dot, eyebrow};
 enum Job {
+    DiagnosticContext(diagnostic_export::ContextRequest),
     Request(Request),
     DraftUpdate(Request),
     Media { ticket: u64, request: Request },
@@ -71,6 +72,7 @@ enum Job {
     SwitchSoftwareMode(mode_selection::Plan),
 }
 enum Output {
+    DiagnosticContext(diagnostic_export::ContextReply),
     Status {
         requested: Instant,
         state: Box<State>,
@@ -496,7 +498,15 @@ impl App {
                     }
                 }
                 Output::Bad(e) => self.error = Some(e),
+                Output::DiagnosticContext(reply) => {
+                    if let Some(preview) = &mut self.diagnostic_preview {
+                        preview.apply_context(reply);
+                    }
+                }
                 Output::Offline => {
+                    if let Some(preview) = &mut self.diagnostic_preview {
+                        preview.context_offline();
+                    }
                     self.online = false;
                     self.touch_preview.observe_source(None);
                     self.frame_timing = None;
@@ -2490,6 +2500,12 @@ fn worker(
         let ep = match Endpoint::client(&path) {
             Ok(e) => e,
             Err(_) => {
+                if let Some(Job::DiagnosticContext(request)) = job {
+                    if let Some(reply) = request.finish(None) {
+                        notify(Output::DiagnosticContext(reply));
+                    }
+                    continue;
+                }
                 if draft_update {
                     notify(Output::DraftResult(Err("后台未连接，草稿未发送".into())));
                 }
@@ -2516,6 +2532,11 @@ fn worker(
             }
         };
         match job {
+            Some(Job::DiagnosticContext(request)) => {
+                if let Some(reply) = request.fetch(&ep) {
+                    notify(Output::DiagnosticContext(reply));
+                }
+            }
             Some(Job::Request(r) | Job::DraftUpdate(r)) => {
                 let save = matches!(r, Request::Save);
                 if matches!(

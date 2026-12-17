@@ -11,6 +11,7 @@ use crate::{
 use serde::Serialize;
 
 mod bundle;
+pub mod context;
 
 const PUBLIC_STUDIO_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION_MAJOR"),
@@ -56,6 +57,16 @@ impl DiagnosticSnapshot {
     /// parent is used as an output location.
     pub fn save_zip(&self, destination: &std::path::Path) -> std::io::Result<()> {
         bundle::save(self, destination)
+    }
+
+    /// Save the frozen snapshot with explicitly approved event counts. No
+    /// underlying events, timestamps or additional configuration are included.
+    pub fn save_zip_with_context(
+        &self,
+        destination: &std::path::Path,
+        counts: context::RecentEventCounts,
+    ) -> std::io::Result<()> {
+        bundle::save_with_context(self, destination, counts)
     }
 }
 

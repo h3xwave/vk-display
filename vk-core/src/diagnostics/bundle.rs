@@ -1,5 +1,5 @@
-//! A bounded, two-entry, uncompressed ZIP; no input files are opened.
-use super::DiagnosticSnapshot;
+//! A bounded, fixed-entry, uncompressed ZIP; no input files are opened.
+use super::{DiagnosticSnapshot, context::RecentEventCounts};
 use crate::private_output::publish_new;
 use std::{
     io::{self, Write},
@@ -8,6 +8,7 @@ use std::{
 
 const JSON: &[u8] = b"diagnostic.json";
 const CONTENTS: &[u8] = b"CONTENTS.txt";
+const EVENT_COUNTS: &[u8] = b"event_counts.json";
 const MANIFEST: &[u8] = "VK Display redacted diagnostics (bundle format 1)\n\
 \n\
 diagnostic.json is the Studio preview: schema and Studio version, daemon\n\
@@ -18,13 +19,38 @@ CONTENTS.txt is this fixed list. There are no original logs, crash dumps,\n\
 private configuration, file paths, host/user names, serials or media details.\n\
 The application saves this bundle locally; there is no upload.\n"
     .as_bytes();
+const EVENT_MANIFEST: &[u8] =
+    "\nOptional event_counts.json contains only fixed category counts from the\n\
+latest at most 64 observed events in the last five minutes of this daemon\n\
+run. They are not timestamps, a complete log, or previous-run history.\n"
+        .as_bytes();
+const MAX_EVENT_COUNTS_BYTES: usize = 512;
 const MAX_JSON_BYTES: usize = 8 * 1024;
 const MAX_BUNDLE_BYTES: usize = 16 * 1024;
 
 pub(super) fn save(snapshot: &DiagnosticSnapshot, destination: &Path) -> io::Result<()> {
+    save_bundle(snapshot, destination, None)
+}
+
+pub(super) fn save_with_context(
+    snapshot: &DiagnosticSnapshot,
+    destination: &Path,
+    counts: RecentEventCounts,
+) -> io::Result<()> {
+    save_bundle(snapshot, destination, Some(counts))
+}
+
+fn save_bundle(
+    snapshot: &DiagnosticSnapshot,
+    destination: &Path,
+    counts: Option<RecentEventCounts>,
+) -> io::Result<()> {
     validate_path(destination)?;
     let json = snapshot.to_pretty_json().map_err(io::Error::other)?;
-    let bytes = encode(json.as_bytes())?;
+    let bytes = match counts {
+        Some(counts) => encode_with_counts(json.as_bytes(), counts)?,
+        None => encode(json.as_bytes())?,
+    };
     publish_new(destination, |file| file.write_all(&bytes))
 }
 
@@ -63,6 +89,28 @@ fn validate_path(path: &Path) -> io::Result<()> {
 }
 
 fn encode(json: &[u8]) -> io::Result<Vec<u8>> {
+    encode_entries(json, &[(JSON, json), (CONTENTS, MANIFEST)])
+}
+
+fn encode_with_counts(json: &[u8], counts: RecentEventCounts) -> io::Result<Vec<u8>> {
+    let event_json = counts.to_pretty_json()?;
+    if event_json.len() > MAX_EVENT_COUNTS_BYTES {
+        return Err(io::Error::other(
+            "diagnostic event counts exceed their byte limit",
+        ));
+    }
+    let manifest = [MANIFEST, EVENT_MANIFEST].concat();
+    encode_entries(
+        json,
+        &[
+            (JSON, json),
+            (CONTENTS, &manifest),
+            (EVENT_COUNTS, event_json.as_bytes()),
+        ],
+    )
+}
+
+fn encode_entries(json: &[u8], entries: &[(&[u8], &[u8])]) -> io::Result<Vec<u8>> {
     const LOCAL_HEADER_BYTES: usize = 30;
     const CENTRAL_HEADER_BYTES: usize = 46;
     const EOCD_BYTES: usize = 22;
@@ -71,7 +119,6 @@ fn encode(json: &[u8]) -> io::Result<Vec<u8>> {
             "diagnostic ZIP JSON exceeds its byte limit",
         ));
     }
-    let entries = [(JSON, json), (CONTENTS, MANIFEST)];
     let size = EOCD_BYTES
         + entries
             .iter()
@@ -87,7 +134,7 @@ fn encode(json: &[u8]) -> io::Result<Vec<u8>> {
     // user metadata, or file times. The DOS date is always 1980-01-01.
     let mut output = Vec::with_capacity(size);
     let mut central = Vec::new();
-    for (name, bytes) in entries {
+    for &(name, bytes) in entries {
         let offset = output.len() as u32;
         let length = bytes.len() as u32;
         let name_length = name.len() as u16;
@@ -177,6 +224,48 @@ mod tests {
         let largest = encode(&vec![b'x'; MAX_JSON_BYTES]).unwrap();
         assert!(largest.len() <= MAX_BUNDLE_BYTES);
         assert!(encode(&vec![b'x'; MAX_JSON_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn optional_event_counts_add_exactly_one_fixed_entry() {
+        let json = DiagnosticSnapshot::capture(false, None)
+            .to_pretty_json()
+            .unwrap();
+        let counts = RecentEventCounts {
+            daemon_started: 1,
+            device_fault_observed: 2,
+            ..RecentEventCounts::default()
+        };
+        let expected = counts.to_pretty_json().unwrap();
+        let bytes = encode_with_counts(json.as_bytes(), counts).unwrap();
+        let mut pos = 0;
+        for (name, content) in [
+            (JSON, json.as_bytes()),
+            (CONTENTS, [MANIFEST, EVENT_MANIFEST].concat().as_slice()),
+            (EVENT_COUNTS, expected.as_bytes()),
+        ] {
+            assert_eq!(&bytes[pos..pos + 4], b"PK\x03\x04");
+            let size = u32::from_le_bytes(bytes[pos + 18..pos + 22].try_into().unwrap()) as usize;
+            let name_start = pos + 30;
+            let data_start = name_start + name.len();
+            assert_eq!(&bytes[name_start..data_start], name);
+            assert_eq!(&bytes[data_start..data_start + size], content);
+            pos = data_start + size;
+        }
+        assert_eq!(&bytes[pos..pos + 4], b"PK\x01\x02");
+        assert_eq!(bytes[bytes.len() - 12], 3);
+        assert!(
+            !encode(json.as_bytes())
+                .unwrap()
+                .windows(EVENT_COUNTS.len())
+                .any(|x| x == EVENT_COUNTS)
+        );
+
+        let invalid = RecentEventCounts {
+            device_fault_observed: u8::MAX,
+            ..counts
+        };
+        assert!(encode_with_counts(json.as_bytes(), invalid).is_err());
     }
 
     #[test]

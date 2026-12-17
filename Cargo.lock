@@ -2902,6 +2902,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "siphasher",
  "tiny-skia 0.11.4",
  "toml",
  "unicode-segmentation",
