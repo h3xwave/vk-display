@@ -191,6 +191,111 @@ fn only_marked_primary_png_roundtrips_on_clean_profile_not_spare_or_rule() {
 }
 
 #[test]
+fn only_selected_gif_main_roundtrips_without_source_and_plays_at_original_speed() {
+    use crate::{config::FanRole, image_card::GifSpeedBands};
+    use std::{borrow::Cow, time::Duration};
+
+    let (parent, source, clean) = profile_pair();
+    let filename = "sender-private-animation.GiF";
+    let mut encoder = gif::Encoder::new(
+        Vec::new(),
+        2,
+        1,
+        &[MAIN[0], MAIN[1], MAIN[2], SECOND[0], SECOND[1], SECOND[2]],
+    )
+    .unwrap();
+    encoder.set_repeat(gif::Repeat::Finite(1)).unwrap();
+    encoder
+        .write_raw_extension(
+            gif::AnyExtension(gif::Extension::Comment as u8),
+            &[b"fixture-graphic-creator"],
+        )
+        .unwrap();
+    for (delay, colors) in [(7, [0, 0]), (11, [1, 1])] {
+        encoder
+            .write_frame(&gif::Frame {
+                width: 2,
+                height: 1,
+                delay,
+                buffer: Cow::Borrowed(&colors),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    fs::write(source.join(filename), encoder.into_inner().unwrap()).unwrap();
+    let mut cfg = template(vec![
+        picture(filename, 50),
+        picture("unselected-original.gif", 330),
+    ]);
+    let image = cfg.cards[0].image.as_mut().unwrap();
+    image.gif_speed_role = Some(FanRole::Cpu);
+    image.gif_speed_bands = Some(GifSpeedBands {
+        low_percent: 40,
+        high_percent: 350,
+    });
+    let profile = source.join("studio.toml");
+    cfg.save(&profile).unwrap();
+    let unchanged = fs::read(&profile).unwrap();
+    let preset = Preset::capture("Portable GIF".into(), &cfg);
+
+    let plain = parent.join("ordinary-v1.vktheme");
+    let unselected = parent.join("unselected-v1.vktheme");
+    export(&plain, &source, preset.clone()).unwrap();
+    export_with_components(&unselected, &source, preset.clone(), &[]).unwrap();
+    let plain = fs::read(plain).unwrap();
+    assert_eq!(&plain[..8], b"VKTHEME1");
+    assert_eq!(fs::read(unselected).unwrap(), plain);
+
+    let package = parent.join("selected.vktheme");
+    export_with_components(&package, &source, preset.clone(), &[0]).unwrap();
+    let encoded = fs::read(&package).unwrap();
+    assert_eq!(&encoded[..8], b"VKTHEME2");
+    expected_private(
+        &encoded,
+        &[
+            filename,
+            "unselected-original.gif",
+            "fixture-graphic-creator",
+            "sender-directory",
+            "gif_speed_role",
+            "gif_speed_bands",
+        ],
+    );
+    assert_eq!(fs::read(&profile).unwrap(), unchanged);
+    fs::remove_dir_all(source).unwrap();
+
+    let (layout, pending) = import(&package).unwrap().prepare(&clean).unwrap();
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    let restored = layout.cards[0].image.as_ref().unwrap();
+    assert!(restored.path.starts_with("vk-theme-art-") && restored.path.ends_with(".gif"));
+    assert!(restored.gif_speed_role.is_none() && restored.gif_speed_bands.is_none());
+    assert!(layout.cards[1].image.as_ref().unwrap().path.is_empty());
+    pending.unwrap().save().unwrap().keep();
+    assert_eq!(fs::read_dir(&clean).unwrap().count(), 1);
+
+    let mut receiver = Config::default();
+    layout.apply(&mut receiver);
+    let mut renderer = Renderer::new();
+    let reading = Reading::default();
+    for (ms, expected, next) in [
+        (0, MAIN, Some(70)),
+        (69, MAIN, Some(70)),
+        (70, SECOND, Some(180)),
+        (180, MAIN, Some(250)),
+        (250, SECOND, None),
+    ] {
+        renderer.set_image_time(Duration::from_millis(ms), true);
+        let pixels = renderer
+            .render_live(&receiver, &reading, &clean, 0, 0, None)
+            .as_chunks::<4>()
+            .0;
+        assert_eq!(pixels[110 * WIDTH + 130], expected, "at {ms} ms");
+        assert_eq!(renderer.next_image_frame(), next.map(Duration::from_millis));
+    }
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn picture_tint_and_clip_are_portable_in_json_v1_and_v2_without_local_source_name() {
     let (parent, source, clean) = profile_pair();
     let filename = "local-original-tint-test.png";
@@ -308,7 +413,9 @@ fn invalid_selected_file_and_incomplete_package_do_not_create_a_partial_output()
     };
     let path = parent.join("invalid.vktheme");
     assert!(export_with_components(&path, &source, make("damaged.png"), &[0, 1]).is_err());
-    assert!(export_with_components(&path, &source, make("not-a-static.gif"), &[1]).is_err());
+    fs::write(source.join("incomplete.gif"), b"GIF89a").unwrap();
+    assert!(export_with_components(&path, &source, make("incomplete.gif"), &[1]).is_err());
+    assert!(!path.exists());
     let animation = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x08acTL\x00\x00\x00\x02\x00\x00\x00\x00\xf3\x8d\x93p\x00\x00\x00\x1afcTL\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05\x00\x00Q#w\xed\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x1afcTL\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05\x00\x00\xcaP\x9d9\x00\x00\x00\x10fdAT\x00\x00\x00\x02x\x9cc`\xf8\xcf\x00\x00\x02\x02\x01\x00\x1b?\xae`\x00\x00\x00\x00IEND\xaeB`\x82";
     fs::write(source.join("animated.png"), animation).unwrap();
     let error = export_with_components(&path, &source, make("animated.png"), &[1]).unwrap_err();

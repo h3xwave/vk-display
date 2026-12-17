@@ -2,7 +2,7 @@
 use super::GifSpeedBands;
 use gif::{ColorOutput, DecodeOptions, DisposalMethod, MemoryLimit, Repeat};
 use image::RgbaImage;
-use std::{io, num::NonZeroU64, time::Duration};
+use std::{borrow::Cow, io, num::NonZeroU64, time::Duration};
 
 pub(super) const FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_EDGE: u32 = 1024;
@@ -50,14 +50,20 @@ impl Rate {
     }
 }
 
-pub(super) fn decode(reader: impl io::Read) -> io::Result<Animation> {
+fn decode_options(color: ColorOutput) -> DecodeOptions {
     let mut options = DecodeOptions::new();
-    options.set_color_output(ColorOutput::RGBA);
+    options.set_color_output(color);
     options.check_frame_consistency(true);
     options.set_memory_limit(MemoryLimit::Bytes(
         NonZeroU64::new(u64::from(MAX_EDGE) * u64::from(MAX_EDGE) * 4).unwrap(),
     ));
-    let mut decoder = options.read_info(reader).map_err(io::Error::other)?;
+    options
+}
+
+pub(super) fn decode(reader: impl io::Read) -> io::Result<Animation> {
+    let mut decoder = decode_options(ColorOutput::RGBA)
+        .read_info(reader)
+        .map_err(io::Error::other)?;
     let (w, h) = (u32::from(decoder.width()), u32::from(decoder.height()));
     if !(1..=MAX_EDGE).contains(&w) || !(1..=MAX_EDGE).contains(&h) {
         return Err(io::Error::other("GIF 长宽必须为 1–1024 像素"));
@@ -122,6 +128,105 @@ pub(super) fn decode(reader: impl io::Read) -> io::Result<Animation> {
         next: None,
         rate: Rate::ORIGINAL,
     })
+}
+
+/// Rebuild portable art from the indexed image rectangles and playback
+/// controls, not the input byte stream. Do not carry comments, application
+/// metadata, source names, unused palette colors, or trailing data.
+pub(super) fn portable(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if bytes.len() > FILE_BYTES as usize {
+        return Err(io::Error::other("主题 GIF 不得超过 8 MiB"));
+    }
+    // Use the same decoded frame and pixel budgets and playback semantics as
+    // a regular picture card. This also discovers the final effective loop
+    // count before we begin writing the new stream.
+    let input = decode(bytes)?;
+    let mut indexed = decode_options(ColorOutput::Indexed)
+        .read_info(bytes)
+        .map_err(io::Error::other)?;
+    let global = indexed.global_palette().unwrap_or_default().to_vec();
+    let mut encoder =
+        gif::Encoder::new(GifOutput::default(), indexed.width(), indexed.height(), &[])
+            .map_err(io::Error::other)?;
+    encoder.set_repeat(input.repeat).map_err(io::Error::other)?;
+    while let Some(frame) = indexed.read_next_frame().map_err(io::Error::other)? {
+        let frame = portable_frame(frame, &global)?;
+        encoder.write_frame(&frame).map_err(io::Error::other)?;
+    }
+    let output = encoder.into_inner().map_err(io::Error::other)?.0;
+    let encoded = decode(output.as_slice())?;
+    if input.repeat != encoded.repeat
+        || input.frames.len() != encoded.frames.len()
+        || !input
+            .frames
+            .iter()
+            .zip(&encoded.frames)
+            .all(|(a, b)| a.delay == b.delay && a.pixels == b.pixels)
+    {
+        return Err(io::Error::other("规范化后的 GIF 无法保留原播放效果"));
+    }
+    Ok(output)
+}
+
+fn portable_frame(frame: &gif::Frame<'_>, global: &[u8]) -> io::Result<gif::Frame<'static>> {
+    let colors = frame.palette.as_deref().unwrap_or(global);
+    let mut remap = [None; 256];
+    let mut palette = Vec::new();
+    let transparent = frame.transparent.map(|index| {
+        remap[usize::from(index)] = Some(0);
+        palette.extend([0; 3]);
+        0
+    });
+    let mut pixels = Vec::with_capacity(frame.buffer.len());
+    for &index in frame.buffer.iter() {
+        let mapped = &mut remap[usize::from(index)];
+        let normalized = match *mapped {
+            Some(mapped) => mapped,
+            None => {
+                let offset = usize::from(index) * 3;
+                let rgb = colors
+                    .get(offset..offset + 3)
+                    .ok_or_else(|| io::Error::other("GIF 帧引用了缺失的颜色"))?;
+                // There can be at most 256 distinct source indices.
+                let next = (palette.len() / 3) as u8;
+                palette.extend_from_slice(rgb);
+                *mapped = Some(next);
+                next
+            }
+        };
+        pixels.push(normalized);
+    }
+    Ok(gif::Frame {
+        delay: frame.delay,
+        dispose: frame.dispose,
+        transparent,
+        needs_user_input: false, // e.g. no interactive pause in a theme
+        top: frame.top,
+        left: frame.left,
+        width: frame.width,
+        height: frame.height,
+        // The indexed reader returns the pixels in display order.
+        interlaced: false,
+        palette: Some(palette),
+        buffer: Cow::Owned(pixels),
+    })
+}
+
+#[derive(Default)]
+struct GifOutput(Vec<u8>);
+
+impl io::Write for GifOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.len() + bytes.len() > FILE_BYTES as usize {
+            return Err(io::Error::other("规范化后的主题 GIF 不得超过 8 MiB"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Animation {
@@ -293,6 +398,125 @@ mod tests {
             .map(|f| f.delay.as_millis())
             .collect();
         assert_eq!(delays, [300, 550, 20, 240]);
+    }
+
+    #[test]
+    fn portable_gif_preserves_disposal_delays_and_repeat_across_rectangle_repacking() {
+        use DisposalMethod::{Background, Keep, Previous};
+        for repeat in [None, Some(Repeat::Finite(2)), Some(Repeat::Infinite)] {
+            let bytes = gif_bytes(
+                3,
+                1,
+                repeat,
+                vec![
+                    patch(0, &[1, 1, 0], 1, Keep),
+                    patch(1, &[2, 0], 55, Previous),
+                    patch(0, &[3], 0, Background),
+                    patch(2, &[2], 24, Keep),
+                ],
+            );
+            let output = portable(&bytes).unwrap();
+            let animation = decode(output.as_slice()).unwrap();
+            let pixels: Vec<_> = animation
+                .frames
+                .iter()
+                .map(|f| f.pixels.pixels().map(|p| p.0).collect::<Vec<_>>())
+                .collect();
+            assert_eq!(
+                pixels,
+                [
+                    [RED, RED, CLEAR],
+                    [RED, BLUE, CLEAR],
+                    [GREEN, RED, CLEAR],
+                    [CLEAR, RED, BLUE]
+                ]
+            );
+            assert_eq!(animation.repeat, repeat.unwrap_or(Repeat::Finite(0)));
+            let delays: Vec<_> = animation
+                .frames
+                .iter()
+                .map(|f| f.delay.as_millis())
+                .collect();
+            assert_eq!(delays, [20, 550, 20, 240]);
+            assert_eq!(portable(&output).unwrap(), output, "stable on import");
+        }
+    }
+
+    #[test]
+    fn portable_gif_deinterlaces_local_palette_and_omits_non_playback_data() {
+        let mut palette = PALETTE.to_vec();
+        palette.extend_from_slice(b"fixture-unused-palette");
+        // Complete the palette and keep unused entries distinct from the
+        // four colors in the ordinary tiny drawing.
+        palette.resize(palette.len().next_multiple_of(3), 0);
+        let mut encoder = Encoder::new(Vec::new(), 1, 6, &[]).unwrap();
+        encoder
+            .write_raw_extension(
+                gif::AnyExtension(gif::Extension::Comment as u8),
+                &[b"fixture-comment-not-shared"],
+            )
+            .unwrap();
+        encoder
+            .write_raw_extension(
+                gif::AnyExtension(gif::Extension::Application as u8),
+                &[b"FIXTUREAPP1", b"fixture-application-data"],
+            )
+            .unwrap();
+        encoder
+            .write_frame(&GifFrame {
+                width: 1,
+                height: 6,
+                interlaced: true,
+                palette: Some(palette),
+                transparent: Some(0),
+                // Interlaced row order: 0, 4, 2, 1, 3, 5.
+                buffer: Cow::Borrowed(&[1, 2, 3, 0, 1, 2]),
+                ..Default::default()
+            })
+            .unwrap();
+        let source = encoder.into_inner().unwrap();
+        let output = portable(&source).unwrap();
+        for marker in [
+            "fixture-unused-palette",
+            "fixture-comment-not-shared",
+            "fixture-application-data",
+            "FIXTUREAPP1",
+        ] {
+            assert!(source.windows(marker.len()).any(|p| p == marker.as_bytes()));
+            assert!(!output.windows(marker.len()).any(|p| p == marker.as_bytes()));
+        }
+        let rows: Vec<_> = decode(output.as_slice())
+            .unwrap()
+            .first()
+            .pixels()
+            .map(|pixel| pixel.0)
+            .collect();
+        assert_eq!(rows, [RED, CLEAR, GREEN, RED, BLUE, BLUE]);
+    }
+
+    #[test]
+    fn portable_gif_shares_ordinary_frame_and_decoded_pixel_limits() {
+        let too_many = gif_bytes(
+            1,
+            1,
+            None,
+            vec![patch(0, &[1], 2, DisposalMethod::Keep); MAX_FRAMES + 1],
+        );
+        assert!(portable(&too_many).unwrap_err().to_string().contains("128"));
+        // Three tiny rectangles on a large canvas exceed the 8 MiB total
+        // composited frame budget, despite the small source file.
+        let too_many_pixels = gif_bytes(
+            1024,
+            1024,
+            None,
+            vec![patch(0, &[1], 2, DisposalMethod::Keep); 3],
+        );
+        assert!(
+            portable(&too_many_pixels)
+                .unwrap_err()
+                .to_string()
+                .contains("8 MiB")
+        );
     }
 
     #[test]

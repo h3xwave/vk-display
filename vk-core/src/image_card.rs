@@ -116,7 +116,8 @@ impl ImageCard {
 
     pub fn can_pack_main_image(&self) -> bool {
         let format = local_format(&self.path);
-        format == Some(Format::Png) || cfg!(windows) && format == Some(Format::Svg)
+        matches!(format, Some(Format::Png | Format::Gif))
+            || cfg!(windows) && format == Some(Format::Svg)
     }
 
     pub fn supports_gif_speed(&self) -> bool {
@@ -337,6 +338,12 @@ fn decode_card_png(source: impl io::BufRead + io::Seek) -> io::Result<image::Dyn
     let mut reader = ImageReader::with_format(source, ImageFormat::Png);
     reader.limits(card_png_limits());
     reader.decode().map_err(io::Error::other)
+}
+
+pub(crate) const PORTABLE_GIF_FILE_BYTES: usize = gif_animation::FILE_BYTES as usize;
+
+pub(crate) fn portable_gif(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    gif_animation::portable(bytes)
 }
 
 pub(crate) fn portable_png(bytes: &[u8]) -> io::Result<image::DynamicImage> {

@@ -3,7 +3,7 @@
 use super::{MAX_IMAGE, encode_png, invalid};
 use crate::{
     config::{Metric, Preset},
-    image_card::portable_png,
+    image_card::{PORTABLE_GIF_FILE_BYTES, portable_gif, portable_png},
 };
 use std::{
     fs::File,
@@ -21,6 +21,7 @@ const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 enum Kind {
     Png = 1,
     Svg = 2,
+    Gif = 3,
 }
 
 impl Kind {
@@ -30,6 +31,8 @@ impl Kind {
             Some(Self::Png)
         } else if ext.eq_ignore_ascii_case("svg") {
             Some(Self::Svg)
+        } else if ext.eq_ignore_ascii_case("gif") {
+            Some(Self::Gif)
         } else {
             None
         }
@@ -39,6 +42,7 @@ impl Kind {
         match self {
             Self::Png => MAX_PNG,
             Self::Svg => MAX_SVG,
+            Self::Gif => PORTABLE_GIF_FILE_BYTES,
         }
     }
 
@@ -53,6 +57,7 @@ impl Kind {
             Self::Svg => crate::image_card::portable_svg(bytes),
             #[cfg(not(windows))]
             Self::Svg => Err(invalid("带静态 SVG 素材的主题包需要 Windows")),
+            Self::Gif => portable_gif(bytes),
         }
     }
 }
@@ -68,6 +73,7 @@ impl Artwork {
         match self.kind {
             Kind::Png => "png",
             Kind::Svg => "svg",
+            Kind::Gif => "gif",
         }
     }
 }
@@ -86,7 +92,7 @@ pub(super) fn strip_hardware(theme: &mut Preset) {
 
 pub(super) fn collect(root: &Path, theme: &Preset, selected: &[usize]) -> io::Result<Vec<Artwork>> {
     if !(1..=MAX_CARDS).contains(&selected.len()) {
-        return Err(invalid("请选择 1 至 9 个静态图片组件"));
+        return Err(invalid("请选择 1 至 9 个图片组件"));
     }
     let mut files = Vec::with_capacity(selected.len());
     let mut seen = [false; MAX_CARDS];
@@ -101,13 +107,15 @@ pub(super) fn collect(root: &Path, theme: &Preset, selected: &[usize]) -> io::Re
             .filter(|card| card.metric == Metric::Image)
             .and_then(|card| card.image.as_ref())
             .filter(|image| image.can_pack_main_image())
-            .ok_or_else(|| invalid("所选组件不是可打包的本地静态 PNG 或 SVG"))?;
+            .ok_or_else(|| invalid("所选组件不是可打包的本地 PNG、静态 SVG 或 GIF 主图"))?;
         let kind = Kind::from_name(&source.path).expect("source checked above");
         let file = ordinary_file(&root.join(&source.path))?;
         let mut raw = Vec::new();
         file.take((kind.max() + 1) as u64).read_to_end(&mut raw)?;
         if raw.len() > kind.max() {
-            return Err(invalid("所选素材超过单文件上限：PNG 4 MiB，SVG 512 KiB"));
+            return Err(invalid(
+                "所选素材超过单文件上限：PNG 4 MiB、SVG 512 KiB、GIF 8 MiB",
+            ));
         }
         let bytes = kind.canonical(&raw)?;
         total += bytes.len();
@@ -250,7 +258,8 @@ pub(super) fn read(mut file: File, theme: &Preset) -> io::Result<(Vec<u8>, Vec<A
         let kind = match head[1] {
             1 => Kind::Png,
             2 => Kind::Svg,
-            _ => return Err(invalid("该主题包只支持 PNG 和静态 SVG 素材")),
+            3 => Kind::Gif,
+            _ => return Err(invalid("该主题包只支持 PNG、静态 SVG 和 GIF 素材")),
         };
         let raw = read_part(&mut file, kind.max().min(remaining))?;
         remaining -= raw.len();

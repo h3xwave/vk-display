@@ -544,14 +544,14 @@ impl App {
                     chosen.retain(|item| candidates.contains(item));
                     if !candidates.is_empty() {
                         u.small(
-                            "勾选会携带主图素材，不是着色或圆角裁切后的截图。未勾选时仍为 V1，只有壁纸，没有组件素材。",
+                            "可勾选 PNG、静态 SVG 或 GIF 主图。GIF 保留动画，不带本机风扇设置；带 GIF 的包需相应新版导入。未勾选时仍为 V1，不带组件素材。",
                         );
                         egui::ScrollArea::vertical().max_height(125.).show(u, |u| {
                             for item in candidates {
                                 let filename = std::path::Path::new(&item.1)
                                     .file_name()
                                     .and_then(|name| name.to_str())
-                                    .unwrap_or("静态图片");
+                                    .unwrap_or("图片");
                                 let mut enabled = chosen.contains(&item);
                                 if u.checkbox(
                                     &mut enabled,

@@ -562,6 +562,64 @@ mod tests {
     }
 
     #[test]
+    fn theme_file_menu_requires_an_explicit_gif_asset_selection() {
+        use vk_core::image_card::ImageCard;
+        let (mut app, ctx, _) = studio();
+        let root = app.path.parent().unwrap().to_owned();
+        std::fs::create_dir(&root).unwrap();
+        // Ordinary one-pixel GIF; the core end-to-end test covers animation.
+        std::fs::write(
+            root.join("star.gif"),
+            [
+                71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 255, 255, 255, 0, 0, 0, 44, 0, 0, 0,
+                0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59,
+            ],
+        )
+        .unwrap();
+        let mut initial = state("choose-gif", 12);
+        initial.config.cards = vec![Card {
+            image: Some(ImageCard {
+                path: "star.gif".into(),
+                ..Default::default()
+            }),
+            ..Card::metric(Metric::Image)
+        }];
+        app.apply_status(initial);
+        let before = app.draft.clone();
+        let wait_saved = |app: &mut App| {
+            let start = Instant::now();
+            while app.theme_io.busy() {
+                draw(app, &ctx, DESKTOP, vec![]);
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(3));
+            }
+            assert_eq!(app.theme_notice.as_deref(), Some("主题已导出。"));
+        };
+        let ordinary = root.join("unchecked.vktheme");
+        app.theme_path = ordinary.to_str().unwrap().into();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        assert!(app.theme_io.selected_images.is_empty());
+        click(&mut app, &ctx, DESKTOP, "导出当前主题");
+        wait_saved(&mut app);
+        assert_eq!(&std::fs::read(ordinary).unwrap()[..8], b"VKTHEME1");
+
+        let with_gif = root.join("checked.vktheme");
+        app.theme_path = with_gif.to_str().unwrap().into();
+        click(&mut app, &ctx, DESKTOP, "主题文件…");
+        click(&mut app, &ctx, DESKTOP, "打包组件 01 · star.gif");
+        assert_eq!(
+            app.theme_io.selected_images,
+            vec![(0, "star.gif".to_owned())]
+        );
+        click(&mut app, &ctx, DESKTOP, "导出当前主题");
+        wait_saved(&mut app);
+        assert_eq!(&std::fs::read(with_gif).unwrap()[..8], b"VKTHEME2");
+        assert!(app.theme_io.selected_images.is_empty());
+        assert_eq!(app.draft, before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn theme_file_menu_packs_background_and_imports_it_next_to_receiver_config() {
         let (mut app, ctx, _) = studio();
         let root = app.path.parent().unwrap().to_owned();
