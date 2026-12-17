@@ -3040,6 +3040,7 @@ mod tests {
             cpu: None,
             effective_fps: 0.,
             new_frame_fps: None,
+            usb_host_submit_fps: None,
             sample_age_ms: None,
             sample_stale: false,
             hwinfo_issue: None,

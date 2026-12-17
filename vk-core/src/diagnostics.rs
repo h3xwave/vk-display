@@ -248,6 +248,22 @@ mod tests {
     };
     use serde_json::{Value, json};
 
+    #[test]
+    fn usb_host_rate_from_older_state_is_absent_and_measured_zero_is_not() {
+        let mut value = serde_json::to_value(state()).unwrap();
+        assert!(value.get("usb_host_submit_fps").is_none());
+        let older: State = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(older.usb_host_submit_fps, None);
+        assert_eq!(older.effective_fps, 29.987);
+        value["usb_host_submit_fps"] = serde_json::json!(0.);
+        let measured: State = serde_json::from_value(value).unwrap();
+        assert_eq!(measured.usb_host_submit_fps, Some(0.));
+        assert_eq!(
+            serde_json::to_value(measured).unwrap()["usb_host_submit_fps"],
+            0.
+        );
+    }
+
     fn state() -> State {
         State {
             daemon_version: Some(PUBLIC_STUDIO_VERSION.into()),
@@ -284,6 +300,7 @@ mod tests {
             cpu: None,
             effective_fps: 29.987,
             new_frame_fps: Some(0.0),
+            usb_host_submit_fps: None,
             sample_age_ms: Some(18),
             sample_stale: false,
             hwinfo_issue: None,

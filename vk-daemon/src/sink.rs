@@ -1,5 +1,6 @@
 #[cfg(any(windows, test))]
 pub(crate) mod usb_gate;
+pub(crate) mod usb_submissions;
 use std::{
     io,
     sync::{Arc, Mutex, mpsc},
@@ -18,6 +19,7 @@ pub struct Health {
     pub desc: String,
     pub doctor: Doctor,
     pub count: u64,
+    pub(crate) usb_submissions: usb_submissions::UsbSubmissions,
     pub last_encode: Option<FrameStageTime>,
     pub fault: Option<&'static str>,
     pub cooldown_until: Option<Instant>,
@@ -35,6 +37,7 @@ impl Default for Health {
                 ..Doctor::default()
             },
             count: 0,
+            usb_submissions: Default::default(),
             last_encode: None,
             fault: None,
             cooldown_until: None,
@@ -192,6 +195,18 @@ impl Reqs {
         Ok((wire, elapsed_us))
     }
 
+    pub(crate) fn ordinary_usb_generation(
+        &self,
+        frame_generation: Option<u64>,
+        transfer_completed: bool,
+    ) -> Option<u64> {
+        if !transfer_completed || self.pause || self.blackout() {
+            None
+        } else {
+            frame_generation
+        }
+    }
+
     pub fn should_send(&self, has_frame: bool, dirty: bool, resend_due: bool) -> bool {
         if self.automatic_blank {
             dirty
@@ -238,8 +253,10 @@ impl Keepalive {
 
 pub struct Mail {
     pub requests: Reqs,
-    /// The newest pending frame number and its pixels coalesce together.
-    pub next: Option<(u64, Vec<u8>)>,
+    /// Last opened USB generation, stamped when a fresh frame enters the mailbox.
+    pub usb_generation: Option<u64>,
+    /// Frame number, pixels, and optionally the originating normal USB generation.
+    pub next: Option<(u64, Vec<u8>, Option<u64>)>,
     pub spare: Vec<u8>,
 }
 pub struct Sink {
@@ -276,6 +293,7 @@ impl Sink {
         let mail = Arc::new(Mutex::new(Mail {
             requests: Reqs::default(),
             next: None,
+            usb_generation: None,
             spare: vec![0; RGBA_BYTES],
         }));
         #[cfg(windows)]
@@ -313,6 +331,7 @@ impl Sink {
             && let Err(mpsc::TrySendError::Disconnected(())) = s.try_send(())
         {
             let mut h = self.health.lock().unwrap();
+            h.usb_submissions.disconnect();
             h.fault = Some("worker_stopped");
             h.cooldown_until = None;
             h.desc = "设备线程已停止，请重启后台".into();
@@ -332,17 +351,22 @@ impl Sink {
         })
     }
 
-    pub fn latest(&self, number: u64, rgba: &[u8], blackout: bool) {
+    pub fn latest(&self, number: u64, rgba: &[u8], blackout: bool, freshly_rendered: bool) {
         // The worker has pre-encoded black. Preview black must never
         // replace the normal image cache or lift an output mask.
         if !blackout {
-            let _ = self.resume_with_frame(number, rgba); // Failure is shown in device health.
+            let _ = self.resume_with_frame(number, rgba, freshly_rendered); // Failure is shown in device health.
         } else if !self.hard {
             self.health.lock().unwrap().count += 1;
         }
     }
 
-    pub fn resume_with_frame(&self, number: u64, rgba: &[u8]) -> io::Result<()> {
+    pub fn resume_with_frame(
+        &self,
+        number: u64,
+        rgba: &[u8],
+        freshly_rendered: bool,
+    ) -> io::Result<()> {
         let mut q = self.mail.lock().unwrap();
         // A visible frame and the release of the last mask form one mailbox
         // transaction. The worker can never observe unmasked, stale RGB.
@@ -357,13 +381,18 @@ impl Sink {
         let mut v = q
             .next
             .take()
-            .map(|(_, pixels)| pixels)
+            .map(|(_, pixels, _)| pixels)
             .unwrap_or_else(|| std::mem::take(&mut q.spare));
         if v.len() != RGBA_BYTES {
             v.resize(RGBA_BYTES, 0);
         }
         v.copy_from_slice(rgba);
-        q.next = Some((number, v));
+        let generation = if freshly_rendered {
+            q.usb_generation
+        } else {
+            None
+        };
+        q.next = Some((number, v, generation));
         drop(q);
         self.notify()
     }
@@ -562,9 +591,9 @@ mod shutdown_tests {
     fn mailbox_coalesces_pixels_and_frame_number_together_without_opening_usb() {
         let mut sink = Sink::new(false).unwrap();
         sink.hard = true; // Exercise only the producer's mailbox, without a device worker.
-        sink.latest(1, &vec![1; RGBA_BYTES], false);
-        sink.latest(4, &vec![4; RGBA_BYTES], false);
-        let (number, pixels) = sink.mail.lock().unwrap().next.take().unwrap();
+        sink.latest(1, &vec![1; RGBA_BYTES], false, true);
+        sink.latest(4, &vec![4; RGBA_BYTES], false, true);
+        let (number, pixels, _) = sink.mail.lock().unwrap().next.take().unwrap();
         assert_eq!(number, 4);
         assert_eq!(pixels.len(), RGBA_BYTES);
         assert!(pixels.iter().all(|&byte| byte == 4));
@@ -585,10 +614,10 @@ mod shutdown_tests {
         let mut expected = vec![0; FRAME_BYTES];
         encode(&replacement, &mut expected, Rotation::Cw90).unwrap();
         for (manual, automatic) in [(true, false), (false, true), (true, true)] {
-            sink.latest(3, &previous, false);
-            let (_, old) = sink.mail.lock().unwrap().next.take().unwrap();
+            sink.latest(3, &previous, false, true);
+            let (_, old, _) = sink.mail.lock().unwrap().next.take().unwrap();
             sink.set_masks(false, manual, automatic).unwrap();
-            sink.latest(4, &black_pixels, true);
+            sink.latest(4, &black_pixels, true, true);
             sink.set_masks(false, false, false).unwrap();
             // The worker may wake or reconnect before the renderer catches up.
             let mut mail = sink.mail.lock().unwrap();
@@ -600,10 +629,10 @@ mod shutdown_tests {
             assert_eq!(timing, None);
             drop(mail);
 
-            sink.latest(5, &replacement, false);
+            sink.latest(5, &replacement, false, true);
             let mut mail = sink.mail.lock().unwrap();
             let resume = mail.requests.take_pending();
-            let (number, pixels) = mail.next.take().unwrap();
+            let (number, pixels, _) = mail.next.take().unwrap();
             assert!(!resume.blackout() && !resume.pause);
             assert!(resume.should_send(true, true, false));
             let (packet, timing) = resume.wire_frame(true, &pixels, &mut wire, &black).unwrap();
@@ -626,7 +655,7 @@ mod shutdown_tests {
         sink.set_masks(false, false, false).unwrap();
         assert!(sink.mail.lock().unwrap().requests.pause);
         // Even a fully black layout is a real replacement when rendered unmasked.
-        sink.latest(8, &vec![0; RGBA_BYTES], false);
+        sink.latest(8, &vec![0; RGBA_BYTES], false, true);
         let mut mail = sink.mail.lock().unwrap();
         let resumed = mail.requests.take_pending();
         assert!(resumed.reconnect && !resumed.pause && !resumed.blackout());

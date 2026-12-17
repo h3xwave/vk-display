@@ -488,6 +488,10 @@ pub fn production(
     use crate::sink::Keepalive;
     use vk_core::{ipc::FrameStageTime, recovery::ReconnectGate};
     let mut gate = ReconnectGate::default();
+    let release = |gate: &mut ReconnectGate, panel: &mut Option<Panel<Usb>>| {
+        health.lock().unwrap().usb_submissions.disconnect();
+        gate.release(panel)
+    };
     // Locals drop in reverse order: always release the panel before its owner.
     // Legacy CLI can stay idle until explicit retry. The Studio launch is
     // single-shot: reject it before exposing a waiting/retrying USB worker.
@@ -509,7 +513,12 @@ pub fn production(
         match Usb::confirmed(target, Some(deadline)) {
             Ok(active) => {
                 panel = Some(active);
-                health.lock().unwrap().desc = "设备已初始化，等待图像".into();
+                let generation = {
+                    let mut h = health.lock().unwrap();
+                    h.desc = "设备已初始化，等待图像".into();
+                    h.usb_submissions.connect()
+                };
+                mail.lock().unwrap().usb_generation = Some(generation);
             }
             Err(e) => {
                 // As for light-test, any claimed handles have dropped. Keep
@@ -541,12 +550,15 @@ pub fn production(
         };
         dirty |= was_black != q.blackout();
         was_black = q.blackout();
-        if let Some((number, pixels)) = buf {
+        let received_generation = if let Some((number, pixels, generation)) = buf {
             rgb.copy_from_slice(&pixels);
             mail.lock().unwrap().spare = pixels;
             rgb_frame_no = Some(number);
             dirty = true;
-        }
+            generation
+        } else {
+            None
+        };
         if q.quit {
             use crate::sink::ShutdownStatus;
             let status = if !q.clear_on_exit {
@@ -582,7 +594,7 @@ pub fn production(
             }
         }
         if q.reconnect || q.wake {
-            let deadline = gate.release(&mut panel);
+            let deadline = release(&mut gate, &mut panel);
             health
                 .lock()
                 .unwrap()
@@ -595,7 +607,7 @@ pub fn production(
                 Err(e) => {
                     last_check_ok = false;
                     if panel.is_some() {
-                        let deadline = gate.release(&mut panel);
+                        let deadline = release(&mut gate, &mut panel);
                         health.lock().unwrap().cooldown_until = Some(deadline);
                     }
                     health
@@ -619,13 +631,17 @@ pub fn production(
                     panel = Some(p);
                     dirty = true;
                     keepalive = Keepalive::default();
-                    let mut h = health.lock().unwrap();
-                    h.fault = None;
-                    h.cooldown_until = None;
-                    h.desc = "设备已初始化，等待图像".into();
+                    let generation = {
+                        let mut h = health.lock().unwrap();
+                        h.fault = None;
+                        h.cooldown_until = None;
+                        h.desc = "设备已初始化，等待图像".into();
+                        h.usb_submissions.connect()
+                    };
+                    mail.lock().unwrap().usb_generation = Some(generation);
                 }
                 Err(e) => {
-                    let deadline = gate.release(&mut panel);
+                    let deadline = release(&mut gate, &mut panel);
                     health
                         .lock()
                         .unwrap()
@@ -657,6 +673,7 @@ pub fn production(
                 }
                 Ok(())
             })();
+            let ordinary = q.ordinary_usb_generation(received_generation, send && result.is_ok());
             match result {
                 Ok(()) => {
                     if send {
@@ -666,13 +683,14 @@ pub fn production(
                         resend_due = finished + Duration::from_secs(1);
                         let mut h = health.lock().unwrap();
                         h.count += 1;
+                        h.usb_submissions.record_completion(ordinary);
                         h.last_encode = encoded.or(h.last_encode);
                         h.desc = "已发送到 MS9132".into();
                     }
                     wait = keepalive.limit_wait(Instant::now(), wait);
                 }
                 Err(e) => {
-                    let deadline = gate.release(&mut panel);
+                    let deadline = release(&mut gate, &mut panel);
                     let mut h = health.lock().unwrap();
                     h.last_encode = encoded.or(h.last_encode);
                     h.set_cooldown(deadline, format!("传输停止／冷却：{e}"));

@@ -972,7 +972,13 @@ impl App {
                     u.label(RichText::new("VK03M").size(20.).strong());
                     u.label(eyebrow("MS9132 · 960 × 360 · USB HID / Bulk", paint));
                     if let Some(state) = state {
-                        u.label(eyebrow(&frame_rates(state), paint));
+                        u.label(eyebrow(&frame_rates(state), paint)).on_hover_text(
+                            if state.mock {
+                                "模拟输出只计软件流程，不发送 USB。"
+                            } else {
+                                "旧 USB 发送口径包含缓存重发和清黑；新普通画面见下方主机成功提交。"
+                            },
+                        );
                     }
                 });
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
@@ -983,6 +989,12 @@ impl App {
             });
             if let Some(state) = state {
                 u.separator();
+                u.horizontal_wrapped(|u| {
+                    u.label(format!("配置帧率 {} FPS", state.config.display.fps));
+                    u.label(usb_host_submit_label(state)).on_hover_text(
+                        "同一 USB 连接的最近完整窗口，只计主机成功提交的新普通画面；不含黑帧、缓存重发或保活，不代表实屏反馈。",
+                    );
+                });
                 if let Some(timing) = self.frame_timing {
                     u.label(eyebrow("最近单帧耗时（不含传输或窗口显示）", paint));
                     u.horizontal_wrapped(|u| {
@@ -1469,6 +1481,19 @@ fn frame_stage_label(
     )
 }
 
+fn usb_host_submit_label(state: &State) -> String {
+    if state.mock {
+        return "USB 主机成功提交：--（模拟不发送）".into();
+    }
+    state
+        .usb_host_submit_fps
+        .filter(|fps| fps.is_finite() && *fps >= 0.)
+        .map_or_else(
+            || "USB 主机成功提交：--（尚无同连接窗口）".into(),
+            |fps| format!("USB 主机成功提交：{fps:.1} FPS"),
+        )
+}
+
 fn frame_rates(state: &State) -> String {
     if state.new_frame_fps.is_none() && state.effective_fps == 0. {
         return "等待帧率统计".into();
@@ -1494,7 +1519,10 @@ fn frame_rates(state: &State) -> String {
 mod status_tests {
     use super::*;
     use crate::ui::tests::click;
-    fn find_painted_label(output: &egui::FullOutput, label: &str) -> egui::Rect {
+    fn painted_label_bounds(
+        output: &egui::FullOutput,
+        label: &str,
+    ) -> Option<(egui::Rect, egui::Rect)> {
         fn in_shape(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
             match shape {
                 egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
@@ -1502,18 +1530,82 @@ mod status_tests {
                 _ => None,
             }
         }
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| {
-                let label_rect = in_shape(&shape.shape, label)?;
-                assert!(
-                    shape.clip_rect.expand(0.5).contains_rect(label_rect),
-                    "{label} clipped"
+        output.shapes.iter().find_map(|shape| {
+            let label_rect = in_shape(&shape.shape, label)?;
+            Some((label_rect, shape.clip_rect))
+        })
+    }
+
+    fn find_painted_label(output: &egui::FullOutput, label: &str) -> egui::Rect {
+        let (label_rect, clip) =
+            painted_label_bounds(output, label).unwrap_or_else(|| panic!("{label} not drawn"));
+        assert!(
+            clip.expand(0.5).contains_rect(label_rect),
+            "{label} clipped"
+        );
+        label_rect
+    }
+
+    #[test]
+    fn compact_device_view_keeps_both_host_rate_labels_inside_the_viewport() {
+        use std::cell::Cell;
+
+        let (tx, _jobs) = mpsc::sync_channel(8);
+        let (_backend, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Default::default(), PathBuf::new(), None);
+        app.view = View::Device;
+        let mut state = super::super::tests::state("host-rate-compact", 1);
+        state.mock = false;
+        state.config.display.fps = 17;
+        state.usb_host_submit_fps = Some(4.);
+        app.apply_status(state);
+        let ctx = egui::Context::default();
+        let time = Cell::new(0.);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(470., 410.));
+        let draw = |app: &mut App, events| {
+            time.set(time.get() + 0.1);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time.get()),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let mut output = draw(&mut app, vec![]);
+        for label in ["配置帧率 17 FPS", "USB 主机成功提交：4.0 FPS"] {
+            let full_bounds = |output: &egui::FullOutput| {
+                painted_label_bounds(output, label).is_some_and(|(bounds, clip)| {
+                    screen.contains_rect(bounds) && clip.contains_rect(bounds)
+                })
+            };
+            for _ in 0..12 {
+                if full_bounds(&output) {
+                    break;
+                }
+                draw(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(egui::pos2(230., 300.)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0., -48.),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
                 );
-                Some(label_rect)
-            })
-            .unwrap_or_else(|| panic!("{label} not drawn"))
+                for _ in 0..3 {
+                    draw(&mut app, vec![]);
+                }
+                output = draw(&mut app, vec![]);
+            }
+            assert!(
+                full_bounds(&output),
+                "{label} not reachable in the live 470 × 410 workspace"
+            );
+        }
     }
 
     #[test]
@@ -1537,12 +1629,14 @@ mod status_tests {
                 |ctx| app.draw_workspace(ctx),
             )
         };
-        let status = |instance, mock, stream, frame_timing| {
+        let status = |instance, mock, stream, frame_timing, usb_host_submit_fps| {
             let mut state = super::super::tests::state(instance, 1);
             state.frame_no = 21;
             state.mock = mock;
             state.new_frame_fps = Some(2.);
             state.effective_fps = 1.;
+            state.config.display.fps = 17;
+            state.usb_host_submit_fps = usb_host_submit_fps;
             out.send(Output::Status {
                 requested: Instant::now(),
                 state: Box::new(state),
@@ -1561,8 +1655,11 @@ mod status_tests {
             elapsed_us: 419,
         });
 
-        status("native", false, 1, None);
-        find_painted_label(&draw(&mut app), "后台未提供单帧耗时");
+        status("native", false, 1, None, None);
+        let startup = draw(&mut app);
+        find_painted_label(&startup, "后台未提供单帧耗时");
+        find_painted_label(&startup, "配置帧率 17 FPS");
+        find_painted_label(&startup, "USB 主机成功提交：--（尚无同连接窗口）");
         status(
             "native",
             false,
@@ -1571,6 +1668,7 @@ mod status_tests {
                 render: None,
                 encode: None,
             }),
+            None,
         );
         let empty = draw(&mut app);
         find_painted_label(&empty, "后台渲染：尚无样本");
@@ -1583,13 +1681,29 @@ mod status_tests {
                 render,
                 encode: None,
             }),
+            None,
         );
         find_painted_label(&draw(&mut app), "USB 编码：尚未编码");
-        status("native", false, 1, Some(FrameTiming { render, encode }));
+        status(
+            "native",
+            false,
+            1,
+            Some(FrameTiming { render, encode }),
+            Some(0.),
+        );
         let device = draw(&mut app);
         find_painted_label(&device, "新帧 2.0 FPS / USB 发送 1.0 FPS");
         find_painted_label(&device, "后台渲染：733 µs（帧 21）");
         find_painted_label(&device, "USB 编码：419 µs（帧 18）");
+        find_painted_label(&device, "USB 主机成功提交：0.0 FPS");
+        status(
+            "native",
+            false,
+            1,
+            Some(FrameTiming { render, encode }),
+            Some(5.),
+        );
+        find_painted_label(&draw(&mut app), "USB 主机成功提交：5.0 FPS");
 
         status(
             "mock",
@@ -1602,11 +1716,13 @@ mod status_tests {
                 }),
                 encode: None,
             }),
+            Some(98.), // Even a supplied simulated value cannot be shown as USB.
         );
         let mock = draw(&mut app);
         find_painted_label(&mock, "新帧 2.0 FPS / 模拟输出 1.0 FPS");
         find_painted_label(&mock, "后台渲染：0 µs（帧 21）");
         find_painted_label(&mock, "USB 编码：模拟模式不编码");
+        find_painted_label(&mock, "USB 主机成功提交：--（模拟不发送）");
 
         // First acknowledge a different daemon before it has sent timing.
         out.send(Output::Ack(Box::new(super::super::tests::state(

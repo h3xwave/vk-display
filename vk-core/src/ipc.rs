@@ -537,6 +537,10 @@ pub struct State {
     /// Distinct rendered frames per second; absent with older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_frame_fps: Option<f32>,
+    /// Latest same-connection window of successful ordinary Windows USB frames.
+    /// Unknown when absent; zero is a measured idle window. Not device feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_host_submit_fps: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_age_ms: Option<u64>,
     #[serde(default)]
