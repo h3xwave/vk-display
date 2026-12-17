@@ -67,6 +67,18 @@ pub(super) fn tokens(text: &str) -> Option<Vec<Range<usize>>> {
     {
         return None;
     }
+    delimited_tokens(text).or_else(|| tight_east_asian_token(text).map(|span| vec![span]))
+}
+
+fn unit_tail(text: &str) -> Option<&str> {
+    let text = text.trim_start_matches(char::is_whitespace);
+    UNITS.iter().find_map(|&unit| {
+        text.strip_prefix(unit)
+            .filter(|tail| tail.chars().next().is_none_or(trailing_boundary))
+    })
+}
+
+fn delimited_tokens(text: &str) -> Option<Vec<Range<usize>>> {
     let mut spans = Vec::new();
     for (start, ch) in text.char_indices() {
         if !ch.is_numeric() && !matches!(ch, '+' | '-' | '.' | '−') {
@@ -93,17 +105,35 @@ pub(super) fn tokens(text: &str) -> Option<Vec<Range<usize>>> {
             continue; // Ordinary label punctuation, such as "CPU + GPU".
         }
         let end = start + number_len(rest)?;
-        let suffix = text[end..].trim_start_matches(char::is_whitespace);
-        if !UNITS.iter().any(|&unit| {
-            suffix
-                .strip_prefix(unit)
-                .is_some_and(|tail| tail.chars().next().is_none_or(trailing_boundary))
-        }) {
-            return None; // Do not partially alter a line with an ambiguous numeric token.
-        }
+        // Do not partially alter a line with an ambiguous numeric token.
+        unit_tail(&text[end..])?;
         spans.push(start..end);
     }
     (!spans.is_empty()).then_some(spans)
+}
+
+// These common Han and kana letters can end compact CJK labels such as
+// 温度48°C or パワー31 W. Other unseparated text keeps its old layout.
+fn han_or_kana(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+        | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー')
+}
+
+fn tight_east_asian_token(text: &str) -> Option<Range<usize>> {
+    let start = text.find(|ch: char| ch.is_ascii_digit())?;
+    let label = &text[..start];
+    if !label.ends_with(han_or_kana)
+        || !label
+            .chars()
+            .all(|ch| han_or_kana(ch) || ch.is_ascii_alphabetic() || ch.is_whitespace())
+    {
+        return None;
+    }
+    // This fallback only adds one adjoining unsigned integer. Signed, decimal
+    // and multiple readings still require the standard leading separators.
+    let end = start + text[start..].bytes().take_while(u8::is_ascii_digit).count();
+    let tail = unit_tail(&text[end..])?;
+    (!tail.chars().any(char::is_numeric)).then_some(start..end)
 }
 
 pub(super) fn place(
@@ -186,6 +216,49 @@ pub(super) fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_one_unsigned_integer_next_to_a_han_or_kana_label() {
+        for (line, expected) in [
+            ("温度11°C，正常", "11"),
+            ("GPU温度48℃", "48"),
+            ("パワー31 W。", "31"),
+            ("ふぁん0 RPM", "0"),
+        ] {
+            assert!(delimited_tokens(line).is_none(), "{line}");
+            let spans = tokens(line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(spans.len(), 1);
+            assert_eq!(&line[spans[0].clone()], expected, "{line}");
+        }
+        let combined = "温度11°C，GPU 98 %";
+        let spans = tokens(combined).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&combined[spans[0].clone()], "98");
+    }
+
+    #[test]
+    fn leaves_ambiguous_or_unsupported_compact_labels_on_the_ordinary_path() {
+        for line in [
+            "CPU11°C",
+            "온도11°C",
+            "温度１１°C",
+            "温度-11°C",
+            "温度+11°C",
+            "温度11.5°C",
+            "温度11,000 W",
+            "温度11°C，負荷88%",
+            "温度11°C，11台",
+            "温度11°C，１台",
+            "温度11°Celsius",
+            "温度11°C正常",
+            "温度11 XYZ",
+            "温度--°C",
+            "温度11\u{20e3}°C",
+            "温度11°C\u{202e}",
+        ] {
+            assert!(tokens(line).is_none(), "{line}");
+        }
+    }
 
     #[test]
     fn recognizes_bounded_tokens_without_splitting_other_text() {

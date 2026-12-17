@@ -466,6 +466,134 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compact_east_asian_labels_keep_unit_and_punctuation_pixels_still() {
+        let root = Path::new(".");
+        let ink = [250, 249, 248, 255];
+        let mut renderer = Renderer::new();
+        let mut cfg = Config {
+            cards: vec![Card {
+                placement: Some(CardPlacement {
+                    x: 20,
+                    y: 30,
+                    width: 430,
+                    height: 92,
+                }),
+                highlight: Some(ink),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let tile = super::super::tiles(&cfg)[0];
+        for template in ["温度#{gpu_temp}°C，正常", "パワー#{gpu_temp} W。"] {
+            cfg.cards[0].text_template = template.into();
+            let samples = [11, 88].map(|value| {
+                let reading = Reading {
+                    gpu_temp: Some(value),
+                    ..Default::default()
+                };
+                cfg.cards[0].text_tabular_units = false;
+                let ordinary = renderer
+                    .render_live(&cfg, &reading, root, 0, 0, None)
+                    .to_vec();
+                cfg.cards[0].text_tabular_units = true;
+                let fixed = renderer
+                    .render_live(&cfg, &reading, root, 0, 0, None)
+                    .to_vec();
+                let line = crate::monitor::template::expand_card(&cfg.cards[0], &reading);
+                let start = line.find(|ch: char| ch.is_ascii_digit()).unwrap();
+                let span = start..start + 2;
+
+                // Measure the original fully shaped line. Some CI hosts do
+                // not have a face for the label. On those hosts the product
+                // must paint exactly the ordinary fallback, not partial text.
+                let font = &mut renderer.font;
+                let buffer = &mut renderer.big;
+                buffer.set_wrap(font, Wrap::None);
+                buffer.set_size(font, None, None);
+                let attrs = Attrs::new()
+                    .family(Family::SansSerif)
+                    .weight(cosmic_text::Weight::BOLD);
+                buffer.set_text(font, &line, &attrs, Shaping::Advanced);
+                let run = buffer.layout_runs().next().unwrap();
+                let natural_glyphs = run.glyphs;
+                let layout = NumberLayout::for_line(&line, false, true).expect("compact layout");
+                let Some((used, glyphs)) = layout.place(font, run) else {
+                    assert!(
+                        fixed == ordinary,
+                        "unsupported whole-line shaping must preserve ordinary pixels: {line}"
+                    );
+                    return None;
+                };
+                let width = (tile.w - 20) as f32;
+                assert!(used <= width);
+                let origin = (tile.x + 10) as i32 + ((width - used) / 2.) as i32;
+                let mut columns = (i32::MAX, i32::MIN);
+                let mut anchors = Vec::new();
+                let mut digit_positions = Vec::new();
+                assert_eq!(natural_glyphs.len(), glyphs.len());
+                for (natural, fixed) in natural_glyphs.iter().zip(glyphs) {
+                    assert_eq!(
+                        (fixed.cache_key.font_id, fixed.cache_key.glyph_id),
+                        (natural.font_id, natural.glyph_id)
+                    );
+                    if span.contains(&natural.start) {
+                        digit_positions.push(fixed.x);
+                        renderer.swash.with_pixels(
+                            font,
+                            fixed.cache_key,
+                            Color::rgb(ink[0], ink[1], ink[2]),
+                            |dx, _, color| {
+                                if color.a() != 0 {
+                                    let x = origin + fixed.x + dx;
+                                    columns.0 = columns.0.min(x);
+                                    columns.1 = columns.1.max(x);
+                                }
+                            },
+                        );
+                    } else {
+                        anchors.push((origin + fixed.x, fixed.y, fixed.cache_key));
+                    }
+                }
+                assert_eq!(digit_positions.len(), 2);
+                assert!(digit_positions[0] < digit_positions[1]);
+                assert!(columns.0 < columns.1);
+                assert!(!anchors.is_empty());
+                Some((fixed, used, columns, anchors))
+            });
+            match samples {
+                [
+                    Some((narrow, narrow_width, a, narrow_anchors)),
+                    Some((wide, wide_width, b, wide_anchors)),
+                ] => {
+                    assert!((narrow_width - wide_width).abs() < 0.01, "{template}");
+                    assert_eq!(narrow_anchors, wide_anchors, "{template}");
+                    let number_columns = a.0.min(b.0)..=a.1.max(b.1);
+                    let mut changed = 0;
+                    for (offset, (before, after)) in narrow
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(wide.as_chunks::<4>().0)
+                        .enumerate()
+                    {
+                        if before != after {
+                            changed += 1;
+                            assert!(
+                                number_columns.contains(&((offset % WIDTH) as i32)),
+                                "nondigit pixel changed: {template}"
+                            );
+                        }
+                    }
+                    assert!(changed > 0, "digits must actually update: {template}");
+                    println!("software digit and unit pixels verified: {template}");
+                }
+                [None, None] => println!("software ordinary fallback verified: {template}"),
+                _ => panic!("label coverage changed with the digit: {template}"),
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_fixed_volume_normal_ttf_is_cached_after_its_source_disappears() {
