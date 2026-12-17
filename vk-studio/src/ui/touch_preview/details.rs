@@ -2,7 +2,7 @@
 use super::{FreshReading, Gesture, GestureKind, Paint, WIDTH, egui};
 use vk_core::{
     config::{Config, Metric},
-    monitor::{Reading, Tile, tiles},
+    monitor::{Reading, Tile, network_rate_label, tiles},
     touch_sim::CanvasPixel,
 };
 
@@ -82,6 +82,11 @@ impl Snapshot {
             (Metric::Cpu | Metric::Gpu, None) => processor(None, None, None),
             (Metric::Memory, r) => memory(r.and_then(|r| r.ram_used), r.and_then(|r| r.ram_total)),
             (Metric::Disk, r) => disk(disk_letter, r),
+            (Metric::Network, r) => format!(
+                "上传 {} · 下载 {}",
+                network_rate_label(r.and_then(|r| r.up)),
+                network_rate_label(r.and_then(|r| r.down)),
+            ),
             _ => return None,
         };
         Some(Self {
@@ -151,7 +156,7 @@ impl Details {
 
     pub(super) fn label(&self) -> String {
         self.current.as_ref().map_or_else(
-            || "点按 CPU／GPU、内存或磁盘容量卡查看只读快照；无数据时显示 --。".into(),
+            || "点按 CPU／GPU、内存、磁盘容量或网络卡查看只读快照；无数据时显示 --。".into(),
             |current| current.label.clone(),
         )
     }
@@ -171,7 +176,7 @@ impl Details {
             );
             let target = matches!(
                 hit.metric,
-                Metric::Cpu | Metric::Gpu | Metric::Memory | Metric::Disk
+                Metric::Cpu | Metric::Gpu | Metric::Memory | Metric::Disk | Metric::Network
             );
             let color = if target { paint.blue } else { paint.control };
             painter.rect_stroke(
@@ -239,7 +244,7 @@ mod tests {
             cards: vec![
                 cpu,
                 hidden,
-                card(Metric::Network, 160, 60, 140, 125),
+                card(Metric::Clock, 160, 60, 140, 125),
                 card(Metric::Gpu, 480, 70, 210, 140),
             ],
             ..Config::default()

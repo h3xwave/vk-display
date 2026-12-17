@@ -1212,6 +1212,77 @@ mod tests {
     }
 
     #[test]
+    fn actual_device_network_detail_reuses_aggregate_rates_without_a_new_read() {
+        use crate::ui::tests::state;
+        use vk_core::config::Metric;
+
+        let mut board = BoardFixture::new();
+        board.app.draft.cards[0].metric = Metric::Network;
+        let original = board.app.draft.clone();
+        let out = board.open();
+        let center = |out: &egui::FullOutput| board_pos(out, 470., 170.);
+        let check = |board: &BoardFixture, out: &egui::FullOutput, fields: &str| {
+            let expected = format!("网络流量 读数快照 · {fields}");
+            assert_eq!(board.app.touch_preview.pages.details().label(), expected);
+            label_pos(out, &expected);
+        };
+        let missing = "上传 -- · 下载 --";
+        let zero = "上传 0 KiB/s · 下载 1.5 MiB/s";
+        let partial = "上传 2 KiB/s · 下载 --";
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, missing);
+
+        let mut status = state("touch-network", 1);
+        status.config = original.clone();
+        status.reading.up = Some(0);
+        status.reading.down = Some(1_572_864);
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, zero);
+
+        status.reading.up = Some(2048);
+        status.reading.down = None;
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, zero);
+        let tap = center(&out);
+        standby_board(&mut board, &out, tap);
+        let out = board.draw(0.1, click(tap));
+        assert!(board.app.touch_preview.standby.is_black());
+        check(&board, &out, zero);
+        let out = board.draw(0.1, click(label_pos(&out, STANDBY_EXIT)));
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, partial);
+
+        status.sample_stale = true;
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, missing);
+        status.sample_stale = false;
+        board.app.apply_status(status.clone());
+        let out = board.draw(0.1, vec![]);
+        check(&board, &out, missing);
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, partial);
+
+        status.reading.down = Some(4096);
+        board.app.apply_status(status);
+        let out = board.lock(&out);
+        let out = board.draw(0.1, click(center(&out)));
+        check(&board, &out, partial);
+        board.draw(0.1, click(label_pos(&out, "关闭触控测试")));
+        assert!(!board.app.touch_preview.is_open());
+        assert_eq!(board.app.draft, original);
+        assert_eq!(board.app.active, 0);
+        assert_eq!(
+            board.app.preview_demand.load(Ordering::Relaxed),
+            PREVIEW_OFF
+        );
+        assert!(!board.app.history.available(false));
+        assert!(board.jobs.try_recv().is_err());
+    }
+
+    #[test]
     fn real_offline_wipe_lock_blocks_gestures_then_holds_at_physical_corner() {
         let mut f = BoardFixture::new();
         let original = f.app.draft.clone();
