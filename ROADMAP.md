@@ -1,6 +1,6 @@
 # vk-display 路线图与交付状态
 
-状态快照：核验基线为公开 `master` 的 [`d70673d`](https://github.com/h3xwave/vk-display/commit/d70673d12937eb2e909a21a69535ec866a59458f2cd6fd1bc968a0b046a71ece)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
+状态快照：核验基线为公开 `master` 的 [`5ebad06`](https://github.com/h3xwave/vk-display/commit/5ebad06fedb87c677eeb6dcef57c4a7e1d3a5f3473a1518737d861fcd0979735)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
 
 产品化旧批次表头的参考基线仍为 [`22d7eb4`](https://github.com/h3xwave/vk-display/commit/22d7eb4b0e3df299a64a5a27b3119a42dfce1c1b93b3c38889204c9526dac936)，包含第四、第五批；第六批 ZIP 已交付，但不计入该旧批次基线，其前置和待验范围见[产品化清单](PRODUCTIZATION.md)。
 
@@ -28,7 +28,7 @@
 | P0：[Windows 锁屏 opt-in 真机验收](evidence/ACCEPTANCE.md)（分别记录可选关闭行为、锁屏清黑、可靠解锁和手动暂停／清黑；软件状态快照不作实体屏回读） | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | 未确认 | 未确认 | 已完成 |
 | P1：实时网络双向波形（现有主线可从 Studio 组件栏「自定义异形」添加网络仪表，卡高至少 94 像素；上传／下载共用量程、保留各 32 个样本，缺测断线、真零留在底线。不改变采样／推流节拍。普通「网络流量」默认只显示数字，旧普通趋势只画下载。仅核对软件，未验真实网卡或 VK03M） | — | — | 已完成 |
-| P1：双向网络波形方向图例（候选，仅有足够留白的网络「自定义异形」卡显示原色短线与 `Down`（下载）／`Up`（上传）文字；窄、矮或需整宽显示读数的卡不变，不改画线、采样或帧率。本地双预审通过；正式双审、原生 CI 和合入待定；未验实屏） | GPT‑6.3 Astra | persistent | 进行中 |
+| P1：双向网络波形方向图例（仅有足够留白的网络「自定义异形」卡显示原色短线与 `Down`（下载）／`Up`（上传）文字；窄、矮或需整宽显示读数的卡不变，不改画线、采样或帧率。[PR #18](https://github.com/h3xwave/vk-display/pull/18) 通过正式双审，[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50079642941) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50079715932) 各 4/4，已合入 `5ebad06`；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50083506031) 单独记录。未验实屏） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：[单文件主题包：布局＋静态壁纸](evidence/VK_THEME_PACKAGE.md)（[修订 `4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49763799495) 已通过，已合入 `master`；保留壁纸通道和位深） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：主题包跨机恢复一期（只打包显式勾选 PNG／SVG 的主图净化副本，不带温度备用。[`f769f19`](https://github.com/h3xwave/vk-display/commit/f769f192ce1e48e753ff32606bb9f1a4137ab326d5268b2f65b59d43e3b366ca) 双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49817515065) 通过，含 Windows 干净配置恢复回归，已合入；实屏未验） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：主题包跨机恢复后续（主线现有 [`9f8d5c1`](https://github.com/h3xwave/vk-display/commit/9f8d5c1290603b9bc7fd2ce7df141e5cf5f78243ec33103cd0df2e978e924dc7) 可显式打包 GIF 主图，[`35cc82b`](https://github.com/h3xwave/vk-display/commit/35cc82bea98e4f4a95337163e249910d05544300760e4ab739fdd65541c84a3e) 可分别选择静态主备及 CPU/GPU 温度规则。字体可在明确授权后随主题恢复，未验实体） | — | — | 进行中 |
@@ -59,6 +59,7 @@
 | P1：[Windows 本地 MP4／WebM 动态壁纸](evidence/LOCAL_MEDIA.md#mp4webm-动态壁纸windows)（显式指定本机解码工具导入受限无声短片；无需解码器播放缓存，不进主题） | GPT‑6.3 Astra | persistent | 已实现软件路径，真机待验 |
 | P1：[Windows 短视频组件一期](evidence/LOCAL_MEDIA.md#短视频组件windows)（本配置已导入的静音短片，经主图素材库显式选择；与视频壁纸共用一个解码通道，本页最多同时播放一个，不改变采样、显示帧率设置或本机授权。主题仅保留样式，不带本地视频。本地已双预审；普通合成画面验证同缓存壁纸优先、删除卡片后沿原时间轴继续播放，[PR #13](https://github.com/h3xwave/vk-display/pull/13) 首轮 [分支 Windows](https://github.com/h3xwave/vk-display/actions/runs/50051798142/job/154299842669) 和 [PR Windows](https://github.com/h3xwave/vk-display/actions/runs/50051887639/job/154300153146) 均被旧组合用例阻塞：它仍要求主槽拒绝短片。修订 [`ad2d6a3`](https://github.com/h3xwave/vk-display/commit/ad2d6a3329d22681a02f99c42cdc6fe8b01f81e12d51181f5e1cdbcf1a287ec6) 对齐新旧平台契约及主题剥离断言；[返修分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50053578935) 与 [返修 PR CI](https://github.com/h3xwave/vk-display/actions/runs/50053589949) 各 4/4，已合入 [`6bb52cc`](https://github.com/h3xwave/vk-display/commit/6bb52cc122b29c46eafe60a1f4c0d9283556b24d9d65c6dfee2c271f55556123)。[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50056588905) 在 12:50 UTC 核验为 1/4、仍在运行；未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：[首次连接向导](evidence/FIRST_USB_CONNECTION.md)（只读核对设备、驱动与已知占用，通过后用户确认启动真实 USB；没设备或有阻塞可进入无 USB 演练。不会自动改驱动或替用户停止已有后台） | GPT‑6.3 Astra | persistent | 软件流程已实现，Windows／实屏待验 |
+| P1：SEN-1 设备页 CPU／GPU 温度来源与新鲜度（候选复用现有 HWiNFO 单路更新证据；缺值与未确认分开，不猜 LHM／NVML 等来源，不输出传感器身份，不增加采集或诊断字段；原候选已过本地独立功能／代码预审；[PR #19](https://github.com/h3xwave/vk-display/pull/19) 的新组合仍待对应精确提交的正式双审和原生 CI，未合入） | GPT‑6.3 Astra | persistent | 进行中 |
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警） | GPT‑6.3 Astra | persistent | 已完成 |

@@ -423,6 +423,43 @@ fn device_view_refresh_reads_status_without_probing_and_updates_the_visible_hint
     let recovered = draw(&mut app, vec![]);
     assert!(label(&recovered, Hint::StaleSample.text()).is_none());
     assert!(label(&recovered, "最近有效采样：0.5 秒前").is_some());
+    assert!(label(&recovered, "CPU 温度：来源和新鲜度未确认").is_some());
+    assert!(label(&recovered, "GPU 温度：来源和新鲜度未确认").is_some());
+
+    // Exercise the real status acceptance path with the default disabled
+    // alert settings. A confirmed zero is a reading, not missing.
+    let mut stamped = app.state.as_ref().unwrap().clone();
+    stamped.sample_age_ms = Some(0);
+    stamped.reading.hwinfo_alert = Some(vk_core::monitor::HwinfoAlertSample {
+        epoch_secs: 1_700_000_000,
+        age_secs: 0,
+        cpu_temp_id: Some((123, 456)),
+        gpu_temp_id: Some((234, 567)),
+    });
+    stamped.reading.gpu_temp = Some(61);
+    let now = Instant::now();
+    app.apply_status_at(stamped.clone(), Some((now, now)));
+    let confirmed = draw(&mut app, vec![]);
+    assert!(label(&confirmed, "CPU 温度：HWiNFO · 已确认更新").is_some());
+    assert!(label(&confirmed, "GPU 温度：HWiNFO · 已确认更新").is_some());
+
+    stamped.reading.gpu_temp = None;
+    let proof = stamped.reading.hwinfo_alert.as_mut().unwrap();
+    proof.gpu_temp_id = None;
+    proof.age_secs = 15;
+    app.apply_status(stamped);
+    let expired = draw(&mut app, vec![]);
+    assert!(label(&expired, "CPU 温度：HWiNFO · 更新证据已过期").is_some());
+    assert!(label(&expired, "CPU 温度：HWiNFO · 已确认更新").is_none());
+    assert!(label(&expired, "GPU 温度：暂无读数").is_some());
+
+    let mut legacy = fresh();
+    legacy.sample_age_ms = None;
+    legacy.reading.cpu_temp = Some(47);
+    app.apply_status(legacy);
+    let old = draw(&mut app, vec![]);
+    assert!(label(&old, "CPU 温度：来源和新鲜度未确认").is_some());
+    assert!(label(&old, "CPU 温度：HWiNFO · 已确认更新").is_none());
     assert_eq!(app.draft, before);
     assert!(app.draft_base.is_none());
 
