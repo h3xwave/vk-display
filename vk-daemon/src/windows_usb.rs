@@ -1,3 +1,4 @@
+use crate::sink::usb_gate::{self, Inventory, Node, Part};
 use hidapi::{HidApi, HidDevice};
 use rusb::{Context, Device, DeviceHandle, Direction, TransferType, UsbContext};
 use std::{
@@ -12,23 +13,29 @@ use vk_core::{
     panel::{Panel, Transport},
     preview::test_chart,
     recovery::{COOLDOWN, KEEPALIVE, is_official_process},
+    usb_onboarding::{Blocker, Check, Target},
 };
 use windows_sys::Win32::{
-    Devices::DeviceAndDriverInstallation::{
-        DIGCF_ALLCLASSES, DIGCF_PRESENT, SP_DEVINFO_DATA, SPDRP_SERVICE,
-        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-        SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceRegistryPropertyW,
+    Devices::{
+        DeviceAndDriverInstallation::{
+            CM_Get_DevNode_Status, CM_Get_Parent, CR_SUCCESS, DIGCF_ALLCLASSES, DIGCF_PRESENT,
+            DN_HAS_PROBLEM, DN_STARTED, SP_DEVINFO_DATA, SPDRP_SERVICE,
+            SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+            SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW,
+            SetupDiGetDeviceRegistryPropertyW,
+        },
+        Properties::{DEVPKEY_Device_LastArrivalDate, DEVPROP_TYPE_FILETIME},
     },
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, GetLastError,
-        HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
+        ERROR_NO_MORE_ITEMS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     },
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
-        Threading::CreateMutexW,
+        Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
     },
 };
 
@@ -48,14 +55,6 @@ impl Drop for Pnp {
         }
     }
 }
-#[derive(Debug, PartialEq, Eq)]
-struct Inventory {
-    parents: usize,
-    hid: usize,
-    bulk: usize,
-    libusb0: usize,
-}
-
 #[derive(Debug)]
 struct OfficialProcessObserved;
 
@@ -104,11 +103,63 @@ fn guard() -> io::Result<()> {
     }
 }
 
-fn inventory() -> io::Result<Inventory> {
-    inventory_with_generic().map(|(inventory, _)| inventory)
+fn read_node(list: &Pnp, entry: &SP_DEVINFO_DATA, part: Part) -> Node {
+    let mut service = [0u16; 128];
+    let service = (unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            list.0,
+            entry,
+            SPDRP_SERVICE,
+            null_mut(),
+            service.as_mut_ptr().cast(),
+            size_of::<[u16; 128]>() as u32,
+            null_mut(),
+        )
+    } != 0)
+        .then(|| utf16(&service));
+
+    let mut status = 0;
+    let mut problem = 0;
+    let started = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, entry.DevInst, 0) }
+        == CR_SUCCESS
+        && status & (DN_STARTED | DN_HAS_PROBLEM) == DN_STARTED;
+    let (parent, arrival) = match part {
+        Part::Parent => {
+            let mut time = 0u64;
+            let mut kind = 0;
+            let mut size = 0;
+            let ok = unsafe {
+                SetupDiGetDevicePropertyW(
+                    list.0,
+                    entry,
+                    &DEVPKEY_Device_LastArrivalDate,
+                    &mut kind,
+                    (&raw mut time).cast(),
+                    size_of::<u64>() as u32,
+                    &mut size,
+                    0,
+                )
+            } != 0
+                && kind == DEVPROP_TYPE_FILETIME
+                && size == size_of::<u64>() as u32;
+            (None, ok.then_some(time))
+        }
+        Part::Hid | Part::Bulk => {
+            let mut parent = 0;
+            let ok = unsafe { CM_Get_Parent(&mut parent, entry.DevInst, 0) } == CR_SUCCESS;
+            (ok.then_some(parent), None)
+        }
+    };
+    Node {
+        id: entry.DevInst,
+        parent,
+        service,
+        started,
+        arrival,
+    }
 }
 
-fn inventory_with_generic() -> io::Result<(Inventory, usize)> {
+fn inventory() -> io::Result<Inventory> {
     // PnP enumeration is read-only. The separate physical-device count fails
     // closed even when a driver prevents libusb from seeing another panel.
     let raw = unsafe {
@@ -118,13 +169,7 @@ fn inventory_with_generic() -> io::Result<(Inventory, usize)> {
         return Err(io::Error::last_os_error());
     }
     let list = Pnp(raw);
-    let mut t = Inventory {
-        parents: 0,
-        hid: 0,
-        bulk: 0,
-        libusb0: 0,
-    };
-    let mut generic = 0;
+    let mut t = Inventory::empty();
     for i in 0.. {
         let mut entry: SP_DEVINFO_DATA = unsafe { zeroed() };
         entry.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
@@ -148,49 +193,48 @@ fn inventory_with_generic() -> io::Result<(Inventory, usize)> {
             return Err(io::Error::last_os_error());
         }
         let full = utf16(&id).to_ascii_uppercase();
-        let mut fields = full.split('\\');
-        if fields.next() != Some("USB") {
-            continue;
-        }
-        let Some(id) = fields.next() else {
-            continue;
-        };
-        if id == "VID_0000&PID_0005" {
-            generic += 1;
-        }
-        if id == "VID_345F&PID_9132" {
-            t.parents += 1;
-        } else if id == "VID_345F&PID_9132&MI_00" {
-            t.hid += 1;
-        } else if id == "VID_345F&PID_9132&MI_03" {
-            t.bulk += 1;
-            let mut service = [0u16; 128];
-            if unsafe {
-                SetupDiGetDeviceRegistryPropertyW(
-                    list.0,
-                    &entry,
-                    SPDRP_SERVICE,
-                    null_mut(),
-                    service.as_mut_ptr().cast(),
-                    (service.len() * 2) as u32,
-                    null_mut(),
-                )
-            } != 0
-                && utf16(&service).eq_ignore_ascii_case("libusb0")
-            {
-                t.libusb0 += 1;
-            }
-        }
+        t.observe(full, |part| read_node(&list, &entry, part));
     }
-    Ok((t, generic))
+    Ok(t)
+}
+
+const OWNER_NAME: windows_sys::core::PCWSTR = windows_sys::core::w!(r"Global\vk-display-ms9132");
+
+// Open only an existing ownership marker. Even an inaccessible marker must
+// block startup; ERROR_FILE_NOT_FOUND alone proves it was absent at this point.
+fn check_owner() -> Result<(), Blocker> {
+    let h = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, OWNER_NAME) };
+    if !h.is_null() {
+        drop(Handle(h));
+        return Err(Blocker::OtherOwner);
+    }
+    if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(Blocker::InterfaceUnavailable)
+    }
+}
+
+fn current_target() -> Result<Target, Blocker> {
+    let target = inventory()
+        .map_err(|_| Blocker::InventoryUnknown)?
+        .target()?;
+    guard().map_err(|e| {
+        if official_process_observed(&e) {
+            Blocker::OfficialRunning
+        } else {
+            Blocker::OfficialUnknown
+        }
+    })?;
+    Ok(target)
+}
+
+pub(crate) fn first_connection_check() -> Check {
+    usb_gate::preflight(current_target(), check_owner)
 }
 
 fn mutex() -> io::Result<Handle> {
-    let name = "Global\\vk-display-ms9132"
-        .encode_utf16()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let h = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    let h = unsafe { CreateMutexW(null(), 0, OWNER_NAME) };
     let status = unsafe { GetLastError() };
     if h.is_null() {
         return Err(io::Error::from_raw_os_error(status as i32));
@@ -237,23 +281,54 @@ fn endpoint_matches(d: &Device<Context>) -> io::Result<bool> {
 struct Usb {
     hid: HidDevice,
     bulk: DeviceHandle<Context>,
+    first_write_before: Option<Instant>,
 }
 impl Usb {
     fn open() -> io::Result<Self> {
         guard()?;
-        if inventory()?
-            != (Inventory {
-                parents: 1,
-                hid: 1,
-                bulk: 1,
-                libusb0: 1,
-            })
-        {
+        if !inventory()?.legacy_ready() {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 "require exactly one VID_345F/PID_9132 parent, MI_00 HID and MI_03 bound to libusb0; see probe",
             ));
         }
+        let usb = Self::claim()?;
+        if !inventory()?.legacy_ready() {
+            return Err(io::Error::other(
+                "PnP inventory changed while opening; stopped",
+            ));
+        }
+        Ok(usb)
+    }
+
+    fn confirmed(target: Target, until: Option<Instant>) -> io::Result<Panel<Self>> {
+        let mut usb = usb_gate::claim_checked(target, until, current_target, || {
+            Self::claim().map_err(|e| {
+                if official_process_observed(&e) {
+                    Blocker::OfficialRunning
+                } else {
+                    Blocker::InterfaceUnavailable
+                }
+            })
+        })
+        .map_err(io::Error::other)?;
+        usb.first_write_before = until;
+        // Panel::connect performs its normal Flash model/size identification
+        // before *any* configuration write. Do not retry a rejected first claim.
+        Panel::connect(usb).map_err(|e| {
+            if e.get_ref().is_some_and(|source| source.is::<Blocker>()) {
+                e
+            } else if official_process_observed(&e) {
+                io::Error::other(Blocker::OfficialRunning)
+            } else if e.kind() == ErrorKind::Unsupported {
+                io::Error::other(Blocker::DescriptorUnknown)
+            } else {
+                io::Error::other(Blocker::InterfaceUnavailable)
+            }
+        })
+    }
+
+    fn claim() -> io::Result<Self> {
         let api = HidApi::new().map_err(ioerr)?;
         let mut h = api.device_list().filter(|p| {
             (p.vendor_id(), p.product_id(), p.interface_number()) == (VID, PID, HID_IFACE as i32)
@@ -273,24 +348,17 @@ impl Usb {
         let hid = hid.open_device(&api).map_err(ioerr)?;
         let bulk = d[0].open().map_err(ioerr)?;
         bulk.claim_interface(BULK_IFACE).map_err(ioerr)?;
-        if inventory()?
-            != (Inventory {
-                parents: 1,
-                hid: 1,
-                bulk: 1,
-                libusb0: 1,
-            })
-        {
-            return Err(io::Error::other(
-                "PnP inventory changed while opening; stopped",
-            ));
-        }
-        Ok(Self { hid, bulk })
+        Ok(Self {
+            hid,
+            bulk,
+            first_write_before: None,
+        })
     }
 }
 impl Transport for Usb {
     fn hid_set(&mut self, payload: [u8; 8]) -> io::Result<()> {
         guard()?;
+        usb_gate::ensure_fresh(self.first_write_before.take()).map_err(io::Error::other)?;
         let mut r = [0u8; 9];
         r[1..].copy_from_slice(&payload);
         self.hid.send_feature_report(&r).map_err(ioerr)
@@ -314,7 +382,7 @@ impl Transport for Usb {
     }
 }
 pub fn probe() -> io::Result<()> {
-    let t = inventory()?;
+    let t = inventory()?.census;
     println!(
         "Present matching parents: {}; MI_00: {}; MI_03: {}; MI_03 service libusb0: {}",
         t.parents, t.hid, t.bulk, t.libusb0
@@ -387,16 +455,10 @@ pub fn light_test(secs: u64) -> io::Result<()> {
 }
 
 pub fn doctor() -> vk_core::ipc::Doctor {
-    use vk_core::ipc::{CheckLevel, ConnectionEvidence, DeviceCensus};
+    use vk_core::ipc::{CheckLevel, ConnectionEvidence};
     let mut q = vk_core::ipc::Doctor::default();
-    match inventory_with_generic() {
-        Ok((t, generic)) => q.census(DeviceCensus {
-            parents: t.parents,
-            hid: t.hid,
-            bulk: t.bulk,
-            libusb0: t.libusb0,
-            generic,
-        }),
+    match inventory() {
+        Ok(t) => q.census(t.census),
         Err(e) => q.census_unavailable(e),
     }
     (q.levels.official, q.official) = match guard() {
@@ -420,18 +482,47 @@ pub fn production(
     mail: std::sync::Arc<std::sync::Mutex<crate::sink::Mail>>,
     health: std::sync::Arc<std::sync::Mutex<crate::sink::Health>>,
     rx: std::sync::mpsc::Receiver<()>,
-    started: std::sync::mpsc::SyncSender<()>,
+    started: std::sync::mpsc::SyncSender<io::Result<()>>,
+    confirmed: Option<(Target, Instant)>,
 ) {
     use crate::sink::Keepalive;
     use vk_core::{ipc::FrameStageTime, recovery::ReconnectGate};
     let mut gate = ReconnectGate::default();
     // Locals drop in reverse order: always release the panel before its owner.
-    // A failed initial claim leaves this one worker idle until explicit retry.
-    let mut owner = health.lock().unwrap().claim(mutex());
-    if started.send(()).is_err() {
+    // Legacy CLI can stay idle until explicit retry. The Studio launch is
+    // single-shot: reject it before exposing a waiting/retrying USB worker.
+    let claim = mutex();
+    if confirmed.is_some()
+        && let Err(e) = &claim
+    {
+        let cause = if e.kind() == ErrorKind::AlreadyExists {
+            Blocker::OtherOwner
+        } else {
+            Blocker::InterfaceUnavailable
+        };
+        let _ = started.send(Err(io::Error::other(cause)));
         return;
     }
+    let mut owner = health.lock().unwrap().claim(claim);
     let mut panel = None;
+    if let Some((target, deadline)) = confirmed {
+        match Usb::confirmed(target, Some(deadline)) {
+            Ok(active) => {
+                panel = Some(active);
+                health.lock().unwrap().desc = "设备已初始化，等待图像".into();
+            }
+            Err(e) => {
+                // As for light-test, any claimed handles have dropped. Keep
+                // the mutex through cooldown, then end this worker for good.
+                thread::sleep(COOLDOWN);
+                let _ = started.send(Err(e));
+                return;
+            }
+        }
+    }
+    if started.send(Ok(())).is_err() {
+        return;
+    }
     let mut wire = vec![0; FRAME_BYTES];
     let mut black = vec![0; FRAME_BYTES];
     let mut rgb = vec![0; RGBA_BYTES];
@@ -519,7 +610,11 @@ pub fn production(
             health.lock().unwrap().waiting(q.pause, now, &gate);
         }
         if panel.is_none() && gate.allow(now, !last_check_ok) && !q.pause {
-            match Usb::open().and_then(Panel::connect) {
+            let opened = match confirmed {
+                Some((target, _)) => Usb::confirmed(target, None),
+                None => Usb::open().and_then(Panel::connect),
+            };
+            match opened {
                 Ok(p) => {
                     panel = Some(p);
                     dirty = true;

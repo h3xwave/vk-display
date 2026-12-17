@@ -1,9 +1,12 @@
+#[cfg(any(windows, test))]
+pub(crate) mod usb_gate;
 use std::{
     io,
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
     time::Instant,
 };
+use vk_core::usb_onboarding::Target;
 use vk_core::{
     RGBA_BYTES,
     ipc::{ConnectionEvidence, Doctor, FrameStageTime},
@@ -248,6 +251,21 @@ pub struct Sink {
 }
 impl Sink {
     pub fn new(hard: bool) -> io::Result<Self> {
+        Self::start(hard, None)
+    }
+
+    pub fn new_usb_confirmed(target: Target, valid_until: Instant) -> io::Result<Self> {
+        Self::start(true, Some((target, valid_until)))
+    }
+
+    fn start(hard: bool, confirmed: Option<(Target, Instant)>) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        if confirmed.is_some() {
+            return Err(io::Error::other(
+                vk_core::usb_onboarding::Blocker::Unsupported,
+            ));
+        }
+
         #[cfg(not(windows))]
         if hard {
             return Err(io::Error::other(
@@ -269,10 +287,10 @@ impl Sink {
             let (started, ready) = mpsc::sync_channel(1);
             let worker = std::thread::Builder::new()
                 .name("vk-device".into())
-                .spawn(move || crate::windows_usb::production(m, h, rx, started))?;
+                .spawn(move || crate::windows_usb::production(m, h, rx, started, confirmed))?;
             ready
                 .recv()
-                .map_err(|_| io::Error::other("设备线程启动失败"))?;
+                .map_err(|_| io::Error::other("设备线程启动失败"))??;
             return Ok(Self {
                 health,
                 mail,
