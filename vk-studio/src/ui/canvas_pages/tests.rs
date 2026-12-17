@@ -172,7 +172,7 @@ fn output_monitor_preset_sends_one_revision_checked_manual_update_only_to_capabl
             .filter(|job| !matches!(job, Job::WakePreview))
             .collect();
         let [
-            Job::Request(Request::Update {
+            Job::DraftUpdate(Request::Update {
                 instance,
                 base,
                 config: next,

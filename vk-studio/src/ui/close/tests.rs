@@ -28,11 +28,32 @@ impl Editor {
         }
     }
 
+    fn monitor() -> Self {
+        let mut e = Self::new();
+        e.app.monitor = true;
+        e.app.clean = true;
+        let mut initial = state("studio", 7);
+        initial.app_pages_ready = Some(true);
+        initial.config.presets = [("Normal", false), ("Flipped", true)]
+            .map(|(name, flip)| {
+                let mut cfg = initial.config.clone();
+                cfg.display.flip = flip;
+                Preset::capture(name.into(), &cfg)
+            })
+            .into();
+        e.app.apply_status(initial);
+        e
+    }
+
     fn draw(&mut self, close: bool, events: Vec<Event>) -> FullOutput {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
-                egui::vec2(1100., 1900.),
+                if self.app.monitor {
+                    egui::vec2(670., 450.)
+                } else {
+                    egui::vec2(1100., 1900.)
+                },
             )),
             events,
             ..Default::default()
@@ -94,7 +115,8 @@ impl Editor {
         assert_eq!((instance.as_str(), base), ("studio", expected_revision));
         assert_eq!(*config, self.app.draft);
         assert!(self.job().is_none());
-        let mut next = state(&instance, base + 1);
+        let mut next = self.app.state.clone().unwrap();
+        next.revision = base + 1;
         next.config = *config;
         next.persisted = false;
         next
@@ -138,11 +160,9 @@ fn a_click_and_close_in_the_same_frame_wait_for_the_saved_revision() {
     assert!(e.job().is_none(), "no duplicate update or premature Save");
     let out = e.reply(Output::DraftResult(Ok(Box::new(ack.clone()))));
     assert!(!sent(&out, ViewportCommand::Close));
-    assert!(matches!(e.job(), Some(Job::Request(Request::Save))));
-    assert!(!sent(
-        &e.reply(Output::Bad("写入失败".into())),
-        ViewportCommand::Close
-    ));
+    assert!(e.job().is_none(), "closing must not send an unguarded Save");
+    ack.diagnostic = Some("保存失败".into());
+    assert!(!sent(&e.status(ack.clone()), ViewportCommand::Close));
     assert!(e.job().is_none());
     ack.persisted = true;
     assert!(sent(&e.status(ack), ViewportCommand::Close));
@@ -181,7 +201,7 @@ fn a_dirty_status_alone_is_not_this_editors_draft() {
 }
 
 #[test]
-fn a_restart_or_external_revision_cannot_confirm_the_saved_edit() {
+fn a_restart_or_external_revision_with_different_settings_cannot_confirm_the_saved_edit() {
     for replacement in [state("restart", 8), state("studio", 9)] {
         let mut e = Editor::new();
         e.edit();
@@ -190,11 +210,11 @@ fn a_restart_or_external_revision_cannot_confirm_the_saved_edit() {
         e.reply(Output::DraftResult(Ok(Box::new(ack))));
         assert!(e.job().is_none());
         assert!(sent(&e.draw(true, vec![]), ViewportCommand::CancelClose));
-        assert!(matches!(e.job(), Some(Job::Request(Request::Save))));
-        assert!(!sent(
-            &e.reply(Output::Ack(Box::new(replacement))),
-            ViewportCommand::Close
-        ));
+        assert!(
+            e.job().is_none(),
+            "no unversioned Save before a concurrent edit"
+        );
+        assert!(!sent(&e.status(replacement), ViewportCommand::Close));
         assert!(e.app.draft_conflicted() && e.app.draft.display.flip);
         e.click("返回编辑器", false);
         assert!(matches!(e.app.close, Close::Open));
@@ -250,5 +270,131 @@ fn a_draft_waits_through_disconnect_and_a_saved_status_avoids_a_duplicate_write(
         .unwrap();
     ack.persisted = true;
     assert!(sent(&e.status(ack), ViewportCommand::Close));
+    assert!(e.job().is_none());
+}
+
+#[test]
+fn identical_persisted_settings_confirm_an_accepted_edit_across_revisions() {
+    let mut e = Editor::new();
+    e.edit();
+    e.draw(true, vec![]);
+    let mut ack = e.update(7);
+    e.reply(Output::DraftResult(Ok(Box::new(ack.clone()))));
+    ack.revision += 1;
+    assert!(!sent(&e.status(ack.clone()), ViewportCommand::Close));
+    assert!(!e.app.draft_conflicted());
+    ack.persisted = true;
+    assert!(sent(&e.status(ack), ViewportCommand::Close));
+    assert!(e.job().is_none());
+}
+
+#[test]
+fn identical_settings_on_a_new_daemon_do_not_confirm_the_original_save() {
+    let mut e = Editor::new();
+    e.edit();
+    e.draw(true, vec![]);
+    let ack = e.update(7);
+    e.reply(Output::DraftResult(Ok(Box::new(ack.clone()))));
+    // A daemon serving the endpoint after a restart may have loaded defaults
+    // or be connected to another profile. It cannot confirm the old write.
+    let mut replacement = ack.clone();
+    replacement.instance = "replacement".into();
+    replacement.persisted = true;
+    assert!(!sent(&e.status(replacement), ViewportCommand::Close));
+    assert!(sent(&e.draw(true, vec![]), ViewportCommand::CancelClose));
+    assert!(e.app.draft_conflicted());
+    assert_eq!(e.app.draft, ack.config);
+    assert!(e.job().is_none());
+    e.click("返回编辑器", false);
+    assert!(matches!(e.app.close, Close::Open));
+    assert!(e.app.draft_conflicted());
+    assert!(e.job().is_none());
+}
+
+#[test]
+fn a_different_setting_blocks_close_until_the_entire_accepted_config_matches() {
+    let mut e = Editor::new();
+    e.edit();
+    e.draw(true, vec![]);
+    let mut ack = e.update(7);
+    e.reply(Output::DraftResult(Ok(Box::new(ack.clone()))));
+    ack.persisted = true;
+    let mut other = ack.clone();
+    other.revision += 1;
+    other.config.display.dirty_check ^= true;
+    assert!(!sent(&e.status(other), ViewportCommand::Close));
+    assert!(e.app.draft_conflicted());
+    assert_eq!(e.app.draft, ack.config);
+    ack.revision += 2;
+    assert!(sent(&e.status(ack), ViewportCommand::Close));
+    assert!(e.job().is_none());
+}
+
+#[test]
+fn monitor_waits_for_the_last_preset_even_on_a_same_frame_close() {
+    let mut e = Editor::monitor();
+    assert!(!sent(&e.draw(true, vec![]), ViewportCommand::CancelClose));
+    e.click("切换主题", false);
+    e.click("Flipped", false);
+    let first = e.update(7);
+    assert!(first.config.display.flip);
+    e.click("切换主题", false);
+    let out = e.click("Normal", true);
+    assert!(sent(&out, ViewportCommand::CancelClose));
+    assert!(e.job().is_none());
+    assert!(!sent(
+        &e.reply(Output::DraftResult(Ok(Box::new(first)))),
+        ViewportCommand::Close
+    ));
+    let mut last = e.update(8);
+    assert!(!last.config.display.flip);
+    assert!(!sent(
+        &e.reply(Output::DraftResult(Ok(Box::new(last.clone())))),
+        ViewportCommand::Close
+    ));
+    last.persisted = true;
+    assert!(sent(&e.status(last), ViewportCommand::Close));
+    assert!(e.job().is_none());
+}
+
+#[test]
+fn matching_settings_do_not_replace_a_monitor_receipt_and_reselection_uses_current_state() {
+    let mut e = Editor::monitor();
+    e.click("切换主题", false);
+    assert!(sent(&e.click("Normal", true), ViewportCommand::CancelClose));
+    let mut same = e.update(7);
+    same.persisted = true;
+    assert!(!sent(&e.status(same.clone()), ViewportCommand::Close));
+    assert!(!sent(
+        &e.reply(Output::DraftResult(Err("拒绝".into()))),
+        ViewportCommand::Close
+    ));
+    e.click("返回监视窗", false);
+    assert!(matches!(e.app.close, Close::Open));
+    same.revision += 1;
+    same.config.display.fps = 2;
+    e.status(same);
+    e.click("切换主题", false);
+    assert!(sent(
+        &e.click("Flipped", true),
+        ViewportCommand::CancelClose
+    ));
+    let next = e.update(9);
+    assert!(next.config.display.flip);
+    assert_eq!(next.config.display.fps, 2);
+    e.reply(Output::Offline);
+    assert!(sent(
+        &e.click("放弃等待并关闭", false),
+        ViewportCommand::Close
+    ));
+}
+
+#[test]
+fn the_explicit_save_button_still_sends_save() {
+    let mut e = Editor::new();
+    e.app.view = View::Canvas;
+    e.click("保存", false);
+    e.draw(false, vec![]);
+    assert!(matches!(e.job(), Some(Job::Request(Request::Save))));
     assert!(e.job().is_none());
 }

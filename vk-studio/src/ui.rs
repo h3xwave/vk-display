@@ -90,7 +90,7 @@ struct MediaFlight {
 }
 
 /// The backend state from which the local draft was actually derived.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DraftBase {
     Unloaded,
     Known { instance: String, revision: u64 },
@@ -292,7 +292,7 @@ struct App {
     pending_since: Option<Instant>,
     pending_manual_preset: bool,
     draft_base: Option<DraftBase>,
-    unpersisted: Option<DraftBase>,
+    awaiting_persistence: Option<DraftBase>,
     close: close::Close,
     draft_error: Option<String>,
     media_ticket: u64,
@@ -383,7 +383,7 @@ impl App {
             pending_since: None,
             pending_manual_preset: false,
             draft_base: None,
-            unpersisted: None,
+            awaiting_persistence: None,
             close: close::Close::Open,
             draft_error: None,
             media_ticket: 0,
@@ -604,16 +604,21 @@ impl App {
             self.sensor_page = None;
             self.sensor_refresh = None;
         }
-        // Update accepts a revision before it reaches disk. Keep our copy until
-        // that revision is persisted, even across a daemon restart.
-        if let Some(base) = &self.unpersisted {
-            if !base.matches(&s) {
-                self.draft_base = self.unpersisted.take();
-                self.save_next = false;
-            } else if s.persisted {
-                // A status poll can confirm the write in the same UI pass
-                // as the Update reply, before the queued Save is submitted.
-                self.unpersisted = None;
+        // A later revision of the same daemon can confirm the exact settings
+        // we submitted. Another instance may have loaded defaults or another
+        // profile, so equality alone across an instance change is not proof.
+        if let Some(accepted) = &self.awaiting_persistence {
+            let same_daemon = matches!(
+                accepted, DraftBase::Known { instance, .. } if instance == &s.instance
+            );
+            if same_daemon && s.config == self.draft {
+                self.draft_base = None;
+                if s.persisted {
+                    self.awaiting_persistence = None;
+                    self.save_next = false;
+                }
+            } else {
+                self.draft_base = Some(accepted.clone());
                 self.save_next = false;
             }
         }
@@ -651,11 +656,8 @@ impl App {
                     self.draft_base = Some(DraftBase::from_state(Some(&s)));
                 } else {
                     self.draft_base = None;
-                    self.unpersisted = (!s.persisted).then(|| DraftBase::from_state(Some(&s)));
-                    // A close flushes only the latest accepted draft, never an
-                    // intermediate revision or one already confirmed on disk.
-                    self.save_next |=
-                        !s.persisted && matches!(self.close, close::Close::Waiting(_));
+                    self.awaiting_persistence =
+                        (!s.persisted).then(|| DraftBase::from_state(Some(&s)));
                     self.draft = s.config.clone();
                 }
                 self.apply_status(*s);
@@ -666,7 +668,7 @@ impl App {
     fn mark_draft_edited(&mut self, now: Instant) {
         self.draft_base
             .get_or_insert_with(|| DraftBase::from_state(self.state.as_ref()));
-        self.unpersisted = None;
+        self.awaiting_persistence = None;
         self.pending_since = Some(now);
         self.draft_error = None;
     }
@@ -678,7 +680,7 @@ impl App {
             self.placement_focus = None;
             self.active = self.active.min(self.draft.cards.len().saturating_sub(1));
             self.draft_base = None;
-            self.unpersisted = None;
+            self.awaiting_persistence = None;
             self.draft_error = None;
             self.pending_since = None;
             self.pending_manual_preset = false;
@@ -1778,6 +1780,11 @@ impl App {
                         {
                             self.send(Request::Reconnect);
                         }
+                        let retry = !self.inflight
+                            && (self.draft_conflicted() || self.draft_error.is_some());
+                        if retry {
+                            u.label("尚未确认切换，请重新选择主题。");
+                        }
                         if let Some(state) = self.state.as_ref().filter(|_| self.online) {
                             let mut selected = None;
                             u.menu_button("切换主题", |u| {
@@ -1794,14 +1801,14 @@ impl App {
                                 }
                             });
                             if let Some(p) = selected {
-                                let mut cfg = state.config.clone();
-                                p.apply(&mut cfg);
-                                self.send(Request::Update {
-                                    instance: state.instance.clone(),
-                                    base: state.revision,
-                                    config: Box::new(cfg),
-                                    manual_preset: state.app_pages_ready == Some(true),
-                                });
+                                if retry {
+                                    self.reload_draft();
+                                }
+                                // Even an identical preset may switch away from an app page.
+                                p.apply(&mut self.draft);
+                                self.pending_manual_preset = true;
+                                self.mark_draft_edited(Instant::now());
+                                self.submit_draft(true);
                             }
                         }
                         if u.button("打开编辑器").clicked()
@@ -1820,6 +1827,7 @@ impl App {
                     let h = u.available_height();
                     self.preview(u, paint, h);
                 });
+            self.close_editor(ctx);
             self.schedule_workspace(ctx);
             return;
         }
