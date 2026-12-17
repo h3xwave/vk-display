@@ -1,6 +1,6 @@
 # vk-display 路线图与交付状态
 
-状态快照：核验基线为公开 `master` 的 [`f5f0684`](https://github.com/h3xwave/vk-display/commit/f5f068458b6218c6c7f773a7e08e3574ed62709af2fb5d6124c9ed32b305cfc5)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
+状态快照：核验基线为公开 `master` 的 [`a2341b5`](https://github.com/h3xwave/vk-display/commit/a2341b5b28c6858d4094efa5a1c44a23154b9c0c5de62d932d56a654d062c120)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
 
 产品化旧批次表头的参考基线仍为 [`22d7eb4`](https://github.com/h3xwave/vk-display/commit/22d7eb4b0e3df299a64a5a27b3119a42dfce1c1b93b3c38889204c9526dac936)，包含第四、第五批；第六批 ZIP 已交付，但不计入该旧批次基线，其前置和待验范围见[产品化清单](PRODUCTIZATION.md)。
 
@@ -9,6 +9,8 @@
 组合功耗一期 [`e50cb13`](https://github.com/h3xwave/vk-display/commit/e50cb13f1a9b2231fbe7ba860e44d30022a36aca0b2971db5ff536cafa662b22) 已通过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49797270697) 并合入。Windows 锁屏软件清黑 [`8a3e4f3`](https://github.com/h3xwave/vk-display/commit/8a3e4f339d360bb36e6da46a8a14a21856217975537bec3b2a0ba7756414f06a) 以该提交为父，已通过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49800158943) 并合入。验证覆盖 Windows 原生合成 WTS 会话通知，以及运行实际进程的并发 IPC 和帧模拟；真实 Windows 锁屏和 VK03M 实屏另验。锁屏只读取证修订 [`a6f2f02`](https://github.com/h3xwave/vk-display/commit/a6f2f022e9237c3b8886ab2c5bcabbb5136a0ed21d63f8ef58097694f4d78f8b) 已通过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49807041439) 并合入；已验证的是软件状态及模拟，不能据此判断屏幕是否点亮。
 
 ## 五类验收缺口对照
+
+[PR #30](https://github.com/h3xwave/vk-display/pull/30) 仅文档，已合入；[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50135547721) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50135588289) 均为 4/4，[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50138608808) 另计。
 
 「已有」只指当前主线的软件能力。2026-12-17 使用者有限观察仅记录了点亮和修改组件生效，未记录系统／驱动／构建号或 DPI；方向、拔插、休眠、读数、1 小时资源和 7 天长稳均未验。按[统一验收表](evidence/ACCEPTANCE.md)判定，不用模拟或 CI 代替。
 
@@ -93,6 +95,7 @@
 | P1：本机 CLI 单数值推送一期（仅本次后台运行显式允许；复用认证 IPC，撤销清值、超时显示 --。只读文本卡，公开状态与主题不含本机标记或数值，无新采样；[`e55814e`](https://github.com/h3xwave/vk-display/commit/e55814ef030f0cdb973eb8e178e1bd5420a859a59e169e225abed043041e3be3) 已合入，[同一提交的 Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49850863297) 通过，Windows 覆盖合成 CLI／本机软件画面，不是实体屏验证） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：本机 CLI 固定成对数值推送（[`a75a1cc`](https://github.com/h3xwave/vk-display/commit/a75a1cca51c862213e57654aa4b65fb4ed41ac57bfc8541e64dbe885b19e0adf) 已合入位置参数入口、单独授权、两值同批替换与 15 秒过期；不开放 HTTP、任意键或脚本） | — | — | 已完成 |
 | P1：本机成对数值 CLI 标准输入 JSON（`push-pair --stdin`，最多 1,024 字节，只读取固定数值 `a`、`b`；EOF 后整体校验，沿用权限、原子更新和有效期。不回显原文或数值，不新增外部端点。[PR #11](https://github.com/h3xwave/vk-display/pull/11) 的[候选分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50044603468) 与 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50044691222) 各 4/4，已合入 [`3ac341e`](https://github.com/h3xwave/vk-display/commit/3ac341ea0dde695d7db472205d316ec2f834614d61096feea0601ddc1c4fe9d2)；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50047579150) 4/4，未验真实设备） | GPT‑6.3 Astra | persistent | 已完成 |
+| P1：认证 IPC 的工作配置身份核对（候选，仅返回是否匹配运行实例的启动配置槽；不读取状态、不返回路径或授权、不打开 HTTP；旧端、未知与超时不确认，Windows 原生待验） | GPT‑6.3 Astra | persistent | 进行中 |
 | P2：离线演练 CPU／GPU 卡片下钻（仅 Studio 鼠标演练中点按时读取已有负载、温度和功耗；缺值或快照失效显示 --，恢复后重按。[`9108c6f`](https://github.com/h3xwave/vk-display/commit/9108c6ff0a2abcb11185390896f2b4daeed4ee93af5fec31cc00d3069aded4ad) 已过独立双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49840877858) 并合入；原生覆盖 Studio 合成指针和软件快照，不是 HID，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P2：离线触控演练内存卡详情（Studio 鼠标点按时只读已有已用／总量／使用率，不自行刷新；缺值、过期与擦屏锁沿用现有演练边界，不增采样或实体 HID。[PR #9](https://github.com/h3xwave/vk-display/pull/9) 双审已过，[候选分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50030505219) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50030516857) 各 4/4，已合入 [`b0c2c21`](https://github.com/h3xwave/vk-display/commit/b0c2c21bfe4bb7584a3e6f82166bcb1ff52084a289de6cae4caaba5f16899959)；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50033131141) 4/4。使用 Studio 合成指针，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P2：离线触控演练磁盘容量卡详情（Studio 鼠标点按时只读此卡已绑定卷的盘符／总量／可用空间；自动沿用已有容量卡解析，指定卷缺测不回退，不显示全机读写。[PR #12](https://github.com/h3xwave/vk-display/pull/12) 的[候选分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50048375123) 与 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50048395581) 各 4/4，双审通过后已合入 [`3123f9c`](https://github.com/h3xwave/vk-display/commit/3123f9c3d0c61cdf6fd190f3a04b10c071c2b5344e540015a685b37ce83a2d84)；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50051292494) 单独记录。软件合成指针，不扫描真盘，不接 HID 或 USB） | GPT‑6.3 Astra | persistent | 已完成 |
