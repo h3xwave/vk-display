@@ -108,10 +108,15 @@ jobs:
 
       - name: Install virtual display and CJK fonts
         if: runner.os == 'Linux'
+        timeout-minutes: 25
         run: |
           if ! command -v xvfb-run >/dev/null || ! command -v xauth >/dev/null || ! test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc || ! test -e /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0; then
+            echo "Updating apt indexes for Studio CI"
             sudo apt-get update
+            echo "Installing virtual display and CJK font dependencies"
             sudo apt-get install -y xvfb xauth fonts-noto-cjk libgl1-mesa-dri libxkbcommon-x11-0
+          else
+            echo "Virtual display and CJK font dependencies already available"
           fi
       - name: Native studio on simulated display
         if: runner.os == 'Linux'
