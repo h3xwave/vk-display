@@ -3,10 +3,10 @@
 从源码仓库根目录运行。将**同一个候选版本**的文件放到一个可信、普通、在检查期间不变的本机目录中；不需要管理员、网络、签名私钥或已安装的 VK Display。示例版本和路径仅供替换：
 
 ```powershell
-py -3 -B .\packaging\windows\release_materials.py --version v0.2.0 --directory .\staged-v0.2.0
+cargo run --locked -p vk-packaging -- release-materials --version v0.2.0 --directory .\staged-v0.2.0
 ```
 
-Linux 也可用 `python3 -B packaging/windows/release_materials.py --version v0.2.0 --directory ./staged-v0.2.0` 核对。
+Linux 也可用 `cargo run --locked -p vk-packaging -- release-materials --version v0.2.0 --directory ./staged-v0.2.0` 核对。
 
 | 候选目录内必须有 | 检查内容 |
 | --- | --- |
@@ -32,5 +32,5 @@ Linux 也可用 `python3 -B packaging/windows/release_materials.py --version v0.
 ## 合成测试
 
 ```powershell
-py -3 -B -m unittest discover -s packaging/windows -p test_release_materials.py -v
+cargo test --locked -p vk-packaging
 ```

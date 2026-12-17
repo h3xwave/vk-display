@@ -22,7 +22,7 @@
 
 | 需求块 | 公开基线已合入 | 第六批已交、尚未合入 | 缺口判定 |
 |---|---|---|---|
-| 分发 | 已有[便携包构建](packaging/windows/package_portable.py)、[手动 CI 未签名工件](.github/workflows/check.yml)和[每用户首次安装配方](packaging/windows/INSTALLER.md) | [离线发布材料核对](packaging/windows/RELEASE-MATERIALS.md)看文件与摘要是否一致 | 无正式 Release、签名与更新检查；首次安装原生验收未完成 |
+| 分发 | 已有[便携包构建](tools/README.md#构建便携包)、[手动 CI 未签名工件](.github/workflows/check.yml)和[每用户首次安装配方](packaging/windows/INSTALLER.md) | [离线发布材料核对](packaging/windows/RELEASE-MATERIALS.md)看文件与摘要是否一致 | 无正式 Release、签名与更新检查；首次安装原生验收未完成 |
 | 升级 | [只读预检](packaging/windows/UPGRADE-PREFLIGHT.md)；覆盖前仍须正常退出旧后台 | [只读升级/回滚计划](packaging/windows/UPGRADE_PLAN.md)用指定 SHA 核候选，不执行升级 | 无实际停止/替换/回滚验证，用户配置和运行中异常仍待验 |
 | 自启 | 登录任务、隔离 SYSTEM 开机任务和首次安装包的有限[卸载归属校验](packaging/windows/UNINSTALLER.md) | — | 仍需确认两套自启的归属与清理；不删除用户配置 |
 | 上手 | 只读[连接指引](README.md)及确认归属的模拟后台安全切换/重启 | 沿用已有只读扫描的固定连接判断 | 无自动驱动绑定或一键切换真实 USB |
@@ -104,7 +104,7 @@
 - **REL-4a 便携包预检（已合入，不涉及签名和安装器）**：有写权限的维护者可在 **Actions → Rust off-device checks → Run workflow** 选择可信分支。推送和 PR 仍只构建、验证，不上传便携包。
 - **获取与核验**：在手动运行的 Windows x64 MSVC 构建、解包 smoke 和 SHA-256 复核通过后，从该次运行的 Artifacts 下载 `vk-portable-preflight-<提交>-<尝试号>`（保留 7 天）。解开外层归档，用 `Get-FileHash .\vk-display-*-windows-x64-portable.zip -Algorithm SHA256` 核对**内层** ZIP、同名 `.sha256` 和预检日志。校验值不等于签名；产物按仓库权限可见，不创建标签或 GitHub Release。即便可下载，也不能替代该提交的全部 CI 和真机验收。
 - **REL-4b 离线材料核对（第六批已交，公开基线未合入）**：按[发布材料验单](packaging/windows/RELEASE-MATERIALS.md)核对明确版本的 Setup、便携 ZIP、Release notes 与目录根的 `SHA256SUMS`。只读、不执行归档中的内容；摘要一致不是签名、真实 CI、原生验收或发布批准。
-- **要点**：新增 `release.yml`（tag 触发）；构建矩阵 Win x64；签名；`package_portable.py` 复用；发布前在 runner 上跑安装→启动→升级→卸载 smoke；产物留存与校验和公开。
+- **要点**：新增 `release.yml`（tag 触发）；构建矩阵 Win x64；签名；`vk-packaging package-portable` 复用；发布前在 runner 上跑安装→启动→升级→卸载 smoke；产物留存与校验和公开。
 - **依赖**：REL-1、REL-2。
 - **验收**：`v0.2.0` tag 一次跑通，Release 页面三类产物齐全且校验和可复核。
 
@@ -238,7 +238,7 @@
 
 | ID | 任务 | 说明 | 估算 |
 |---|---|---|---|
-| QA-1 | 真机验收 | 每个里程碑按 `evidence/REAL_MACHINE_GUIDE.md` + `windows_acceptance.py` 走一遍 VK03M/驱动/长稳；第六批已交 QA-1a 的实体锁屏及连续七天匿名手工记录检查，不替代实测 | 2–3 人日/里程碑 |
+| QA-1 | 真机验收 | 每个里程碑按 `evidence/REAL_MACHINE_GUIDE.md` + `vk-evidence windows-acceptance` 走一遍 VK03M/驱动/长稳；第六批已交 QA-1a 的实体锁屏及连续七天匿名手工记录检查，不替代实测 | 2–3 人日/里程碑 |
 | CI-1 | 安装/升级/卸载自动化 smoke | 主线有离线 Setup 清单/载荷检查与手动 Sandbox 计划；真实 Windows runner 安装→升级→卸载和签名验证待做 | 3–5 人日 |
 
 ---

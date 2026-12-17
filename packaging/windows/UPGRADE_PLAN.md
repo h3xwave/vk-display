@@ -7,7 +7,7 @@
 先从你信任的渠道核对候选便携 ZIP 的完整 SHA-256 和构建提交，保留内层 ZIP 和对应的 `.zip.sha256` 文件。它们必须在可信、稳定的本机目录中。以安装所有者的普通 Windows 用户运行，不需要管理员或开网：
 
 ```powershell
-py -3 -B .\packaging\windows\upgrade_plan.py --target "$env:LOCALAPPDATA\Programs\VK Display" --backup "$env:LOCALAPPDATA\Programs\VK Display Backup 0-1-1" --portable-zip "C:\Packages\vk-display-v0.2.0-windows-x64-portable.zip" --revision "<候选便携构建的完整提交号>" --sha256 "<从可信来源独立取得的 64 位 SHA-256>"
+cargo run --locked -p vk-packaging -- upgrade-plan --target "$env:LOCALAPPDATA\Programs\VK Display" --backup "$env:LOCALAPPDATA\Programs\VK Display Backup 0-1-1" --portable-zip "C:\Packages\vk-display-v0.2.0-windows-x64-portable.zip" --revision "<候选便携构建的完整提交号>" --sha256 "<从可信来源独立取得的 64 位 SHA-256>"
 ```
 
 示例中的版本、文件名、提交号和哈希不是预设下载来源。备份路径必须是同卷本机 `Programs` 中**尚未创建**的同级目录，名称为 `VK Display Backup` 或附加普通后缀。候选 ZIP 和其摘要不能放在既有安装、备份计划目录或配置目录内。同版本、降级、预发行版、非普通文件、已有备份、配置冲突、空间不足或无法确认的所有权都会阻止计划。

@@ -1,16 +1,16 @@
 # Windows x64 每用户初装包（REL-2b）
 
-这是**初装配方**，不是正式 Release 或覆盖升级器。无须 REL-2a 的 Python 预检；编译时只接收仓库 `package_portable.py` 已产生的可信 Windows x64 便携 ZIP、同名 `.zip.sha256` 与准确源码提交号。需要 Python 3.11+ 和 [NSIS 3.11](https://nsis.sourceforge.io/)。两种工具可在 Windows 或 Linux 构建机运行；**编译不执行 Windows 安装器**。
+这是**初装配方**，不是正式 Release 或覆盖升级器。无须 REL-2a 的只读预检；编译时只接收仓库 `vk-packaging package-portable` 已产生的可信 Windows x64 便携 ZIP、同名 `.zip.sha256` 与准确源码提交号。需要 Rust 1.88 或更新版本和 [NSIS 3.11](https://nsis.sourceforge.io/)。两种工具可在 Windows 或 Linux 构建机运行；**编译不执行 Windows 安装器**。
 
 ## 构建与校验
 
 在源码仓库根目录运行，例如当前检出正好是生成便携 ZIP 的提交时：
 
 ```powershell
-py -3 -B .\packaging\windows\package_installer.py --portable-zip .\dist\vk-display-v0.1.1-windows-x64-portable.zip --revision (git rev-parse HEAD) --output-dir .\dist\setup
+cargo run --locked -p vk-packaging -- package-installer --portable-zip .\dist\vk-display-v0.1.1-windows-x64-portable.zip --revision (git rev-parse HEAD) --output-dir .\dist\setup
 ```
 
-如 `makensis` 不在 PATH，以 `--makensis` 传完整路径。Linux 使用 `python3`，提交参数可用 `--revision "$(git rev-parse HEAD)"`。输入 ZIP 由其他检出构建时，应传该构建的完整提交号。可加 `--verify-only` 仅校验并临时准备载荷，不需要编译器，也不生成安装包。
+如 `makensis` 不在 PATH，以 `--makensis` 传完整路径。Linux 使用同一 Cargo 命令，提交参数可用 `--revision "$(git rev-parse HEAD)"`。输入 ZIP 由其他检出构建时，应传该构建的完整提交号。可加 `--verify-only` 仅校验并临时准备载荷，不需要编译器，也不生成安装包。
 
 脚本核对外层 ZIP 文件名和摘要、原项目全部包内文件的 SHA-256 清单、构建提交与 x64 Windows 目标，并复核两个 EXE 的可移植性与导入清单。输出独立的 `vk-display-v…-windows-x64-setup.exe` 与同名 `.exe.sha256`，不会覆盖已有输出。安装目录保存原项目许可证及 `SOURCE-AND-NOTICES.zip`，内含对应源码、依赖许可及构建信息。校验值不等于发布者签名；不要使用来源不明的包。本脚本不下载工具或数据，也不发布产物。
 
@@ -25,7 +25,7 @@ py -3 -B .\packaging\windows\package_installer.py --portable-zip .\dist\vk-displ
 ## 验证边界
 
 ```powershell
-py -3 -B -m unittest discover -s packaging/windows -p test_package_installer.py -v
+cargo test --locked -p vk-packaging
 ```
 
 可在隔离 Windows 虚拟机用标准用户手动验收：选择新目录可安装；选择旧版／空目录／便携目录或二次安装应拒绝；设置、启动任务与运行中的其他程序不变；卸载保留配置及额外文件。Linux 的编译、静态检查和载荷夹具不能代替 Windows 运行验收，也不验证设备、原生升级或签名。

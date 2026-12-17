@@ -4,13 +4,13 @@
 
 ## 1. 先做离线验收
 
-需要 Python 3.11+ 和本机可信的 [7-Zip](https://www.7-zip.org/)（推荐 25.01 或更新且支持读取 NSIS 的版本）。Windows PowerShell 示例：
+需要 Rust 1.88 或更新版本和本机可信的 [7-Zip](https://www.7-zip.org/)（推荐 25.01 或更新且支持读取 NSIS 的版本）。Windows PowerShell 示例：
 
 ```powershell
-py -3 -B .\packaging\windows\check_installer.py --setup .\dist\setup\vk-display-v0.1.1-windows-x64-setup.exe --portable-zip .\dist\vk-display-v0.1.1-windows-x64-portable.zip --revision (git rev-parse HEAD)
+cargo run --locked -p vk-packaging -- check-installer --setup .\dist\setup\vk-display-v0.1.1-windows-x64-setup.exe --portable-zip .\dist\vk-display-v0.1.1-windows-x64-portable.zip --revision (git rev-parse HEAD)
 ```
 
-仅在此检出正好是生成便携 ZIP 的提交时使用 `git rev-parse HEAD`；否则传构建记录的完整提交号。安装包和便携 ZIP 都要有同名 `.sha256` sidecar。如 7-Zip 不在 PATH，传 `--seven-zip` 及其完整本机路径；Linux 可用 `python3` 并传 `7z` 或 `7zz`（支持 NSIS）。
+仅在此检出正好是生成便携 ZIP 的提交时使用 `git rev-parse HEAD`；否则传构建记录的完整提交号。安装包和便携 ZIP 都要有同名 `.sha256` sidecar。如 7-Zip 不在 PATH，传 `--seven-zip` 及其完整本机路径；Linux 用同一 Cargo 命令，可传 `7z` 或 `7zz`（支持 NSIS）。
 
 工具核验 Setup 名称、摘要和 PE 的进程清单资源（按 [PE 资源格式](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-rsrc-section) 的数字 ID 查找 RT_MANIFEST/#1，并检查每个数字语言项的 [应用清单](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests) 根版本、基本身份字段和 asInvoker、uiAccess=false 声明）；只在临时目录用 7-Zip 枚举并解包。两个 EXE、许可证、初装说明和随附源码/声明必须与已验证的输入一致；额外载荷（含 `portable.flag` 和用户配置）会拒绝。仅支持这里需要的 PE/应用清单结构；缺失或不一致会拒绝，不从其它资源或字符串推断。这只核对文件的清单声明和字节，不证明 Windows 实际运行权限、插件来源、发布者签名或 Windows 安装结果。临时 System.dll 只核对该条目被允许，不按文件名证明其来源。
 
@@ -25,5 +25,5 @@ py -3 -B .\packaging\windows\check_installer.py --setup .\dist\setup\vk-display-
 ## 合成自测
 
 ```powershell
-py -3 -B -m unittest discover -s packaging/windows -p test_installer_smoke.py -v
+cargo test --locked -p vk-packaging
 ```

@@ -1,10 +1,10 @@
 # Windows 安装／升级预检（REL-2a）
 
-从源码仓库根目录，在**准备安装的 Windows 用户**的 PowerShell 中运行。需要 Python 3.11 或更新版本，不需要管理员权限；这不是随便携包发布的安装器。
+从源码仓库根目录，在**准备安装的 Windows 用户**的 PowerShell 中运行。从源码运行需 Rust 1.88 或更新版本，不需要管理员权限；这不是随便携包发布的安装器。
 
 ```powershell
-py -3 -B .\packaging\windows\upgrade_preflight.py --mode portable --target "$env:LOCALAPPDATA\VK Display Portable"
-py -3 -B .\packaging\windows\upgrade_preflight.py --mode installed --target "$env:LOCALAPPDATA\Programs\VK Display"
+cargo run --locked -p vk-packaging -- upgrade-preflight --mode portable --target "$env:LOCALAPPDATA\VK Display Portable"
+cargo run --locked -p vk-packaging -- upgrade-preflight --mode installed --target "$env:LOCALAPPDATA\Programs\VK Display"
 ```
 
 两条命令分别检查便携解压目录和未来每用户安装版的程序目录。只对**可信且在检查期间保持稳定的本机安装路径**使用此工具。它读取显式指定目录及当前用户 `%APPDATA%\vk-display` 的必要元数据，不读取配置或二进制内容，不扫描进程、退出或启动程序，也不写入目标、配置、注册表或自启项。脚本不主动建立网络连接，但 Windows 的路径重定向或同步行为不由预检控制。
@@ -22,10 +22,10 @@ py -3 -B .\packaging\windows\upgrade_preflight.py --mode installed --target "$en
 ## 验证
 
 ```powershell
-py -3 -B -m unittest discover -s packaging/windows -p test_upgrade_preflight.py -v
+cargo test --locked -p vk-packaging
 ```
 
-Linux 可用 `python3` 替换 `py -3` 来运行合成夹具；原生 Win32 元数据和 CLI 测试只在 Windows 执行。
+Linux 可以运行合成测试；原生 Win32 元数据和 CLI 测试只在 Windows 执行。
 
 ## 已登记安装的升级计划
 

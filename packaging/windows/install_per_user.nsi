@@ -10,7 +10,7 @@ SetCompressor /SOLID lzma
 !include owned_windows_files.nsh
 
 !ifndef INSTALLER_VERSION
-  !error "Build the checked payload with package_installer.py"
+  !error "Build the checked payload with vk-packaging package-installer"
 !endif
 !include owned-build.nsh
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VK Display per-user"

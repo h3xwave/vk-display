@@ -5,7 +5,7 @@
 ## 默认：离线核对嵌入签名的结构
 
 ```powershell
-py -3 -B .\packaging\windows\verify_authenticode.py .\dist\vk-display-v0.1.1-windows-x64-setup.exe
+cargo run --locked -p vk-packaging -- verify-authenticode .\dist\vk-display-v0.1.1-windows-x64-setup.exe
 ```
 
 默认不调用系统信任验证或发起网络请求。它按 [PE 证书表](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-attribute-certificate-table-image-only) 的文件偏移和长度读取 [WIN_CERTIFICATE](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-win_certificate) 中的 PKCS#7 SignedData 外层结构。`NO_EMBEDDED_SIGNATURE` 表示没找到支持的嵌入记录，不表示没有外置目录签名；`EMBEDDED_NOT_VERIFIED` 表示有嵌入记录，**并未**验证签名是否有效、证书链、时间戳或发布者。结构、文件和路径异常会拒绝，不用其他字符串替代检查。默认不返回验证成功状态。
@@ -15,7 +15,7 @@ py -3 -B .\packaging\windows\verify_authenticode.py .\dist\vk-display-v0.1.1-win
 只有在 Windows 上且你接受 **Windows 的证书信任检查可能联网并更新系统管理的证书链缓存**，才同时传入以下两个开关及发布者证书的准确指纹：
 
 ```powershell
-py -3 -B .\packaging\windows\verify_authenticode.py .\dist\vk-display-v0.1.1-windows-x64-setup.exe --native-windows --allow-windows-trust-network --expected-cert-sha256 "<从独立可信渠道取得的发布者证书 DER SHA-256>"
+cargo run --locked -p vk-packaging -- verify-authenticode .\dist\vk-display-v0.1.1-windows-x64-setup.exe --native-windows --allow-windows-trust-network --expected-cert-sha256 "<从独立可信渠道取得的发布者证书 DER SHA-256>"
 ```
 
 指纹是证书 DER 数据的 SHA-256，不是 EXE 的散列，也不一定是证书查看器默认显示的 SHA-1。没有指纹、没有联网许可、没有 Windows 或系统工具不能提供结果时，不会报通过。系统检查只在能核对 64 位系统 Windows PowerShell、绝对系统模块和所需命令来源时使用 [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature?view=powershell-5.1)；不读取用户 PowerShell 配置，不自动加载同名模块，关闭 PowerShell 模块分析缓存，不改信任策略。若 Windows 选用了目录签名，脚本不把它当成此处的嵌入验证。

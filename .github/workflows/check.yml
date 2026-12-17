@@ -28,6 +28,7 @@ jobs:
     env:
       VK_BUILD_COMMIT: ${{ github.sha }}
       VK_TEST_BIN: ${{ matrix.os == 'windows-latest' && 'target/x86_64-pc-windows-msvc/release' || 'target/release' }}
+      VK_EVIDENCE: ${{ matrix.os == 'windows-latest' && './target/release/vk-evidence.exe' || './target/release/vk-evidence' }}
     steps:
       - uses: actions/checkout@v6.0.3
         with:
@@ -38,15 +39,28 @@ jobs:
           components: rustfmt, clippy, rust-docs
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - name: Test application, packaging and evidence crates
+        run: cargo test --locked --workspace
+      - name: Build host packaging and evidence tools
+        run: cargo build --locked --release -p vk-packaging -p vk-evidence
       - name: Build Linux release
         if: runner.os == 'Linux'
-        run: cargo build --locked --workspace --release
+        run: cargo build --locked --release -p vk-daemon -p vk-studio
       - name: Build portable Windows x64 release
         if: runner.os == 'Windows'
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --locked --workspace --release --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release -p vk-daemon -p vk-studio --target x86_64-pc-windows-msvc
+      - name: Verify independently decoded offline wire samples
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          samples=$(mktemp -d "$RUNNER_TEMP/vk-wire.XXXXXX")
+          trap 'rm -rf -- "$samples"' EXIT
+          target/release/vk-daemon render "$samples/preview-90.bmp" "$samples/wire-90.bin" 90
+          target/release/vk-daemon render "$samples/preview-270.bmp" "$samples/wire-270.bin" 270
+          target/release/vk-studio --export-chart "$samples/studio.bmp"
+          ./target/release/vk-evidence check-wire "$samples"
       - name: Verify protected boot script without registering a task
         if: runner.os == 'Windows'
         shell: powershell
@@ -63,43 +77,22 @@ jobs:
           }
       - name: Mock daemon plus editor framebuffer
         timeout-minutes: 2
-        run: python evidence/mock_e2e.py --bin "${{ env.VK_TEST_BIN }}" --portable
-
-      - name: Verify evidence tools and preview calculations
-        run: python -B -m unittest discover -s evidence -p 'test_*.py'
+        run: ${{ env.VK_EVIDENCE }} mock-e2e --bin "${{ env.VK_TEST_BIN }}" --portable
 
       - name: Sample Windows mock daemon and framebuffer latency
         if: runner.os == 'Windows'
         timeout-minutes: 2
-        run: python evidence/measure_preview.py --bin "${{ env.VK_TEST_BIN }}" --daemon-only --seconds 2 --warmup 1 --edits 20
+        run: ./target/release/vk-evidence.exe measure-preview --bin "${{ env.VK_TEST_BIN }}" --daemon-only --seconds 2 --warmup 1 --edits 20
 
       - name: Build and verify Windows portable ZIP (not published)
         if: runner.os == 'Windows'
         timeout-minutes: 5
-        run: python packaging/windows/package_portable.py --bin-dir "${{ env.VK_TEST_BIN }}" --output-dir "${{ runner.temp }}/vk-portable" --revision "${{ github.sha }}" --smoke
+        run: ./target/release/vk-packaging.exe package-portable --bin-dir "${{ env.VK_TEST_BIN }}" --output-dir "${{ runner.temp }}/vk-portable" --revision "${{ github.sha }}" --smoke --evidence-bin "${{ env.VK_EVIDENCE }}"
 
       - name: Recheck the unsigned portable ZIP after smoke (manual preflight)
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
         id: portable_preflight
-        shell: python
-        run: |
-          import hashlib
-          import os
-          from pathlib import Path
-
-          folder = Path(os.environ["RUNNER_TEMP"]) / "vk-portable"
-          packages = list(folder.glob("vk-display-v*-windows-x64-portable.zip"))
-          if len(packages) != 1:
-              raise SystemExit(f"Expected one portable ZIP, found {len(packages)}")
-          package = packages[0]
-          with package.open("rb") as stream:
-              digest = hashlib.file_digest(stream, "sha256").hexdigest()
-          sidecar = package.with_suffix(".zip.sha256")
-          if sidecar.read_bytes() != f"{digest}  {package.name}\n".encode("ascii"):
-              raise SystemExit(f"SHA-256 or filename mismatch: {sidecar.name}")
-          print(f"{digest}  {package.name}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"zip={package.name}", file=output)
+        run: ./target/release/vk-packaging.exe verify-portable --output-dir "$env:RUNNER_TEMP/vk-portable" --github-output "$env:GITHUB_OUTPUT"
 
       - name: Keep unsigned portable ZIP and checksum (not a release)
         if: steps.portable_preflight.outcome == 'success'
@@ -125,7 +118,7 @@ jobs:
         timeout-minutes: 2
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
-        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/mock_e2e.py --bin target/release --portable --gui --evidence "${{ runner.temp }}/vk-studio-evidence"
+        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' ./target/release/vk-evidence mock-e2e --bin target/release --portable --gui --evidence "${{ runner.temp }}/vk-studio-evidence"
       - name: Compare native mock Studio with pinned RC2
         id: mock_baseline
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -160,9 +153,9 @@ jobs:
           ) > "$evidence/environment.txt"
           # Use the candidate measurement harness for both binaries on the same runner.
           sample=(--seconds 2 --warmup 2 --edits 20 --context ci-linux-rc2 --build-profile release)
-          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin "$baseline/build/release" "${sample[@]}" --output "$evidence/rc2.json"
-          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin target/release "${sample[@]}" --output "$evidence/candidate.json"
-          if python3 evidence/measure_preview.py compare "$evidence/rc2.json" "$evidence/candidate.json" \
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' ./target/release/vk-evidence measure-preview --bin "$baseline/build/release" "${sample[@]}" --output "$evidence/rc2.json"
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' ./target/release/vk-evidence measure-preview --bin target/release "${sample[@]}" --output "$evidence/candidate.json"
+          if ./target/release/vk-evidence measure-preview compare "$evidence/rc2.json" "$evidence/candidate.json" \
             --before-bin "$baseline/build/release" --after-bin target/release --output "$evidence/comparison.md"; then
             echo 'status=complete' >> "$GITHUB_OUTPUT"
           else
@@ -200,7 +193,7 @@ jobs:
         timeout-minutes: 2
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
-        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 evidence/measure_preview.py --bin target/release --seconds 2 --warmup 2 --edits 20
+        run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' ./target/release/vk-evidence measure-preview --bin target/release --seconds 2 --warmup 2 --edits 20
       - name: Keep native mock Studio screenshots
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7.0.0

@@ -6,10 +6,10 @@
 
 依赖同批 [REL-1a 的固定系统 PowerShell 启动器](AUTHENTICODE.md)：只加载经确认的绝对系统 Utility 模块和命令，不加载用户配置、同名模块或模块分析缓存。不具备此本机安全入口时不查询、只报未确认。
 
-在要核对的普通或便携安装的所有者账户下，使用 64 位 Windows Python。`--daemon` 和 `--config` 必须是任务**原来登记**时所用的准确绝对路径，不是现在另一个副本的路径：
+在要核对的普通或便携安装的所有者账户下，运行 64 位 Windows Rust 构建。`--daemon` 和 `--config` 必须是任务**原来登记**时所用的准确绝对路径，不是现在另一个副本的路径：
 
 ```powershell
-py -3 -B .\packaging\windows\startup_task_plan.py --daemon "$env:LOCALAPPDATA\Programs\VK Display\vk-daemon.exe" --config "$env:APPDATA\vk-display\config.toml"
+cargo run --locked -p vk-packaging -- startup-task-plan --daemon "$env:LOCALAPPDATA\Programs\VK Display\vk-daemon.exe" --config "$env:APPDATA\vk-display\config.toml"
 ```
 
 省略两项参数只核对可选的 SYSTEM 开机项，登录项会标为未确认。登录名称计算支持 ASCII 和不参与大小写映射的常用汉字；对无法精确推导的路径，不猜测、不查询其他任务。无需自动提权；读不到 SYSTEM 项时是未确认，不是不存在。

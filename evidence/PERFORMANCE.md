@@ -29,9 +29,9 @@ Studio「设备与自检 → 推流与传感器配置 → Windows 锁屏时清�
 为这一组环境起一个不含个人信息的标签。只有机器、电源配置、桌面缩放、窗口状态和渲染器设置都一致时，才在两份报告用同一个 `--context`。它不是机器身份证明；脚本不会读取或记录主机名。
 
 ```powershell
-python evidence/measure_preview.py --bin PATH-TO-BASELINE --seconds 60 --warmup 8 --edits 40 --context local-100pct --build-profile release --output before.json
-python evidence/measure_preview.py --bin PATH-TO-NEW-BUILD --seconds 60 --warmup 8 --edits 40 --context local-100pct --build-profile release --output after.json
-python evidence/measure_preview.py compare before.json after.json --before-bin PATH-TO-BASELINE --after-bin PATH-TO-NEW-BUILD --output comparison.md
+cargo run --locked -p vk-evidence -- measure-preview --bin PATH-TO-BASELINE --seconds 60 --warmup 8 --edits 40 --context local-100pct --build-profile release --output before.json
+cargo run --locked -p vk-evidence -- measure-preview --bin PATH-TO-NEW-BUILD --seconds 60 --warmup 8 --edits 40 --context local-100pct --build-profile release --output after.json
+cargo run --locked -p vk-evidence -- measure-preview compare before.json after.json --before-bin PATH-TO-BASELINE --after-bin PATH-TO-NEW-BUILD --output comparison.md
 ```
 
 两次采样都用同一份脚本。报告核对参数、可观察环境、脚本和实际应用的模拟配置摘要；模式、输入或环境不一致，或任一采样阶段没有跑满要求的时长时停止，不输出看似可比的差值。旧版 JSON 缺少这些元数据，需重新采样。已有输出文件不会被覆盖；交替多轮请分别命名。若不再持有两份二进制，可同时省略 `--before-bin` 与 `--after-bin`；报告会明确标记只展示记录的摘要，没有复验文件。两份二进制摘要相同，则比较的是重复采样波动，而不是版本变化。只有实际比较成功才会生成 Markdown。

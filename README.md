@@ -29,7 +29,7 @@
 - 「背景 → 本地壁纸 → 构图」默认是「铺满裁剪」，「完整显示」会将所选裁切区域完整居中。两种构图都可随主题分享；清空壁纸后仍可切回「铺满裁剪」。
 - 卡片的边框、进度条和数值高亮可分别设置 RGBA，也可恢复原有配色。
 - CPU／GPU 卡片的属性检查器可选「副屏高温边框」，默认关闭。显示温度达到阈值时使用所选边框颜色，可选每四秒柔和呼吸一次；低于阈值或缺测恢复常色并停止动画。该设置保存到预设，只影响副屏和预览，不改变采样或系统温度告警。
-- `evidence/`：验证报告、960×360 预览和独立校验脚本。原始样本由下列命令生成。
+- `evidence/`：验证报告和 960×360 预览；[Rust 开发工具](tools/README.md)提供打包、验收及独立校验。原始样本由下列命令生成。
 
 ## 安全试用入口
 
@@ -151,18 +151,18 @@ Studio 的组件栏选择「磁盘容量」，在检查器选择现有盘符。�
 
 ```text
 cargo test --workspace --locked
-cargo build --workspace --release
+cargo build --locked --release -p vk-daemon -p vk-studio
 ```
 
 仓库包含源码和锁文件，依赖在构建时按锁文件获取。使用系统已有 Rust 与目标平台编译工具链。Windows 原生构建需可用 C 工具链以构建静态 libusb；本次 Windows PE 用 GNU 目标交叉构建。第三方依赖各自遵循原许可。[GitHub Actions](https://github.com/h3xwave/vk-display/actions) 运行两平台构建、单测与模拟联调；它不能替代[统一真机验收](evidence/ACCEPTANCE.md)。协议行为依据 [Libre Panel 同型号公开实机记录](https://github.com/syntensa/libre-panel/issues/75)，未复用其项目代码，也未在本次替代该设备验证。
 
 ## 复验双旋向的离线帧
-用 release 构建产物运行下列命令（Windows 版可替换为同名的 `.exe`），最后用 Python 校验。请在新建的 `sample` 目录生成，避免覆盖现有文件。
+用 release 构建产物运行下列命令（Windows 版可替换为同名的 `.exe`），最后用独立的 Rust 工具校验。请在新建的 `sample` 目录生成，避免覆盖现有文件。
 
 ```sh
 mkdir sample
 target/release/vk-daemon render sample/preview-90.bmp sample/wire-90.bin 90
 target/release/vk-daemon render sample/preview-270.bmp sample/wire-270.bin 270
 target/release/vk-studio --export-chart sample/studio.bmp
-python3 evidence/check_wire.py sample
+cargo run --locked -p vk-evidence -- check-wire sample
 ```

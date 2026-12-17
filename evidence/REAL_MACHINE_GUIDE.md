@@ -41,8 +41,8 @@
 在解包后的仓库或工具包目录新开 PowerShell：
 
 ```powershell
-python evidence/windows_acceptance.py init .\win11-a.json --bench W11-A --build 327d746
-python evidence/windows_acceptance.py check .\win11-a.json
+cargo run --locked -p vk-evidence -- windows-acceptance init .\win11-a.json --bench W11-A --build 327d746
+cargo run --locked -p vk-evidence -- windows-acceptance check .\win11-a.json
 ```
 
 将代号和构建号替换为本次实测值。Windows 版本、两个程序版本、面板与驱动栏按事实填写；面板不符就停止，不改成预期内容来通过检查。`init` 只新建 UTF-8 模板，已有文件不会被覆盖。用文本编辑器填写；未做的保留 `未测试`，预检或模拟不能升级成实测。真机结果填 `source`（`真机实测`）、`observation` 和脱敏证据编号 `evidence`（例如 `A-01`）；有时限的通过项还要填实际的 `observed_ms`。不要直接上传录像和主机日志。
@@ -54,8 +54,8 @@ python evidence/windows_acceptance.py check .\win11-a.json
 普通 `init/check` 表单仍记录点亮、方向、拔插、唤醒等项目；它不包含下面两项。已有记录不用转换。准备对可选实体锁屏或七天长稳单独写观察时，在可信本机目录新建陪页：
 
 ```powershell
-python -B evidence/windows_acceptance.py init-followup .\followup.json
-python -B evidence/windows_acceptance.py check-followup .\followup.json
+cargo run --locked -p vk-evidence -- windows-acceptance init-followup .\followup.json
+cargo run --locked -p vk-evidence -- windows-acceptance check-followup .\followup.json
 ```
 
 - `windows` 填 `Windows 10 x64` 或 `Windows 11 x64`，其他系统填 `其他`；只有实际确认本次使用物理 VK03M 才将 `physical_vk03m` 填为 `true`。不采集也不要写入台架编号、构建号、人员、主机、序列号、路径、截图或任何原始证据。
@@ -69,7 +69,7 @@ python -B evidence/windows_acceptance.py check-followup .\followup.json
 先核对目标后台已经在运行。用对应便携包的程序在 PowerShell 生成一个新的本地报告：
 
 ```powershell
-python -B evidence/windows_acceptance.py sample .\status.json --daemon .\portable\vk-daemon.exe --samples 5 --interval 1
+cargo run --locked -p vk-evidence -- windows-acceptance sample .\status.json --daemon .\portable\vk-daemon.exe --samples 5 --interval 1
 ```
 
 启动后台时若指定过独立配置，采样命令也传入同一路径（如 `--config .\test-profile\config.toml`）。默认读 5 次，两次之间等待 1 秒；允许 1–20 次、1–10 秒间隔，每次请求最多等 5 秒。程序只向已有后台调用本机 `ctl status`；不会启动后台、读 USB、发送控制命令、探测设备或改配置。不需要管理员权限，也不会自动上传报告。
@@ -88,13 +88,13 @@ python -B evidence/windows_acceptance.py sample .\status.json --daemon .\portabl
 
 ```powershell
 # 单后台空闲 1 小时
-python -B evidence/sample_soak.py --daemon-pid 1234 --seconds 3600 --interval 5 --output .\idle.jsonl
+cargo run --locked -p vk-evidence -- sample-soak --daemon-pid 1234 --seconds 3600 --interval 5 --output .\idle.jsonl
 
 # 有 Studio 窗口的独立观测；这里示例采样 60 秒
-python -B evidence/sample_soak.py --daemon-pid 1234 --studio-pid 5678 --seconds 60 --interval 1 --output .\studio.jsonl
+cargo run --locked -p vk-evidence -- sample-soak --daemon-pid 1234 --studio-pid 5678 --seconds 60 --interval 1 --output .\studio.jsonl
 
 # 七天连续观测，另开文件
-python -B evidence/sample_soak.py --daemon-pid 1234 --seconds 604800 --interval 30 --output .\soak.jsonl
+cargo run --locked -p vk-evidence -- sample-soak --daemon-pid 1234 --seconds 604800 --interval 30 --output .\soak.jsonl
 ```
 
 输出逐行记录采样参数、样本和总结。同轮 CPU 和工作集分别记录，Windows 可记录句柄，Linux 只作软件资源对照，不当作 Windows 验收。退出码 0 和末行 `status=complete` 只表示请求的采样时段完整，不证明阈值通过或设备没锁死。若缺样、时钟跳变、休眠、PID 退出／复用或手动中断导致结束，保留已有的部分记录，并填写人工事件时间。不要拼成一段“连续七天”。主动休眠／唤醒测试另做，不放在连续长稳运行中。
