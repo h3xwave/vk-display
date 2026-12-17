@@ -33,6 +33,14 @@ pub(super) struct Import {
 }
 
 impl Import {
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn reset_main_slot_input(&mut self) {
+        self.main = SlotInput::default();
+    }
+
     fn input(&mut self, slot: ImageSlot) -> &mut SlotInput {
         match slot {
             ImageSlot::Main => &mut self.main,
@@ -134,6 +142,7 @@ impl App {
         inspector::title(ui, "图片素材设置", paint);
         inspector::section(ui, paint, |ui| {
             self.image_slot_controls(ui, ImageSlot::Main);
+            self.image_reuse_entry(ui);
             let card = &mut self.draft.cards[self.active];
             let [r, g, b, _] = card.accent;
             let image = card.image.get_or_insert_with(Default::default);

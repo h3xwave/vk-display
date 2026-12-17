@@ -10,6 +10,7 @@ mod connection_guide;
 mod diagnostic_export;
 mod dual_fan;
 mod image_card;
+mod image_reuse;
 mod inspector;
 mod local_json;
 mod local_number;
@@ -294,6 +295,7 @@ struct App {
     safe_canvas: safe_canvas::Preview,
     connection_guide: connection_guide::Guide,
     image_import: image_card::Import,
+    image_reuse: Option<image_reuse::Picker>,
     history: History,
     history_step: bool,
     active: usize,
@@ -388,6 +390,7 @@ impl App {
             safe_canvas: safe_canvas::Preview::default(),
             connection_guide: connection_guide::Guide::default(),
             image_import: image_card::Import::default(),
+            image_reuse: None,
             history: History::default(),
             history_step: false,
             active: 0,
@@ -1765,6 +1768,7 @@ impl App {
             return;
         }
         self.poll(ctx);
+        self.prune_image_reuse();
         self.begin_local_banner_input(ctx);
         if self.view != View::Themes {
             self.thumbs.clear();
@@ -2278,6 +2282,7 @@ impl App {
         self.touch_preview
             .show(ctx, paint, self.view == View::Device, touch_reading);
         self.show_software_mode(ctx, paint);
+        self.show_image_reuse(ctx, paint);
         if self.view != View::Canvas {
             self.reset_placement_gesture(ctx);
         }

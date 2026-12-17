@@ -45,7 +45,7 @@
 | P1：字体形态匹配修正（整行及省略号沿用同一所选字体的形态；不改路径授权。[已合入的提交](https://github.com/h3xwave/vk-display/commit/480efc08c486d0defe347dc148f70207bd4e0e65084cb57b4f4567a40b234623)通过双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49887218638)，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：文字卡纯数值等宽一期（可选、默认关闭；只适用于整行 ASCII 数字及正负号、小数点，固定同位数间距并沿用原字形；混排保持原样，自选字体缺字仍走普通系统排版。[已合入的提交](https://github.com/h3xwave/vk-display/commit/daa26623465150b9b57aaccef65bf45df9fc8eae8a2af227821d072d1919041c)通过独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49892729335)，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：带单位及多脚本混排的数字等宽（仍须保留原标点上下文和字形；不是纯数值一期） | — | — | 未开始 |
-| P1：其余图层操作、MP4、自定义字体后续与通用素材库（内置仪表图标不等同于可导入和复用的素材库） | — | — | 未开始 |
+| P1：其余图层操作、MP4、自定义字体后续与通用素材库（候选：只复用当前已保存画布的可见主图引用；不做目录库、素材导入导出或全局检索） | — | — | 部分候选，通用素材库未完成 |
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警） | GPT‑6.3 Astra | persistent | 已完成 |
