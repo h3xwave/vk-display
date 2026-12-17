@@ -75,6 +75,7 @@ CPU 只读取单个可识别的 AMD 或 Intel 封装温度／功耗；多 CPU �
 - 内存和显存：`ram_pct`、`ram_used_gib`、`ram_total_gib`、`vram_used_gib`、`vram_total_gib`。
 - 网络与全机磁盘速率（KiB/s）：`up_kib_s`、`down_kib_s`、`disk_read_kib_s`、`disk_write_kib_s`。
 - `fan_rpm` 和 `fan_pwm`（%）只在有唯一可识别的风扇通道时取值，不猜测多风扇归属。
+- 若已在当前画布的风扇卡明确分配 CPU／GPU 角色，可在文本卡「追加风扇指标」中插入 `#{cpu_fan_rpm}`、`#{gpu_fan_rpm}`（RPM）和 `#{cpu_fan_pwm}`、`#{gpu_fan_pwm}`（%）。每项只读该风扇已有的值；绑定冲突、通道不在当前来源、缺测或过期显示 `--`，不估算、不换风扇。分享主题只保留通用占位符，不携风扇标识或角色绑定；接收端须在该页明确绑定才显示。 旧版 Studio 不认识这些占位符，会显示 `--`。
 
 指标只替换为数字，单位由模板指定。零值正常显示，未知字段或缺测显示 `--`。不解释公式，也不执行脚本或网络请求。
 

@@ -380,6 +380,23 @@ impl Reading {
         matches.next().is_none().then_some(fan)
     }
 
+    /// Resolve exactly the role assigned to an existing fan channel on this page.
+    pub(crate) fn fan_for_role(
+        &self,
+        cards: &[crate::config::Card],
+        role: crate::config::FanRole,
+    ) -> Option<&FanReading> {
+        let mut ids = cards
+            .iter()
+            .filter(|card| card.fan_role() == Some(role))
+            .filter_map(|card| card.instrument.as_ref()?.fan_id.as_deref());
+        let id = ids.next()?;
+        if ids.any(|other| other != id) {
+            return None;
+        }
+        self.selected_fan(Some(id))
+    }
+
     fn sole_fan(&self) -> Option<&FanReading> {
         self.selected_fan(None)
     }
@@ -606,7 +623,8 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
         }
         let metric = card.metric;
         if metric == Metric::Text {
-            return template::expand_card(card, a) != template::expand_card(card, b);
+            return template::expand_page_card(card, &c.cards, a)
+                != template::expand_page_card(card, &c.cards, b);
         }
         if metric == Metric::Disk {
             let (a_capacity, a_io, a_usage) = disk_value(card.disk_letter, a);
@@ -1321,7 +1339,14 @@ impl Renderer {
             }
             let t = card.metric;
             if t == Metric::Text {
-                self.draw_template(b, card, r, card.highlight.unwrap_or(main_ink), c.theme_font);
+                self.draw_template(
+                    b,
+                    card,
+                    &c.cards,
+                    r,
+                    card.highlight.unwrap_or(main_ink),
+                    c.theme_font,
+                );
                 continue;
             }
             if t == Metric::Spectrum {

@@ -388,6 +388,9 @@ impl App {
             .filter(|s| !s.sample_stale)
             .map(|s| &s.reading);
         let fans = reading.map_or(&[][..], |r| r.fans.as_slice());
+        let role_fans = reading.map_or_else(Default::default, |r| {
+            vk_core::monitor::template::RoleFans::from_page(&self.draft.cards, r)
+        });
         let card = &mut self.draft.cards[self.active];
         title(ui, "组件形状与样式", paint);
         section(ui, paint, |u| {
@@ -522,7 +525,7 @@ impl App {
                 ));
             } else if card.metric == Metric::Text {
                 u.push_id(("text_template", self.active), |u| {
-                    text::edit(u, card, reading);
+                    text::edit(u, card, reading, role_fans);
                 });
             } else if card.metric == Metric::Disk {
                 let selected = card
