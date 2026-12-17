@@ -76,6 +76,9 @@ impl ImageCard {
             && self.temperature_swap.as_ref().is_none_or(|rule| {
                 self.supports_temperature_swap()
                     && TemperatureWarning::RANGE_C.contains(&rule.threshold_c)
+                    && rule.ram_threshold_percent.is_none_or(|threshold| {
+                        TemperatureSwap::RAM_THRESHOLD_RANGE.contains(&threshold)
+                    })
                     && (rule.alternate_path.is_empty()
                         || local_format(&rule.alternate_path)
                             .is_some_and(Format::is_static_picture))
@@ -96,13 +99,9 @@ impl ImageCard {
 
     pub(crate) fn selected_alternate(&self, reading: &Reading) -> Option<&str> {
         let rule = self.temperature_swap.as_ref()?;
-        let temperature = match rule.sensor {
-            TemperatureSensor::Cpu => reading.cpu_temp,
-            TemperatureSensor::Gpu => reading.gpu_temp,
-        }?;
         let alternate = self.source(ImageSlot::Alternate)?;
         (self.opacity != 0
-            && temperature >= rule.threshold_c
+            && rule.threshold_met(reading)
             && alternate != self.path
             && self.supports_temperature_swap())
         .then_some(alternate)
@@ -177,14 +176,45 @@ pub enum TemperatureSensor {
 pub struct TemperatureSwap {
     pub sensor: TemperatureSensor,
     pub threshold_c: i16,
+    /// If selected, use this RAM percentage instead of the retained CPU/GPU
+    /// setting; omit it entirely for the original local temperature rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_threshold_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alternate_path: String,
 }
+impl TemperatureSwap {
+    pub const RAM_THRESHOLD_RANGE: std::ops::RangeInclusive<u8> = 0..=100;
+    pub const DEFAULT_RAM_THRESHOLD_PERCENT: u8 = 80;
+
+    fn threshold_met(&self, reading: &Reading) -> bool {
+        if let Some(threshold) = self.ram_threshold_percent {
+            // The daemon clears both display fields when a sample expires.
+            // Compare the exact ratio without overflow or the display card's
+            // rounding/clamping (an impossible reading must not trigger).
+            return reading
+                .ram_used
+                .zip(reading.ram_total)
+                .is_some_and(|(used, total)| {
+                    total > 0
+                        && used <= total
+                        && u128::from(used) * 100 >= u128::from(total) * u128::from(threshold)
+                });
+        }
+        match self.sensor {
+            TemperatureSensor::Cpu => reading.cpu_temp,
+            TemperatureSensor::Gpu => reading.gpu_temp,
+        }
+        .is_some_and(|temperature| temperature >= self.threshold_c)
+    }
+}
+
 impl Default for TemperatureSwap {
     fn default() -> Self {
         Self {
             sensor: TemperatureSensor::Cpu,
             threshold_c: TemperatureWarning::default().threshold_c,
+            ram_threshold_percent: None,
             alternate_path: String::new(),
         }
     }
@@ -250,7 +280,7 @@ fn decode(name: &str, root: &Path, slot: ImageSlot) -> io::Result<Asset> {
     let format = match (slot, local_format(name)) {
         (ImageSlot::Alternate, Some(format)) if format.is_static_picture() => format,
         (ImageSlot::Alternate, _) => {
-            return Err(io::Error::other("高温备用图片仅支持本地静态 PNG 或 SVG"));
+            return Err(io::Error::other("备用图片仅支持本地静态 PNG 或 SVG"));
         }
         (ImageSlot::Main, Some(format)) => format,
         (ImageSlot::Main, None) => {

@@ -4573,6 +4573,47 @@ mod tests {
     }
 
     #[test]
+    fn ram_image_swap_falls_back_when_the_existing_sampling_plan_expires() {
+        use vk_core::{
+            config::{Card, Metric},
+            image_card::{ImageCard, TemperatureSwap},
+        };
+        let cfg = Config {
+            cards: vec![Card {
+                image: Some(ImageCard {
+                    path: "main.png".into(),
+                    temperature_swap: Some(TemperatureSwap {
+                        ram_threshold_percent: Some(75),
+                        alternate_path: "alternate.png".into(),
+                        ..TemperatureSwap::default()
+                    }),
+                    ..ImageCard::default()
+                }),
+                ..Card::metric(Metric::Image)
+            }],
+            ..Config::default()
+        };
+        let mut plan = SamplingPlan::new(&cfg);
+        let mut live = Reading::default();
+        let fresh = plan.waiting_since;
+        let hi = Reading {
+            ram_used: Some(768),
+            ram_total: Some(1024),
+            ..Reading::default()
+        };
+        assert!(plan.apply(plan.epoch, hi.clone(), &mut live, &cfg, fresh, fresh));
+        let before = plan.status_reading(&live);
+        let deadline = fresh + plan.timeout();
+        assert!(!plan.expire(deadline - Duration::from_millis(1), &mut live));
+        assert!(!visible_reading_changed(&cfg, &before, &live));
+        assert!(plan.expire(deadline, &mut live));
+        assert_eq!((live.ram_used, live.ram_total), (None, None));
+        assert!(visible_reading_changed(&cfg, &before, &live));
+        assert!(!plan.apply(plan.epoch, hi.clone(), &mut live, &cfg, fresh, deadline));
+        assert!(plan.apply(plan.epoch, hi, &mut live, &cfg, deadline, deadline));
+    }
+
+    #[test]
     fn clock_refresh_rolls_time_and_date_together_even_without_another_sensor_sample() {
         let mut reading = Reading::default();
         for (before, after) in [

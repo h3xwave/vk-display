@@ -30,6 +30,7 @@ fn settings() -> Config {
                     sensor: TemperatureSensor::Cpu,
                     threshold_c: 80,
                     alternate_path: "alternate.png".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -196,6 +197,80 @@ fn an_unavailable_alternate_falls_back_and_failed_explicit_reload_keeps_each_goo
 }
 
 #[test]
+fn ram_switches_static_pixels_at_the_exact_percent_and_falls_back_for_invalid_readings() {
+    let root = workspace();
+    save(&root, "main.png", MAIN);
+    save(&root, "alternate.png", HOT);
+    let mut cfg = settings();
+    assert!(!cfg.to_toml().unwrap().contains("ram_threshold_percent"));
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.ram_threshold_percent = Some(80);
+    let cfg_text = cfg.to_toml().unwrap();
+    assert!(cfg_text.contains("ram_threshold_percent = 80"));
+    assert_eq!(toml::from_str::<Config>(&cfg_text).unwrap(), cfg);
+    let ram = |ram_used, ram_total| Reading {
+        ram_used,
+        ram_total,
+        // A hot CPU can never turn a RAM rule on when the RAM value is missing.
+        cpu_temp: Some(100),
+        ..Reading::default()
+    };
+    let at_limit = ram(Some(800), Some(1000));
+    let low = ram(Some(799), Some(1000));
+    let above = ram(Some(u64::MAX), Some(u64::MAX));
+    let unavailable = ram(None, Some(1000));
+    let mut renderer = Renderer::new();
+    for (r, expected) in [
+        (&low, MAIN),
+        (&at_limit, HOT),
+        (&above, HOT),
+        (&unavailable, MAIN),
+        (&ram(Some(200), None), MAIN),
+        (&ram(Some(101), Some(100)), MAIN),
+        (&ram(Some(0), Some(0)), MAIN),
+        (&ram(Some(0), Some(100)), MAIN),
+    ] {
+        assert_eq!(center(&mut renderer, &cfg, &root, r), expected);
+        assert_eq!(renderer.next_image_frame(), None);
+    }
+    assert!(visible_reading_changed(&cfg, &low, &at_limit));
+    assert!(!visible_reading_changed(&cfg, &at_limit, &above));
+    assert!(visible_reading_changed(&cfg, &above, &unavailable));
+
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.ram_threshold_percent = Some(101);
+    assert!(cfg.validate().is_err());
+    for (threshold, sample) in [(0, ram(Some(0), Some(10))), (100, above)] {
+        picture_mut(&mut cfg)
+            .temperature_swap
+            .as_mut()
+            .unwrap()
+            .ram_threshold_percent = Some(threshold);
+        assert!(cfg.validate().is_ok());
+        assert_eq!(center(&mut renderer, &cfg, &root, &sample), HOT);
+    }
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.ram_threshold_percent = Some(80);
+    rule.alternate_path = "unavailable.png".into();
+    assert_eq!(center(&mut renderer, &cfg, &root, &at_limit), MAIN);
+    std::fs::write(root.join("broken.png"), b"not a valid photo").unwrap();
+    picture_mut(&mut cfg)
+        .temperature_swap
+        .as_mut()
+        .unwrap()
+        .alternate_path = "broken.png".into();
+    assert_eq!(center(&mut renderer, &cfg, &root, &at_limit), MAIN);
+
+    let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
+    rule.ram_threshold_percent = None;
+    rule.alternate_path = "alternate.png".into();
+    assert_eq!(rule.threshold_c, 80);
+    assert_eq!(center(&mut renderer, &cfg, &root, &unavailable), HOT);
+    assert!(!cfg.to_toml().unwrap().contains("ram_threshold_percent"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
     let root = workspace();
     let old: ImageCard =
@@ -211,7 +286,9 @@ fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
     save(&root, "main-private.png", MAIN);
     picture_mut(&mut cfg).path = root.join("main-private.png").to_str().unwrap().into();
     let rule = picture_mut(&mut cfg).temperature_swap.as_mut().unwrap();
-    // No alternate on disk: neither format may try to package it.
+    // New RAM rules and legacy temperature rules share the same local-only
+    // field. Neither format may encode the rule or try to package the alternate.
+    rule.ram_threshold_percent = Some(82);
     rule.alternate_path = root.join("alternate-private.svg").to_str().unwrap().into();
     let preset = Preset::capture("Local switch".into(), &cfg);
     let json = root.join("shared.json");
@@ -257,6 +334,7 @@ fn old_png_cards_and_portable_themes_do_not_enable_a_local_switch() {
             "main-private.png",
             "alternate-private.svg",
             "temperature_swap",
+            "ram_threshold_percent",
         ] {
             assert!(
                 !bytes

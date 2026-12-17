@@ -205,7 +205,7 @@ impl App {
             }
             if image.supports_temperature_swap() {
                 let mut enabled = image.temperature_swap.is_some();
-                if ui.checkbox(&mut enabled, "按温度切换图片").changed() {
+                if ui.checkbox(&mut enabled, "按读数切换图片").changed() {
                     image.temperature_swap = enabled.then(TemperatureSwap::default);
                     if !enabled {
                         self.image_import.alternate = SlotInput::default();
@@ -213,19 +213,45 @@ impl App {
                 }
                 if let Some(rule) = &mut image.temperature_swap {
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut rule.sensor, TemperatureSensor::Cpu, "CPU 温度");
-                        ui.selectable_value(&mut rule.sensor, TemperatureSensor::Gpu, "GPU 温度");
+                        let temperature = rule.ram_threshold_percent.is_none();
+                        for (sensor, label) in [
+                            (TemperatureSensor::Cpu, "CPU 温度"),
+                            (TemperatureSensor::Gpu, "GPU 温度"),
+                        ] {
+                            if ui
+                                .selectable_label(temperature && rule.sensor == sensor, label)
+                                .clicked()
+                            {
+                                rule.sensor = sensor;
+                                rule.ram_threshold_percent = None;
+                            }
+                        }
+                        if ui.selectable_label(!temperature, "内存占用率").clicked() {
+                            rule.ram_threshold_percent
+                                .get_or_insert(TemperatureSwap::DEFAULT_RAM_THRESHOLD_PERCENT);
+                        }
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("达到或高于");
-                        ui.add(
-                            egui::DragValue::new(&mut rule.threshold_c)
-                                .range(TemperatureWarning::RANGE_C)
-                                .suffix(" °C"),
-                        );
+                        if let Some(percent) = &mut rule.ram_threshold_percent {
+                            ui.add(
+                                egui::DragValue::new(percent)
+                                    .range(TemperatureSwap::RAM_THRESHOLD_RANGE)
+                                    .suffix(" %"),
+                            );
+                        } else {
+                            ui.add(
+                                egui::DragValue::new(&mut rule.threshold_c)
+                                    .range(TemperatureWarning::RANGE_C)
+                                    .suffix(" °C"),
+                            );
+                        }
                         ui.label("时显示备用图");
                     });
-                    ui.small("低于阈值、温度缺测或没有可用的备用图时显示主图。");
+                    ui.small("低于阈值、读数缺测或备用图不可用时显示主图。");
+                    if rule.ram_threshold_percent.is_some() {
+                        ui.small("按未四舍五入的内存占用率判断。需要新版 Studio 和后台；回旧版前请在所有本机画布改回温度或关闭切图。");
+                    }
                     self.image_slot_controls(ui, ImageSlot::Alternate);
                 }
             }
@@ -641,7 +667,7 @@ mod tests {
                 .temperature_swap
                 .is_none()
         );
-        click(&mut app, "按温度切换图片");
+        click(&mut app, "按读数切换图片");
         click(&mut app, "GPU 温度");
         begin_slot_import(&mut app, ImageSlot::Alternate, "alternate.png");
         settle(&mut app);
@@ -683,6 +709,63 @@ mod tests {
             main_preview
         );
         assert!(jobs.try_recv().is_err());
+
+        click(&mut app, "内存占用率");
+        let changed = app.draft.cards[0].image.as_ref().unwrap();
+        let ram_rule = changed.temperature_swap.as_ref().unwrap();
+        assert_eq!(ram_rule.ram_threshold_percent, Some(80));
+        assert_eq!(ram_rule.alternate_path, "alternate.png");
+        assert_eq!(ram_rule.sensor, TemperatureSensor::Gpu);
+        assert!(app.draft.validate().is_ok());
+        assert!(
+            jobs.try_recv().is_err(),
+            "source change uses the normal draft pipeline"
+        );
+        let labels: Vec<_> = frame(&mut app, vec![])
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|label| label == "80 %"), "{labels:?}");
+        assert!(
+            !labels.iter().any(|label| label.ends_with(" °C")),
+            "{labels:?}"
+        );
+        click(&mut app, "80 %");
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        frame(
+            &mut app,
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text("73".into()),
+            ],
+        );
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(
+            app.draft.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .temperature_swap
+                .as_ref()
+                .unwrap()
+                .ram_threshold_percent,
+            Some(73)
+        );
+        click(&mut app, "GPU 温度");
+        assert_eq!(
+            app.draft, with_alternate,
+            "temperature threshold and prior asset are preserved"
+        );
 
         image::RgbaImage::from_pixel(6, 11, image::Rgba([4, 80, 118, 255]))
             .save(root.join("alternate.png"))
@@ -857,7 +940,7 @@ mod tests {
                     .contains("将文字转成路径")
             );
 
-            click(&mut app, "按温度切换图片");
+            click(&mut app, "按读数切换图片");
             begin_slot_import(&mut app, ImageSlot::Alternate, "alternate.png");
             settle(&mut app);
             let mixed_rule = app.draft.cards[0]
