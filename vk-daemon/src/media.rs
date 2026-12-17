@@ -1,3 +1,4 @@
+use crate::media_permission::{Grant, Permission};
 use std::{
     io::Cursor,
     sync::{
@@ -34,6 +35,7 @@ enum Job {
     Poll(u64),
     Control {
         epoch: u64,
+        grant: Grant,
         session: String,
         action: MediaAction,
         deadline: Instant,
@@ -49,7 +51,7 @@ struct Snapshot {
 }
 enum Event {
     Sample(u64, Result<Option<Snapshot>, String>),
-    Control(u64, String, Result<(), Failure>),
+    Control(u64, Grant, String, Result<(), Failure>),
 }
 type MediaLink = (mpsc::SyncSender<Job>, mpsc::Receiver<Event>);
 
@@ -61,6 +63,7 @@ pub struct Media {
     status: String,
     enabled: bool,
     epoch: Arc<AtomicU64>,
+    permission: Arc<Permission>,
     poll_pending: bool,
     control_pending: bool,
 }
@@ -82,9 +85,10 @@ impl Media {
             let (tx, rx) = mpsc::sync_channel(1);
             let (out, read) = mpsc::sync_channel(1);
             let epoch = self.epoch.clone();
+            let permission = self.permission.clone();
             if thread::Builder::new()
                 .name("vk-media".into())
-                .spawn(move || worker(rx, out, epoch))
+                .spawn(move || worker(rx, out, epoch, permission))
                 .is_err()
             {
                 self.status = "媒体线程无法启动".into();
@@ -102,19 +106,29 @@ impl Media {
         }
     }
 
+    pub fn allow_control(&self, allowed: bool) {
+        self.permission.observe(allowed);
+    }
+
     pub fn controls(&self) -> Option<MediaControls> {
+        let grant = self.permission.grant()?;
         let mut controls = self.controls.clone()?;
+        controls.session = grant.bind(&controls.session);
         controls.pending = self.control_pending;
         Some(controls)
     }
 
     pub fn control(&mut self, session: String, action: MediaAction) -> Result<(), &'static str> {
+        let grant = self
+            .permission
+            .grant()
+            .ok_or("当前 Windows 会话未确认解锁")?;
         let caps = self
             .controls
             .as_mut()
             .filter(|_| self.enabled)
             .ok_or("当前无可控制的媒体会话")?;
-        if caps.session != session {
+        if grant.bind(&caps.session) != session {
             return Err("媒体会话已改变，请重新确认");
         }
         if !caps.supports(action) {
@@ -126,7 +140,8 @@ impl Media {
         let (tx, _) = self.link.as_ref().ok_or("媒体线程不可用")?;
         tx.try_send(Job::Control {
             epoch: self.epoch.load(Ordering::Acquire),
-            session,
+            grant,
+            session: caps.session.clone(),
             action,
             deadline: Instant::now() + COMMAND_TIMEOUT,
         })
@@ -169,9 +184,10 @@ impl Media {
                         }
                     }
                 }
-                Ok(Event::Control(generation, session, result)) => {
+                Ok(Event::Control(generation, grant, session, result)) => {
                     self.control_pending = false;
                     if generation == epoch
+                        && self.permission.current(grant)
                         && let Some(caps) = &mut self.controls
                         && caps.session == session
                     {
@@ -292,6 +308,9 @@ fn begin_action(
     if Instant::now() >= deadline {
         return Err(Failure::TimedOut);
     }
+    if !active() {
+        return Err(Failure::SessionChanged);
+    }
     match action {
         MediaAction::Previous => now.TrySkipPreviousAsync(),
         MediaAction::TogglePlayPause => now.TryTogglePlayPauseAsync(),
@@ -349,7 +368,12 @@ fn read_timeline(session: &Session) -> Option<Report> {
     })
 }
 
-fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<AtomicU64>) {
+fn worker(
+    rx: mpsc::Receiver<Job>,
+    out: mpsc::SyncSender<Event>,
+    epoch: Arc<AtomicU64>,
+    permission: Arc<Permission>,
+) {
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
         let _ = out.try_send(Event::Sample(
             epoch.load(Ordering::Acquire),
@@ -392,11 +416,13 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
         }
         let event = match job {
             Job::Control {
+                grant,
                 session,
                 action,
                 deadline,
                 ..
             } => {
+                let active = || active() && permission.current(grant);
                 let result = if unresolved.is_some() {
                     Err(Failure::TimedOut)
                 } else {
@@ -417,7 +443,8 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
                         result
                     })
                 };
-                if matches!(result, Err(Failure::SessionChanged | Failure::TimedOut))
+                if permission.current(grant)
+                    && matches!(result, Err(Failure::SessionChanged | Failure::TimedOut))
                     && current.as_ref().is_some_and(|(token, _)| token == &session)
                 {
                     timeline.invalidate();
@@ -425,7 +452,7 @@ fn worker(rx: mpsc::Receiver<Job>, out: mpsc::SyncSender<Event>, epoch: Arc<Atom
                         current = None;
                     }
                 }
-                Event::Control(generation, session, result)
+                Event::Control(generation, grant, session, result)
             }
             Job::Poll(_) => {
                 let answer = (|| {
@@ -610,9 +637,11 @@ mod tests {
             value: None,
             status: String::new(),
             epoch: Arc::default(),
+            permission: Arc::default(),
             poll_pending: false,
             control_pending: false,
         };
+        media.allow_control(true);
         Harness {
             media,
             work,
@@ -678,39 +707,40 @@ mod tests {
             events,
         } = simulated_worker();
         let mut reading = Reading::default();
+        let shown = media.controls().unwrap().session;
         assert!(
             media
                 .control("wrong-token".into(), MediaAction::Previous)
                 .is_err()
         );
-        assert!(
-            media
-                .control("fixture-token".into(), MediaAction::Next)
-                .is_err()
-        );
+        assert!(media.control(shown.clone(), MediaAction::Next).is_err());
         assert!(work.try_recv().is_err());
 
         for expected in [MediaAction::Previous, MediaAction::TogglePlayPause] {
-            media.control("fixture-token".into(), expected).unwrap();
+            media.control(shown.clone(), expected).unwrap();
             assert!(media.controls().unwrap().pending);
-            assert!(media.control("fixture-token".into(), expected).is_err());
-            match work.try_recv().unwrap() {
+            assert!(media.control(shown.clone(), expected).is_err());
+            let grant = match work.try_recv().unwrap() {
                 Job::Control {
                     epoch: 0,
+                    grant,
                     session,
                     action,
                     deadline,
                 } => {
+                    assert!(media.permission.current(grant));
                     assert_eq!(session, "fixture-token");
                     assert_eq!(action, expected);
                     assert!(deadline > Instant::now());
+                    grant
                 }
                 _ => panic!("not the current simulated request"),
-            }
+            };
             assert!(work.try_recv().is_err());
             events
                 .send(Event::Control(
                     0,
+                    grant,
                     "fixture-token".into(),
                     Err(Failure::NotConfirmed),
                 ))
@@ -729,6 +759,7 @@ mod tests {
             work,
             events,
         } = simulated_worker();
+        let shown = media.controls().unwrap().session;
         // Daemon still shows token A while the worker already read token B.
         events
             .send(Event::Sample(
@@ -746,22 +777,34 @@ mod tests {
                 })),
             ))
             .unwrap();
-        media
-            .control("fixture-token".into(), MediaAction::TogglePlayPause)
-            .unwrap();
-        let Job::Control { epoch, session, .. } = work.try_recv().unwrap() else {
+        media.control(shown, MediaAction::TogglePlayPause).unwrap();
+        let Job::Control {
+            epoch,
+            grant,
+            session,
+            ..
+        } = work.try_recv().unwrap()
+        else {
             panic!("no queued action");
         };
         let mut reading = Reading::default();
         media.pump(&mut reading, &Config::default()); // New observation B arrives before the queued A reply.
         assert!(media.controls().unwrap().pending);
         events
-            .send(Event::Control(epoch, session, Err(Failure::SessionChanged)))
+            .send(Event::Control(
+                epoch,
+                grant,
+                session,
+                Err(Failure::SessionChanged),
+            ))
             .unwrap();
         media.pump(&mut reading, &Config::default());
         let caps = media.controls().unwrap();
         assert!(!caps.pending);
-        assert_eq!(caps.session, "replacement-token");
+        assert_eq!(
+            caps.session,
+            media.permission.grant().unwrap().bind("replacement-token")
+        );
         assert_eq!(caps.error, None);
         assert!(caps.previous && caps.next && caps.toggle);
         assert!(media.control(caps.session, MediaAction::Next).is_ok());
@@ -774,25 +817,92 @@ mod tests {
             work,
             events,
         } = simulated_worker();
-        media
-            .control("fixture-token".into(), MediaAction::Previous)
-            .unwrap();
-        let Job::Control { epoch, .. } = work.try_recv().unwrap() else {
+        let shown = media.controls().unwrap().session;
+        media.control(shown.clone(), MediaAction::Previous).unwrap();
+        let Job::Control { epoch, grant, .. } = work.try_recv().unwrap() else {
             panic!("no action")
         };
         media.request(false);
         assert_ne!(epoch, media.epoch.load(Ordering::Acquire));
         assert!(media.controls().is_none());
-        assert!(
-            media
-                .control("fixture-token".into(), MediaAction::Next)
-                .is_err()
-        );
+        assert!(media.control(shown.clone(), MediaAction::Next).is_err());
         events
-            .send(Event::Control(epoch, "fixture-token".into(), Ok(())))
+            .send(Event::Control(epoch, grant, "fixture-token".into(), Ok(())))
             .unwrap();
         media.pump(&mut Reading::default(), &Config::default());
         assert!(media.controls().is_none());
         assert!(work.try_recv().is_err());
+    }
+
+    #[test]
+    fn lock_and_sleep_revoke_queued_and_late_actions_without_stopping_track_polling() {
+        let Harness {
+            mut media,
+            work,
+            events,
+        } = simulated_worker();
+        let shown = media.controls().unwrap().session;
+        media
+            .control(shown.clone(), MediaAction::TogglePlayPause)
+            .unwrap();
+        let Job::Control {
+            epoch,
+            grant,
+            session,
+            ..
+        } = work.try_recv().unwrap()
+        else {
+            panic!("missing current action");
+        };
+
+        let track = Track {
+            music: Music {
+                title: "Fixture".to_owned(),
+                ..Music::default()
+            },
+            progress: Some(MusicProgress {
+                position_ms: 5_000,
+                duration_ms: 12_000,
+            }),
+        };
+        media.value = Some(track);
+        media.allow_control(false);
+        assert!(media.controls().is_none());
+        assert!(!media.permission.current(grant));
+        assert!(
+            media
+                .control(shown.clone(), MediaAction::TogglePlayPause)
+                .is_err()
+        );
+        // The read-only media worker and its generation are untouched by sleep.
+        media.request(true);
+        assert!(media.enabled && media.control_pending);
+        assert_eq!(media.epoch.load(Ordering::Acquire), epoch);
+        events
+            .send(Event::Control(
+                epoch,
+                grant,
+                session,
+                Err(Failure::SessionChanged),
+            ))
+            .unwrap();
+        media.pump(&mut Reading::default(), &Config::default());
+        assert!(media.controls().is_none());
+        assert_eq!(
+            media.value.as_ref().unwrap().progress.unwrap().position_ms,
+            5_000
+        );
+
+        media.allow_control(true);
+        assert!(!media.permission.current(grant));
+        assert!(media.control(shown, MediaAction::TogglePlayPause).is_err());
+        let fresh = media.controls().unwrap().session;
+        media.control(fresh, MediaAction::TogglePlayPause).unwrap();
+        let Job::Control { grant, .. } = work.try_recv().unwrap() else {
+            panic!("missing newly clicked action");
+        };
+        media.allow_control(false);
+        media.allow_control(true);
+        assert!(!media.permission.current(grant));
     }
 }

@@ -37,6 +37,8 @@ mod lhm;
 #[cfg(windows)]
 mod media;
 #[cfg(any(windows, test))]
+mod media_permission;
+#[cfg(any(windows, test))]
 mod nvml;
 mod sink;
 use std::{env, error::Error, ffi::OsString, io, path::Path, process::ExitCode};

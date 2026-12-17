@@ -1,6 +1,6 @@
 # vk-display 路线图与交付状态
 
-状态快照：核验基线为公开 `master` 的 [`5753124`](https://github.com/h3xwave/vk-display/commit/5753124aec4a34d7565e6f29dc5ce15b82dc6a70ddfab28c83cd6a78bb2bc15c)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
+状态快照：核验基线为公开 `master` 的 [`d496d2b`](https://github.com/h3xwave/vk-display/commit/d496d2ba286ddfd4b4f6a3e150a94fc119d0cd014e916b052880736d0729186f)。已合入的软件、本地或远端候选和实体验收分别记录；原生 CI 不代替设备实测。
 
 产品化旧批次表头的参考基线仍为 [`22d7eb4`](https://github.com/h3xwave/vk-display/commit/22d7eb4b0e3df299a64a5a27b3119a42dfce1c1b93b3c38889204c9526dac936)，包含第四、第五批；第六批 ZIP 已交付，但不计入该旧批次基线，其前置和待验范围见[产品化清单](PRODUCTIZATION.md)。
 
@@ -15,7 +15,7 @@
 | 任务名 | 模型 | effort | 任务状态 |
 |---|---|---|---|
 | 开发优先级、十分钟检查和双审流程 | — | — | 已完成 |
-| CI：Ubuntu 虚拟显示／CJK 依赖安装可观测与限时（[PR #26](https://github.com/h3xwave/vk-display/pull/26) 返修；仅此步 25 分钟硬超时，保持三条阶段日志，不改命令、包、源、失败语义或 GUI/CJK 覆盖。五个健康样本 9–23 秒；[#25 的慢成功样本](https://github.com/h3xwave/vk-display/actions/runs/50109868901/job/154503649180) 下载 74.0 MB 用 19 分 17 秒，整步 19 分 25 秒，随后 GUI 通过；旧 5 分钟会误杀该成功，25 分钟多留 5 分 35 秒。下载慢的原因未确认；不影响已有运行，待独立复审及真实 CI） | GPT‑6.3 Astra | persistent | 进行中 |
+| CI：Ubuntu 虚拟显示／CJK 依赖安装可观测与限时（[PR #26](https://github.com/h3xwave/vk-display/pull/26)；仅此步 25 分钟硬超时，保持三条阶段日志，不改命令、包、源、失败语义或 GUI/CJK 覆盖。五个健康样本 9–23 秒；[#25 的慢成功样本](https://github.com/h3xwave/vk-display/actions/runs/50109868901/job/154503649180) 下载 74.0 MB 用 19 分 17 秒，整步 19 分 25 秒，随后 GUI 通过；旧 5 分钟会误杀该成功，25 分钟多留 5 分 35 秒。下载慢的原因未确认；旧运行不受影响。通过正式双审，[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50116579967) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50116596481) 各 4/4，已合入 `d496d2b`；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50120004457) 另计） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：磁盘读写速率与实时双色渐变（[`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 已通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：后台单帧渲染与编码计时（[PR #3](https://github.com/h3xwave/vk-display/pull/3) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49753743714) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：Studio「设备与自检」显示独立帧耗时（沿用现有状态轮询，分别显示渲染、USB 编码的帧号和微秒；保留 FPS 并区分缺值；[`6a4f129`](https://github.com/h3xwave/vk-display/commit/6a4f1299a9df966d4a57799f3f53569615ad273c9422c5ee3d05a545973a799c) 已过双审与 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49764707891) 并合入） | GPT‑6.3 Astra | persistent | 已完成 |
@@ -27,6 +27,7 @@
 | P0：VK03M 点亮与组件修改（2026-12-17 实机观察：可点亮、组件修改生效；未存档系统、驱动、构建号与 DPI，见[验收表](evidence/ACCEPTANCE.md)） | — | — | 部分完成 |
 | P0：VK03M 方向、拔插、休眠、读数、DPI、资源和 7 天长稳验收 | — | — | 未开始 |
 | P0：Studio 离线方向与色条参照（[PR #22](https://github.com/h3xwave/vk-display/pull/22) 的 `997d611` 通过正式双审，[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50097554878) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50097570551) 各 4/4，已合入 `65c472c`；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50101289059) 核验时运行中。设备与自检复用内置测试图和 0°／180° 变换；入口在设备页末尾，原轮播控制位置不变。离开设备页释放纹理，手动折叠等动画结束后释放。只供软件比对，不写文件或发送设备，不代替 USB 方向及实体屏颜色验收。旧候选曾在 Windows CI 压低轮播开关，返修后复验） | GPT‑6.3 Astra | persistent | 已完成 |
+| P1：Studio 既有 Windows 媒体控制防误触（[PR #27](https://github.com/h3xwave/vk-display/pull/27) 正式候选，已过独立功能与代码预审；原播放／暂停及上／下一曲仍需显式点按。仅在同一 Windows 会话确认活动、可靠解锁且未休眠时接受；锁屏、状态未知、监听中断、会话断开／注销或睡眠撤销未投递指令，恢复必须重新确认并点按。不改只读媒体显示、硬件触控或 IPC 格式；已交给 Windows 的异步操作不承诺撤回。本地 Linux 合成验证通过；Windows GNU Rust 1.88 仅已审相关模块及 Studio 编译，未验 Windows 原生／真实会话或实体。旧基线的[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50116419024)及 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50116481257) 各 4/4；当前组合的正式双审、原生 CI 与合入另验） | GPT‑6.3 Astra | persistent | 进行中 |
 | P0：[Windows 锁屏 opt-in 真机验收](evidence/ACCEPTANCE.md)（分别记录可选关闭行为、锁屏清黑、可靠解锁和手动暂停／清黑；软件状态快照不作实体屏回读） | — | — | 未开始 |
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | 未确认 | 未确认 | 已完成 |
 | P1：实时网络双向波形（现有主线可从 Studio 组件栏「自定义异形」添加网络仪表，卡高至少 94 像素；上传／下载共用量程、保留各 32 个样本，缺测断线、真零留在底线。不改变采样／推流节拍。普通「网络流量」默认只显示数字，旧普通趋势只画下载。仅核对软件，未验真实网卡或 VK03M） | — | — | 已完成 |

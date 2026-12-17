@@ -689,6 +689,8 @@ pub fn run(
         sleep_supported || (!opts.demo && !opts.boot_profile && desktop.has_window());
     let sleep_enabled = |config: &Config| sleep_supported && config.display.blank_on_sleep;
     let mut sleep = SystemSleep::default();
+    #[cfg(windows)]
+    let mut media_session_ready = false;
     let mut automatic_blank = AutomaticBlank::default();
     let output_stopped = |config: &Config, lock: &SessionBlank, sleeping, paused, black| {
         paused
@@ -747,6 +749,8 @@ pub fn run(
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if !opts.demo {
                         session_blank.disconnected();
+                        media_session_ready = false;
+                        media.allow_control(false);
                         spectrum.suspend();
                         volume_notice.stop();
                         controls_changed |= banner.dismiss_volume(&mut renderer);
@@ -758,6 +762,8 @@ pub fn run(
                 Event::SessionLock(locked) => {
                     session_blank.observed(locked);
                     if !session_blank.status().confirmed_unlocked() {
+                        media_session_ready = false;
+                        media.allow_control(false);
                         spectrum.suspend();
                         volume_notice.stop();
                         controls_changed |= banner.dismiss_volume(&mut renderer);
@@ -773,8 +779,16 @@ pub fn run(
                         controls_changed |= banner.dismiss(&mut renderer);
                     }
                 }
+                Event::MediaSessionReady(ready) => {
+                    media_session_ready = ready;
+                    media.allow_control(ready && sleep_supported && !sleep.asleep);
+                }
                 Event::SystemSleep(suspended) => {
                     sleep.observe(suspended, sleep_enabled(&cfg));
+                    if suspended {
+                        media_session_ready = false;
+                    }
+                    media.allow_control(media_session_ready && sleep_supported && !sleep.asleep);
                 }
                 Event::Quit => {
                     crate::managed_exit::disarm(exit_report.as_ref());
@@ -784,6 +798,7 @@ pub fn run(
                     }
                 }
                 Event::SessionEnd(ack) => {
+                    media.allow_control(false);
                     crate::managed_exit::disarm(exit_report.as_ref());
                     session_ack = Some(ack);
                     quit.store(true, Ordering::Relaxed);

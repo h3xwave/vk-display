@@ -17,10 +17,10 @@ use windows_sys::Win32::{
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
         RemoteDesktop::{
-            NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE,
-            WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW,
-            WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
-            WTSUnRegisterSessionNotification,
+            NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS,
+            WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
+            WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
+            WTSSessionInfoEx, WTSUnRegisterSessionNotification,
         },
         Threading::{CREATE_NO_WINDOW, GetCurrentProcessId},
     },
@@ -38,6 +38,8 @@ use windows_sys::Win32::{
 };
 const TRAY: u32 = WM_APP + 17;
 const CLOSE_REQUEST: u32 = WM_APP + 19;
+// Documented WM_WTSSESSION_CHANGE code, not exported by windows-sys.
+const WTS_SESSION_DESKTOP_READY: u32 = 0x0f;
 const ID_OPEN: usize = 10;
 const ID_PAUSE: usize = 11;
 const ID_RECONNECT: usize = 12;
@@ -52,6 +54,7 @@ pub enum Event {
     Preset { shown: Arc<[Preset]>, index: usize },
     Quit,
     SessionLock(SessionLockState),
+    MediaSessionReady(bool),
     SystemSleep(bool),
     SessionEnd(mpsc::SyncSender<()>),
 }
@@ -110,6 +113,28 @@ struct Window {
     power: Option<mpsc::Sender<Event>>,
 }
 
+struct SessionSnapshot {
+    lock: SessionLockState,
+    active: bool,
+}
+
+impl SessionSnapshot {
+    fn from_fields(state: WTS_CONNECTSTATE_CLASS, flags: i32) -> Self {
+        Self {
+            active: state == WTSActive,
+            lock: match flags as u32 {
+                WTS_SESSIONSTATE_LOCK => SessionLockState::Locked,
+                WTS_SESSIONSTATE_UNLOCK => SessionLockState::Unlocked,
+                _ => SessionLockState::Unknown,
+            },
+        }
+    }
+
+    fn media_ready(&self) -> bool {
+        self.active && self.lock == SessionLockState::Unlocked
+    }
+}
+
 struct SessionWatch {
     session: u32,
     registered: Cell<bool>,
@@ -133,21 +158,51 @@ impl SessionWatch {
             }
             self.registered.set(true);
         }
-        // Only once at startup/on the existing resume message. An unknown
-        // snapshot is never interpreted as an unlock.
-        let _ = self.out.send(Event::SessionLock(self.query()));
+        // Preserve the display's existing lock observation. Media also
+        // requires activity evidence from this same startup/resume snapshot.
+        let snapshot = self.query();
+        let _ = self.out.send(Event::SessionLock(snapshot.lock));
+        let _ = self
+            .out
+            .send(Event::MediaSessionReady(snapshot.media_ready()));
     }
 
-    fn notification(&self, state: WPARAM, session: LPARAM) {
+    fn notification(
+        &self,
+        state: WPARAM,
+        session: LPARAM,
+        query: impl FnOnce() -> SessionSnapshot,
+    ) {
         if !self.registered.get() || session != self.session as LPARAM {
             return;
         }
-        let state = match state as u32 {
-            WTS_SESSION_LOCK => SessionLockState::Locked,
-            WTS_SESSION_UNLOCK => SessionLockState::Unlocked,
-            _ => return,
-        };
-        let _ = self.out.send(Event::SessionLock(state));
+        match state as u32 {
+            WTS_SESSION_LOCK => {
+                let _ = self.out.send(Event::MediaSessionReady(false));
+                let _ = self.out.send(Event::SessionLock(SessionLockState::Locked));
+            }
+            WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT | WTS_SESSION_LOGOFF => {
+                let _ = self.out.send(Event::MediaSessionReady(false));
+            }
+            WTS_SESSION_UNLOCK
+            | WTS_CONSOLE_CONNECT
+            | WTS_REMOTE_CONNECT
+            | WTS_SESSION_LOGON
+            | WTS_SESSION_DESKTOP_READY => {
+                if state as u32 == WTS_SESSION_UNLOCK {
+                    let _ = self
+                        .out
+                        .send(Event::SessionLock(SessionLockState::Unlocked));
+                }
+                // Connection events are hints, not proof. Revoke before a
+                // fresh snapshot confirms this session is active and unlocked.
+                let _ = self.out.send(Event::MediaSessionReady(false));
+                let _ = self
+                    .out
+                    .send(Event::MediaSessionReady(query().media_ready()));
+            }
+            _ => {}
+        }
     }
 
     fn stop(&self, hwnd: HWND) {
@@ -158,7 +213,7 @@ impl SessionWatch {
         }
     }
 
-    fn query(&self) -> SessionLockState {
+    fn query(&self) -> SessionSnapshot {
         let mut buf = null_mut();
         let mut bytes = 0;
         let ok = unsafe {
@@ -170,12 +225,15 @@ impl SessionWatch {
                 &mut bytes,
             )
         };
+        let mut snapshot = SessionSnapshot {
+            lock: SessionLockState::Unknown,
+            active: false,
+        };
         if ok == 0 || buf.is_null() {
-            return SessionLockState::Unknown;
+            return snapshot;
         }
-        let mut state = SessionLockState::Unknown;
         let info = buf.cast::<WTSINFOEXW>();
-        // Read just the level, session identity and flags, not name/domain data.
+        // Read only level, identity, activity and flags; no name/domain data.
         if bytes as usize >= size_of::<WTSINFOEXW>()
             && unsafe { addr_of!((*info).Level).read_unaligned() } == 1
             && unsafe { addr_of!((*info).Data.WTSInfoExLevel1.SessionId).read_unaligned() }
@@ -183,14 +241,12 @@ impl SessionWatch {
         {
             let flags =
                 unsafe { addr_of!((*info).Data.WTSInfoExLevel1.SessionFlags).read_unaligned() };
-            state = match flags as u32 {
-                WTS_SESSIONSTATE_LOCK => SessionLockState::Locked,
-                WTS_SESSIONSTATE_UNLOCK => SessionLockState::Unlocked,
-                _ => SessionLockState::Unknown,
-            };
+            let state =
+                unsafe { addr_of!((*info).Data.WTSInfoExLevel1.SessionState).read_unaligned() };
+            snapshot = SessionSnapshot::from_fields(state, flags);
         }
         unsafe { WTSFreeMemory(buf.cast()) };
-        state
+        snapshot
     }
 }
 
@@ -353,7 +409,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     // borrowed. Lock/unlock notifications do not depend on that borrow.
     if msg == WM_WTSSESSION_CHANGE {
         if let Some(lock) = lock {
-            lock.notification(wp, lp);
+            lock.notification(wp, lp, || lock.query());
         }
         return 0;
     }
@@ -769,29 +825,112 @@ mod session_tests {
     }
 
     #[test]
-    fn only_the_registered_own_session_generates_lock_unlock_events() {
+    fn only_the_registered_own_session_changes_desktop_or_media_observations() {
         let (out, events) = mpsc::channel();
         let watch = SessionWatch {
             session: 42,
             registered: Cell::new(false),
             out,
         };
-        watch.notification(WTS_SESSION_LOCK as WPARAM, 42);
+        let no_query = || panic!("this event never queries a session");
+        let unlocked = || SessionSnapshot::from_fields(WTSActive, WTS_SESSIONSTATE_UNLOCK as i32);
+        watch.notification(WTS_SESSION_LOCK as WPARAM, 42, no_query);
         assert!(events.try_recv().is_err());
         watch.registered.set(true);
-        watch.notification(WTS_SESSION_LOCK as WPARAM, 43);
-        watch.notification(WTS_SESSION_LOGOFF as WPARAM, 42);
+        watch.notification(WTS_SESSION_LOCK as WPARAM, 43, no_query);
+        watch.notification(WTS_REMOTE_CONNECT as WPARAM, 43, no_query);
         assert!(events.try_recv().is_err());
-        watch.notification(WTS_SESSION_LOCK as WPARAM, 42);
-        watch.notification(WTS_SESSION_UNLOCK as WPARAM, 42);
+        watch.notification(WTS_SESSION_LOCK as WPARAM, 42, no_query);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::MediaSessionReady(false))
+        ));
         assert!(matches!(
             events.try_recv(),
             Ok(Event::SessionLock(SessionLockState::Locked))
         ));
+        watch.notification(WTS_SESSION_UNLOCK as WPARAM, 42, unlocked);
         assert!(matches!(
             events.try_recv(),
             Ok(Event::SessionLock(SessionLockState::Unlocked))
         ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::MediaSessionReady(false))
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::MediaSessionReady(true))
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn same_live_listener_revokes_media_on_disconnect_and_requires_active_unlocked_snapshot() {
+        use windows_sys::Win32::System::RemoteDesktop::{
+            WTS_SESSIONSTATE_UNKNOWN, WTSConnected, WTSDisconnected,
+        };
+        let (out, events) = mpsc::channel();
+        let watch = SessionWatch {
+            session: 42,
+            registered: Cell::new(true),
+            out,
+        };
+        let ready = || match events.try_recv().unwrap() {
+            Event::MediaSessionReady(ready) => ready,
+            _ => panic!("connection events must not alter lock or display state"),
+        };
+        for event in [
+            WTS_CONSOLE_DISCONNECT,
+            WTS_REMOTE_DISCONNECT,
+            WTS_SESSION_LOGOFF,
+        ] {
+            watch.notification(event as WPARAM, 43, || unreachable!());
+            assert!(events.try_recv().is_err());
+            watch.notification(event as WPARAM, 42, || unreachable!());
+            assert!(!ready());
+        }
+        for (state, flags) in [
+            (WTSConnected, WTS_SESSIONSTATE_UNLOCK),
+            (WTSDisconnected, WTS_SESSIONSTATE_UNLOCK),
+            (WTSActive, WTS_SESSIONSTATE_UNKNOWN),
+            (WTSActive, WTS_SESSIONSTATE_LOCK),
+        ] {
+            watch.notification(WTS_REMOTE_CONNECT as WPARAM, 42, || {
+                SessionSnapshot::from_fields(state, flags as i32)
+            });
+            assert!(!ready());
+            assert!(!ready());
+        }
+        // The listener stays registered and the existing display lock state
+        // can remain unlocked; only the independent media grant is revoked.
+        let permission = crate::media_permission::Permission::default();
+        let mut lock = crate::session_blank::SessionBlank::new(false);
+        lock.observed(SessionLockState::Unlocked);
+        let recover = || SessionSnapshot::from_fields(WTSActive, WTS_SESSIONSTATE_UNLOCK as i32);
+        watch.notification(WTS_SESSION_DESKTOP_READY as WPARAM, 42, recover);
+        assert!(!ready());
+        permission.observe(ready());
+        let before = permission.grant().unwrap();
+
+        watch.notification(WTS_REMOTE_DISCONNECT as WPARAM, 42, || unreachable!());
+        permission.observe(ready());
+        assert!(!permission.current(before));
+        watch.notification(WTS_REMOTE_CONNECT as WPARAM, 42, || {
+            // The first disallow is sent before fetching the snapshot.
+            assert!(!ready());
+            SessionSnapshot::from_fields(WTSConnected, WTS_SESSIONSTATE_UNLOCK as i32)
+        });
+        permission.observe(ready());
+        assert!(permission.grant().is_none());
+        watch.notification(WTS_SESSION_DESKTOP_READY as WPARAM, 42, recover);
+        assert!(!ready());
+        permission.observe(ready());
+        let fresh = permission.grant().unwrap();
+        assert!(!permission.current(before));
+        assert_ne!(before.bind("same-player"), fresh.bind("same-player"));
+        assert!(lock.status().confirmed_unlocked());
+        assert!(watch.registered.get());
         assert!(events.try_recv().is_err());
     }
 }
