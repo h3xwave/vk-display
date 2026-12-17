@@ -57,7 +57,7 @@ impl Session {
         )
     }
 
-    fn press(&mut self, name: &str) {
+    fn position(&mut self, name: &str) -> Option<egui::Pos2> {
         fn find(shape: &egui::Shape, name: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(t) if t.galley.text() == name => {
@@ -69,10 +69,15 @@ impl Session {
         }
         self.frame(Vec::new());
         let output = self.frame(Vec::new());
-        let location = output
+        output
             .shapes
             .iter()
             .find_map(|item| find(&item.shape, name).filter(|p| item.clip_rect.contains(*p)))
+    }
+
+    fn press(&mut self, name: &str) {
+        let location = self
+            .position(name)
             .unwrap_or_else(|| panic!("missing control {name} ({:?})", self.app.error));
         self.frame(click(location));
     }
@@ -110,6 +115,64 @@ fn directory() -> PathBuf {
         .save(path.join("sample.png"))
         .unwrap();
     path
+}
+
+#[test]
+fn keyboard_filter_hides_previous_choice_and_clear_allows_reselection() {
+    let root = directory();
+    let amber = root.join("sample.png");
+    let blue = root.join("blue.png");
+    image::RgbaImage::from_pixel(48, 24, image::Rgba([20, 80, 230, 255]))
+        .save(&blue)
+        .unwrap();
+    let mut s = Session::start(&root, "old.png");
+    let before = s.app.draft.clone();
+    let mut catalog = Catalog::open(&s.app.path).unwrap();
+    for (index, path, name) in [(0, &amber, "Amber"), (1, &blue, "Blue")] {
+        assert_eq!(
+            catalog.insert(path.to_str().unwrap().into()).unwrap(),
+            index
+        );
+        catalog.rename(index, name).unwrap();
+    }
+    drop(catalog);
+    let index = root.join("studio.toml.assets.json");
+    let saved_index = fs::read(&index).unwrap();
+    s.press("主图素材库");
+    assert!(s.position("清除").is_none());
+    s.press("Amber · PNG");
+    s.press(PREVIEW);
+    s.wait();
+    assert!(s.dialog().preview.is_some());
+
+    s.press("搜索素材名称");
+    s.frame(vec![egui::Event::Text("bLu".into())]);
+    assert_eq!(s.dialog().filter, "bLu");
+    assert!(s.dialog().selected.is_none());
+    assert!(s.dialog().preview.is_none());
+    assert!(s.position("Amber · PNG").is_none());
+    assert!(s.position("用作主图").is_none());
+    s.assert_unchanged(&before);
+
+    s.press("Blue · PNG");
+    s.press("清除");
+    assert!(s.dialog().filter.is_empty());
+    assert!(s.dialog().selected.is_none());
+    assert!(s.position("清除").is_none());
+    assert!(s.position("Amber · PNG").is_some());
+    assert!(s.position("Blue · PNG").is_some());
+    assert_eq!(fs::read(&index).unwrap(), saved_index);
+    s.assert_unchanged(&before);
+
+    s.press("Amber · PNG");
+    s.press("用作主图");
+    s.wait();
+    let mut expected = before;
+    expected.cards[0].image.as_mut().unwrap().path = amber.to_str().unwrap().into();
+    assert_eq!(s.app.draft, expected);
+    assert!(amber.is_file() && blue.is_file());
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

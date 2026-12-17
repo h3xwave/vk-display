@@ -168,15 +168,23 @@ impl Dialog {
             }
         });
         ui.separator();
-        if ui
+        let search_changed = ui
             .add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("搜索素材名称")
                     .char_limit(NAME_LIMIT)
                     .desired_width(f32::INFINITY),
             )
-            .changed()
-        {
+            .changed();
+        let clear = !self.filter.is_empty()
+            && ui
+                .small_button("清除")
+                .on_hover_text("只清除搜索词")
+                .clicked();
+        if clear {
+            self.filter.clear();
+        }
+        if search_changed || clear {
             self.select(None);
         }
         let filter = self.filter.trim().to_lowercase();
