@@ -11,6 +11,26 @@ const TOP_PX: usize = 56;
 pub(super) enum Action {
     Return,
     Black,
+    Brightness(Brightness),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Brightness {
+    Quarter,
+    Half,
+    #[default]
+    Full,
+}
+
+impl Brightness {
+    pub(super) fn shade(self) -> Option<egui::Color32> {
+        let alpha = match self {
+            Self::Quarter => 191,
+            Self::Half => 128,
+            Self::Full => return None,
+        };
+        Some(egui::Color32::from_black_alpha(alpha))
+    }
 }
 
 pub(super) fn from_top(gesture: Gesture, flipped: bool) -> bool {
@@ -44,6 +64,7 @@ pub(super) fn show(
     paint: Paint,
     visible: egui::Rect,
     interactive: bool,
+    brightness: Brightness,
 ) -> Option<Action> {
     let height = (ui.spacing().interact_size.y + 16.).min(visible.height());
     let rect = egui::Rect::from_min_size(visible.min, egui::vec2(visible.width(), height));
@@ -67,13 +88,30 @@ pub(super) fn show(
         .add_enabled(interactive, egui::Button::new(RETURN))
         .clicked()
     {
-        Some(Action::Return)
-    } else if row
+        return Some(Action::Return);
+    }
+    if row
         .add_enabled(interactive, egui::Button::new(BLACK))
         .clicked()
     {
-        Some(Action::Black)
-    } else {
-        None
+        return Some(Action::Black);
     }
+    row.label("软件亮度");
+    let mut action = None;
+    for (label, level) in [
+        ("25%", Brightness::Quarter),
+        ("50%", Brightness::Half),
+        ("100%", Brightness::Full),
+    ] {
+        if row
+            .add_enabled(
+                interactive,
+                egui::Button::selectable(brightness == level, label),
+            )
+            .clicked()
+        {
+            action = Some(Action::Brightness(level));
+        }
+    }
+    action
 }
