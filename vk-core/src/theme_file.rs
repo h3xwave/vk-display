@@ -39,6 +39,7 @@ pub(crate) fn strip_local_bindings(theme: &mut Preset) {
     for card in &mut theme.cards {
         crate::monitor::template::strip_local_bindings(&mut card.text_template);
         card.disk_letter = None;
+        card.load_warning = None;
         if let Some(instrument) = &mut card.instrument {
             instrument.fan_id = None;
             instrument.fan_role = None;

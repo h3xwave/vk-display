@@ -608,7 +608,9 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
                 .as_ref()
                 .is_some_and(|image| image.selected_alternate(a) != image.selected_alternate(b));
         }
-        if temperature_warning::hot_rule(card, a) != temperature_warning::hot_rule(card, b) {
+        if temperature_warning::active_border(card, a)
+            != temperature_warning::active_border(card, b)
+        {
             return true;
         }
         let new_history = match chart_history(card, tile) {
@@ -650,10 +652,18 @@ pub fn visible_reading_changed(c: &Config, a: &Reading, b: &Reading) -> bool {
     })
 }
 
-/// Only a configured, visible card that currently exceeds its threshold needs animation.
+/// Whether a configured visible temperature border needs its existing breathing motion.
 pub fn has_breathing_temperature_warnings(config: &Config, reading: &Reading) -> bool {
     config.cards.iter().any(|card| {
         card.visible && temperature_warning::hot_rule(card, reading).is_some_and(|r| r.breathe)
+    })
+}
+
+/// Only a visible card whose active border is configured to breathe needs animation.
+pub fn has_breathing_card_warnings(config: &Config, reading: &Reading) -> bool {
+    config.cards.iter().any(|card| {
+        card.visible
+            && temperature_warning::active_border(card, reading).is_some_and(|r| r.breathes())
     })
 }
 
@@ -1142,6 +1152,10 @@ impl Renderer {
     }
 
     pub fn hold_temperature_breathing(&mut self) {
+        self.hold_card_warning_breathing();
+    }
+
+    pub fn hold_card_warning_breathing(&mut self) {
         self.warning_breathing.hold();
     }
 
@@ -1152,7 +1166,7 @@ impl Renderer {
         root: &Path,
         frame_no: u64,
         instrument_phase: u64,
-        temperature_time: Option<std::time::Instant>,
+        warning_time: Option<std::time::Instant>,
     ) -> &[u8] {
         self.draw_frame(
             c,
@@ -1160,7 +1174,7 @@ impl Renderer {
             root,
             frame_no,
             instrument_phase,
-            temperature_warning::Moment::Live(temperature_time),
+            temperature_warning::Moment::Live(warning_time),
         )
     }
 
