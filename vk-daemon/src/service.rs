@@ -763,6 +763,7 @@ pub fn run(
     let mut new_frames = 0u64;
     let mut new_frame_fps = None;
     let mut effective_fps = 0.;
+    let mut usb_submission_rate = crate::sink::usb_submissions::UsbSubmissionRate::default();
     let (mut ws, mut cpu) = (None, None);
     let mut health_sampler = HealthSampler::default();
     let mut last_device = String::new();
@@ -1096,7 +1097,14 @@ pub fn run(
             updated |= local_json.poll(now, &mut reading);
             local_json.request();
             (ws, cpu) = health_sampler.read(now);
-            let device = sink.health.lock().unwrap().clone();
+            let (device, usb_observation) = {
+                let health = sink.health.lock().unwrap();
+                let usb_observation = health
+                    .usb_submissions
+                    .endpoint()
+                    .map(|point| (point, Instant::now()));
+                (health.clone(), usb_observation)
+            };
             recent_context.observe_health(
                 now,
                 opts.usb && device.fault.is_some(),
@@ -1112,8 +1120,9 @@ pub fn run(
             } else if sent != 0 {
                 last_usb_submit = Some(now);
             }
-            let (render_rate, send_rate) =
-                frame_rates(new_frames, sent, now.duration_since(rate_start));
+            let elapsed = now.duration_since(rate_start);
+            usb_submission_rate.observe(usb_observation);
+            let (render_rate, send_rate) = frame_rates(new_frames, sent, elapsed);
             new_frame_fps = Some(render_rate);
             effective_fps = send_rate;
             new_frames = 0;
@@ -1246,7 +1255,7 @@ pub fn run(
                     + u64::from(
                         changed_in_editor || changes_frozen_black || !cfg.display.dirty_check,
                     );
-                match sink.resume_with_frame(next_no, &frame) {
+                match sink.resume_with_frame(next_no, &frame, next_no != frame_no) {
                     Ok(()) => {
                         paused = false;
                         local_json.bind_output(output_cfg, false, &mut reading);
@@ -1284,12 +1293,12 @@ pub fn run(
                 }
                 previous.copy_from_slice(&frame);
                 if !resume_committed && (!paused || output_black) {
-                    sink.latest(frame_no, &frame, output_black);
+                    sink.latest(frame_no, &frame, output_black, true);
                 }
             } else if !resume_committed && controls_changed && !paused && !output_black {
                 // A mask release still needs a complete replacement even if
                 // the editor's pixels (e.g. a pure black canvas) did not change.
-                sink.latest(frame_no, &frame, false);
+                sink.latest(frame_no, &frame, false, false);
             }
             updated = false;
             controls_changed = false;
@@ -1918,6 +1927,8 @@ pub fn run(
                     cpu,
                     effective_fps,
                     new_frame_fps,
+                    usb_host_submit_fps: usb_submission_rate
+                        .for_endpoint(health.usb_submissions.endpoint()),
                     sample_age_ms: sampling.last_sample.map(|t| t.elapsed().as_millis() as u64),
                     sample_stale: sampling.stale,
                     hwinfo_issue: if sampling.stale || opts.demo || opts.boot_profile {
@@ -3160,10 +3171,10 @@ mod tests {
         let next_no =
             frame_no + u64::from(color != editor_previous || Some(color.as_slice()) != frozen);
         assert_eq!(next_no, frame_no + 1);
-        sink.resume_with_frame(next_no, &color).unwrap();
+        sink.resume_with_frame(next_no, &color, true).unwrap();
         let mut mail = sink.mail.lock().unwrap();
         assert!(!mail.requests.pause);
-        let (published, pixels) = mail.next.take().unwrap();
+        let (published, pixels, _) = mail.next.take().unwrap();
         assert_eq!((published, pixels), (next_no, color));
         assert!(
             !action.stage(true, Some(&editor_previous)),

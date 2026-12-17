@@ -972,7 +972,12 @@ impl App {
                     u.label(RichText::new("VK03M").size(20.).strong());
                     u.label(eyebrow("MS9132 · 960 × 360 · USB HID / Bulk", paint));
                     if let Some(state) = state {
-                        u.label(eyebrow(&frame_rates(state), paint));
+                        u.label(eyebrow(&frame_rates(state), paint))
+                            .on_hover_text(if state.mock {
+                                "模拟输出只计软件流程，不发送 USB。"
+                            } else {
+                                "旧 USB 发送口径包含缓存重发和清黑；新普通画面见下方主机成功提交。"
+                            });
                     }
                 });
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
@@ -1003,6 +1008,21 @@ impl App {
         self.connection_guide.entry(ui, paint);
         ui.add_space(14.);
     }
+    pub(super) fn usb_host_diagnostics(&self, ui: &mut egui::Ui, paint: Paint) {
+        let Some(state) = self.state.as_ref().filter(|_| self.online) else {
+            return;
+        };
+        paint.group(12).show(ui, |u| {
+            u.label(eyebrow("USB 主机提交诊断", paint));
+                u.horizontal_wrapped(|u| {
+                    u.label(format!("配置帧率 {} FPS", state.config.display.fps));
+                    u.label(usb_host_submit_label(state)).on_hover_text(
+                        "同一 USB 连接的最近完整窗口，只计主机成功提交的新普通画面；不含黑帧、缓存重发或保活，不代表实屏反馈。",
+                    );
+                });
+        });
+    }
+
     pub(super) fn global_status(&mut self, ui: &mut egui::Ui, paint: Paint) {
         ui.horizontal(|u| {
             let persisted =
@@ -1469,6 +1489,19 @@ fn frame_stage_label(
     )
 }
 
+fn usb_host_submit_label(state: &State) -> String {
+    if state.mock {
+        return "USB 主机成功提交：--（模拟不发送）".into();
+    }
+    state
+        .usb_host_submit_fps
+        .filter(|fps| fps.is_finite() && *fps >= 0.)
+        .map_or_else(
+            || "USB 主机成功提交：--（尚无同连接窗口）".into(),
+            |fps| format!("USB 主机成功提交：{fps:.1} FPS"),
+        )
+}
+
 fn frame_rates(state: &State) -> String {
     if state.new_frame_fps.is_none() && state.effective_fps == 0. {
         return "等待帧率统计".into();
@@ -1494,7 +1527,10 @@ fn frame_rates(state: &State) -> String {
 mod status_tests {
     use super::*;
     use crate::ui::tests::click;
-    fn find_painted_label(output: &egui::FullOutput, label: &str) -> egui::Rect {
+    fn painted_label_bounds(
+        output: &egui::FullOutput,
+        label: &str,
+    ) -> Option<(egui::Rect, egui::Rect)> {
         fn in_shape(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
             match shape {
                 egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
@@ -1502,18 +1538,108 @@ mod status_tests {
                 _ => None,
             }
         }
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| {
-                let label_rect = in_shape(&shape.shape, label)?;
-                assert!(
-                    shape.clip_rect.expand(0.5).contains_rect(label_rect),
-                    "{label} clipped"
-                );
-                Some(label_rect)
+        output.shapes.iter().find_map(|shape| {
+            let label_rect = in_shape(&shape.shape, label)?;
+            Some((label_rect, shape.clip_rect))
+        })
+    }
+
+    fn find_painted_label(output: &egui::FullOutput, label: &str) -> egui::Rect {
+        let (label_rect, clip) =
+            painted_label_bounds(output, label).unwrap_or_else(|| panic!("{label} not drawn"));
+        assert!(
+            clip.expand(0.5).contains_rect(label_rect),
+            "{label} clipped"
+        );
+        label_rect
+    }
+
+    #[test]
+    fn compact_device_scroll_reaches_both_host_rate_labels() {
+        assert_device_usb_diagnostics(egui::vec2(470., 410.));
+    }
+
+    #[test]
+    fn desktop_device_scroll_distinguishes_unknown_zero_normal_and_mock_host_rate() {
+        assert_device_usb_diagnostics(egui::vec2(1020., 740.));
+    }
+
+    fn assert_device_usb_diagnostics(viewport: egui::Vec2) {
+        use std::cell::Cell;
+
+        let (tx, _jobs) = mpsc::sync_channel(8);
+        let (_backend, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Default::default(), PathBuf::new(), None);
+        app.view = View::Device;
+        let mut state = super::super::tests::state("host-rate", 1);
+        state.mock = false;
+        state.config.display.fps = 17;
+        app.apply_status(state.clone());
+        let ctx = egui::Context::default();
+        let time = Cell::new(0.);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport);
+        let draw = |app: &mut App, events| {
+            time.set(time.get() + 0.1);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time.get()),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let visible = |output: &egui::FullOutput, label| {
+            painted_label_bounds(output, label).is_some_and(|(bounds, clip)| {
+                screen.contains_rect(bounds) && clip.contains_rect(bounds)
             })
-            .unwrap_or_else(|| panic!("{label} not drawn"))
+        };
+        const CONFIG: &str = "配置帧率 17 FPS";
+        const UNKNOWN: &str = "USB 主机成功提交：--（尚无同连接窗口）";
+        let mut output = draw(&mut app, vec![]);
+        assert!(
+            !visible(&output, CONFIG),
+            "new diagnostics start below the operating controls"
+        );
+        for _ in 0..28 {
+            if visible(&output, CONFIG) && visible(&output, UNKNOWN) {
+                break;
+            }
+            draw(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(viewport.x * 0.70, viewport.y * 0.70)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., -135.),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            for _ in 0..3 {
+                draw(&mut app, vec![]);
+            }
+            output = draw(&mut app, vec![]);
+        }
+        assert!(
+            visible(&output, CONFIG) && visible(&output, UNKNOWN),
+            "full diagnostics must be reachable by scrolling at {viewport:?}"
+        );
+        for (mock, rate, label) in [
+            (false, Some(0.), "USB 主机成功提交：0.0 FPS"),
+            (false, Some(4.), "USB 主机成功提交：4.0 FPS"),
+            (true, Some(98.), "USB 主机成功提交：--（模拟不发送）"),
+        ] {
+            state.mock = mock;
+            state.usb_host_submit_fps = rate;
+            app.apply_status(state.clone());
+            let output = draw(&mut app, vec![]);
+            assert!(
+                visible(&output, CONFIG) && visible(&output, label),
+                "whole labels must stay visible at {viewport:?}: {label}"
+            );
+        }
     }
 
     #[test]

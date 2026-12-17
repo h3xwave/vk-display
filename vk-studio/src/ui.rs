@@ -2283,6 +2283,8 @@ impl App {
                                                 panel.hide();
                                             }
                                         }
+                                        // Observability must not push an existing action out of view.
+                                        self.usb_host_diagnostics(ui, paint);
                                     }
                                     _ => unreachable!(),
                                 });
@@ -3040,6 +3042,7 @@ mod tests {
             cpu: None,
             effective_fps: 0.,
             new_frame_fps: None,
+            usb_host_submit_fps: None,
             sample_age_ms: None,
             sample_stale: false,
             hwinfo_issue: None,
