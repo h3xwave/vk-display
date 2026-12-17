@@ -622,34 +622,71 @@ mod tests {
         let ctx = egui::Context::default();
         let paint = Paint::from(true, 0);
         paint.apply(&ctx, true);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(350., 540.));
+        let inspector_width = 246.;
+        let mouse_in_inspector =
+            egui::pos2(screen.right() - inspector_width / 2., screen.center().y);
+        let time = std::cell::Cell::new(0.);
         let frame = |app: &mut App, events| {
+            time.set(time.get() + 0.1);
             ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(350., 850.),
-                    )),
+                    screen_rect: Some(screen),
+                    time: Some(time.get()),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
                     app.poll_image_import(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| app.inspector_ui(ui, paint));
+                    app.draw_desktop_inspector(ctx, paint, inspector_width);
                 },
             )
         };
-        let click = |app: &mut App, label: &str| {
-            let out = frame(app, vec![]);
-            let pos = out
-                .shapes
+        fn visible_label(shape: &egui::Shape, clip: egui::Rect, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let pos = t.visual_bounding_rect().center();
+                    clip.contains(pos).then_some(pos)
+                }
+                egui::Shape::Vec(children) => {
+                    children.iter().find_map(|s| visible_label(s, clip, label))
+                }
+                _ => None,
+            }
+        }
+        let locate = |out: &egui::FullOutput, label: &str| {
+            out.shapes
                 .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.visual_bounding_rect().center())
+                .find_map(|s| visible_label(&s.shape, s.clip_rect, label))
+        };
+        let turn_wheel = |app: &mut App, delta| {
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(mouse_in_inspector),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., delta),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            // Finish wheel smoothing before choosing a position to click.
+            frame(app, vec![]);
+            frame(app, vec![]);
+            frame(app, vec![])
+        };
+        let click = |app: &mut App, label: &str| {
+            let mut pos = locate(&frame(app, vec![]), label);
+            for delta in [-112., 112.] {
+                for _ in 0..12 {
+                    if pos.is_some() {
+                        break;
                     }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("real inspector displays {label}"));
+                    pos = locate(&turn_wheel(app, delta), label);
+                }
+            }
+            let pos = pos.unwrap_or_else(|| panic!("real scrolling inspector can reach {label}"));
             frame(app, crate::ui::tests::click(pos));
         };
         let begin_slot_import = |app: &mut App, slot: ImageSlot, path: &str| {
@@ -1095,18 +1132,15 @@ mod tests {
             );
         }
         app.draft.cards[0].locked = true;
-        let locked = frame(&mut app, vec![]);
-        assert!(
-            !locked
-                .shapes
-                .iter()
-                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if matches!(t.galley.text(), "导入图片" | "重新导入图片")))
-        );
+        let locked = turn_wheel(&mut app, 850.);
+        assert!(locate(&locked, "图层已锁定；在图层选项中解锁后可编辑。").is_some());
+        assert!(locate(&locked, "导入图片").is_none());
+        assert!(locate(&locked, "重新导入图片").is_none());
         app.draft.cards[0].locked = false;
         app.state.as_mut().unwrap().config = app.draft.clone();
         // The active path may be the valid SVG (Windows) or the retained
         // GIF (Linux). Neither may leave a GIF binding on a new static PNG.
-        image::RgbaImage::from_pixel(3, 3, image::Rgba([10, 30, 55, 255]))
+        image::RgbaImage::from_pixel(360, 180, image::Rgba([10, 30, 55, 255]))
             .save(root.join("replacement.png"))
             .unwrap();
         run_import(&mut app, "replacement.png");
@@ -1114,6 +1148,34 @@ mod tests {
         assert_eq!(replacement.path, "replacement.png");
         assert_eq!(replacement.gif_speed_role, None);
         assert_eq!(replacement.gif_speed_bands, None);
+
+        // On both platforms a normal tall thumbnail can leave the backup
+        // import below the initial viewport, as the SVG thumbnail does.
+        assert_eq!(
+            app.image_import.main.preview.as_ref().unwrap().1.size(),
+            [360, 180],
+        );
+        if replacement.temperature_swap.is_some() {
+            click(&mut app, "按读数切换图片");
+        }
+        click(&mut app, "按读数切换图片");
+        let top = turn_wheel(&mut app, 850.);
+        assert!(locate(&top, "图片素材设置").is_some());
+        assert!(
+            locate(&top, "导入备用图").is_none(),
+            "fixture must require scrolling"
+        );
+        begin_slot_import(&mut app, ImageSlot::Alternate, "alternate.png");
+        settle(&mut app);
+        assert_eq!(
+            app.draft.cards[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .source(ImageSlot::Alternate),
+            Some("alternate.png"),
+        );
+        assert!(jobs.try_recv().is_err(), "new path uses the draft pipeline");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
