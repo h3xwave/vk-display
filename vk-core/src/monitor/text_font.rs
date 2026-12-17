@@ -209,6 +209,10 @@ mod tests {
         fullwidth.cards[0].text_template = "温度４８°C，正常".into();
         let ordinary_fullwidth = renderer.render(&fullwidth, &reading, root, 0).to_vec();
         fullwidth.cards[0].text_tabular_units = true;
+        let mut signed = missing.clone();
+        signed.cards[0].text_template = "温度-11.1°C，正常".into();
+        let ordinary_signed = renderer.render(&signed, &reading, root, 0).to_vec();
+        signed.cards[0].text_tabular_units = true;
         let font = TextFont::from_bytes(
             epaint_default_fonts::HACK_REGULAR.to_vec(),
             renderer.text_font_locale().to_owned(),
@@ -234,6 +238,7 @@ mod tests {
         }
         assert_eq!(renderer.render(&missing, &reading, root, 0), fallback);
         assert!(renderer.render(&fullwidth, &reading, root, 0) == ordinary_fullwidth);
+        assert_eq!(renderer.render(&signed, &reading, root, 0), ordinary_signed);
         assert_eq!(cfg.to_toml().unwrap(), settings);
         assert!(renderer.set_text_font(None));
         assert!(!renderer.set_text_font(None));
@@ -442,6 +447,9 @@ mod tests {
             "GPU #{gpu_temp}°C / .5 W",
             "温度４8°C",
             "GPU #{gpu_temp}°C，温度４８°C",
+            "温度-11.5 XYZ",
+            "温度-11.5°C，GPU 17 W",
+            "العربية 温度-11.5°C",
         ] {
             cfg.cards[0].text_template = line.into();
             cfg.cards[0].text_tabular_units = false;
@@ -455,22 +463,27 @@ mod tests {
                 "{line}"
             );
         }
-        cfg.cards[0].text_template = "GPU 11111111111111111111111111111111 W".into();
         cfg.cards[0].placement = Some(CardPlacement {
             x: 8,
             y: 30,
             width: CardPlacement::MIN_WIDTH,
             height: CardPlacement::MIN_HEIGHT,
         });
-        cfg.cards[0].text_tabular_units = false;
-        let elided = renderer
-            .render_live(&cfg, &reading, root, 0, 0, None)
-            .to_vec();
-        cfg.cards[0].text_tabular_units = true;
-        assert_eq!(
-            renderer.render_live(&cfg, &reading, root, 0, 0, None),
-            elided
-        );
+        for line in [
+            "GPU 11111111111111111111111111111111 W",
+            "温度-11111111111111111111111111111.1°C",
+        ] {
+            cfg.cards[0].text_template = line.into();
+            cfg.cards[0].text_tabular_units = false;
+            let elided = renderer
+                .render_live(&cfg, &reading, root, 0, 0, None)
+                .to_vec();
+            cfg.cards[0].text_tabular_units = true;
+            assert_eq!(
+                renderer.render_live(&cfg, &reading, root, 0, 0, None),
+                elided
+            );
+        }
     }
 
     #[test]
@@ -497,12 +510,16 @@ mod tests {
             ("パワー#{gpu_temp} W。", ["11", "88"]),
             ("温度#{gpu_temp}°C，正常", ["１１", "８８"]),
             ("パワー#{gpu_temp} W。", ["１１", "８８"]),
+            ("温度#{gpu_temp}°C，正常", ["-11.1", "-88.8"]),
+            ("パワー#{gpu_temp} W。", ["+11", "+88"]),
+            ("功耗#{gpu_temp} W", ["11.1", "88.8"]),
         ] {
             let fullwidth = !values[0].is_ascii();
+            let signed_or_decimal = values[0].contains(['+', '-', '.']);
             let samples = values.map(|value| {
-                // Metrics still expand to ASCII. A fullwidth sample is ordinary
-                // text typed into the card, not a different sensor formatter.
-                cfg.cards[0].text_template = if fullwidth {
+                // Test typed decimals and signs without changing the existing
+                // sensor formatting. Simple ASCII integers still use live values.
+                cfg.cards[0].text_template = if fullwidth || signed_or_decimal {
                     template.replace("#{gpu_temp}", value)
                 } else {
                     template.into()
@@ -557,9 +574,9 @@ mod tests {
                         (fixed.cache_key.font_id, fixed.cache_key.glyph_id),
                         (natural.font_id, natural.glyph_id)
                     );
-                    if span.contains(&natural.start) {
+                    let ch = line[natural.start..natural.end].chars().next().unwrap();
+                    if span.contains(&natural.start) && (fullwidth || ch.is_ascii_digit()) {
                         if fullwidth {
-                            let ch = line[natural.start..natural.end].chars().next().unwrap();
                             let counterpart =
                                 char::from_digit(u32::from(ch) - u32::from('０'), 10).unwrap();
                             let face = font.get_font(natural.font_id).unwrap();
@@ -585,8 +602,14 @@ mod tests {
                         anchors.push((origin + fixed.x, fixed.y, fixed.cache_key));
                     }
                 }
-                assert_eq!(digit_positions.len(), 2);
-                assert!(digit_positions[0] < digit_positions[1]);
+                assert_eq!(
+                    digit_positions.len(),
+                    value
+                        .chars()
+                        .filter(|ch| fullwidth || ch.is_ascii_digit())
+                        .count()
+                );
+                assert!(digit_positions.windows(2).all(|pair| pair[0] < pair[1]));
                 assert!(columns.0 < columns.1);
                 assert!(!anchors.is_empty());
                 Some((fixed, used, columns, anchors, distinct_fullwidth))
@@ -622,11 +645,22 @@ mod tests {
                             first_fullwidth && second_fullwidth
                         );
                     } else {
-                        println!("software digit and unit pixels verified: {template}");
+                        println!(
+                            "software digits, sign/point, and unit pixels verified: {template}, {values:?}"
+                        );
                     }
                 }
                 [None, None] => {
-                    println!("software ordinary fallback verified: {template}, {values:?}")
+                    if signed_or_decimal && cfg!(target_os = "linux") {
+                        // When the public system CJK package is installed,
+                        // a swallowed layout error is not a pass.
+                        assert!(
+                            !Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+                                .is_file(),
+                            "expected native CJK shaping, not fallback: {template}, {values:?}",
+                        );
+                    }
+                    println!("software ordinary fallback verified: {template}, {values:?}");
                 }
                 _ => panic!("label coverage changed with the digit: {template}"),
             }
