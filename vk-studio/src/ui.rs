@@ -624,6 +624,8 @@ impl App {
             self.frame_timing = None;
             self.text_font_path.clear();
             self.theme_io.clear_font_choice();
+            // Discard a pending/unaccepted import from a previous backend.
+            self.video_import = video_import::VideoImport::default();
         }
         self.alerts
             .observe(self.state.as_ref(), &s, &self.preferences.alerts, poll);

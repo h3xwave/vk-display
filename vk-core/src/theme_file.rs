@@ -45,7 +45,8 @@ pub(crate) fn strip_local_bindings(theme: &mut Preset) {
         }
     }
 }
-/// Only the wallpaper encoder gets to use the original wallpaper path.
+/// Only the static wallpaper encoder gets to use its original path.
+/// Dynamic wallpaper caches are local to the sending profile.
 pub(crate) fn strip_local_paths(theme: &mut Preset) -> String {
     strip_local_bindings(theme);
     for image in theme
@@ -57,7 +58,12 @@ pub(crate) fn strip_local_paths(theme: &mut Preset) -> String {
     }
     theme.visual.as_mut().map_or_else(String::new, |visual| {
         visual.theme_font = None;
-        std::mem::take(&mut visual.background.path)
+        let path = std::mem::take(&mut visual.background.path);
+        if crate::video_wallpaper::is_clip(&path) {
+            String::new()
+        } else {
+            path
+        }
     })
 }
 

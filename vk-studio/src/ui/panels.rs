@@ -597,8 +597,10 @@ impl App {
             u.checkbox(&mut self.theme_io.layout_only, "只分享布局和样式");
             u.small(if self.theme_io.layout_only {
                 "不读取或附带壁纸、图片和字体。导出不覆盖已有文件。"
+            } else if vk_core::video_wallpaper::is_clip(&self.draft.background.path) {
+                "当前动态壁纸仅在本机使用，不随主题导出。组件素材需单独勾选。导出不覆盖已有文件。"
             } else {
-                "包含当前壁纸，组件素材需单独勾选。导出不覆盖已有文件。"
+                "包含当前静态壁纸，组件素材需单独勾选。导出不覆盖已有文件。"
             });
         } else if !self.theme_path.trim().is_empty() {
             u.small("请输入以 .vktheme 结尾的本地路径。");

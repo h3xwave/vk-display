@@ -27,7 +27,7 @@
 | P1：磁盘容量读数与卡片（[PR #1](https://github.com/h3xwave/vk-display/pull/1) 已合入；[原分支 CI](https://github.com/h3xwave/vk-display/actions/runs/49754718158) 和[组合主线 CI](https://github.com/h3xwave/vk-display/actions/runs/49757214148) 均已通过） | 未确认 | 未确认 | 已完成 |
 | P1：[单文件主题包：布局＋静态壁纸](evidence/VK_THEME_PACKAGE.md)（[修订 `4fb18c7`](https://github.com/h3xwave/vk-display/commit/4fb18c78bbb5a7ec49fa307ba5605d7af2068604866acf6312c2f98aa4b4e989) 双审及 [CI](https://github.com/h3xwave/vk-display/actions/runs/49763799495) 已通过，已合入 `master`；保留壁纸通道和位深） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：主题包跨机恢复一期（只打包显式勾选 PNG／SVG 的主图净化副本，不带温度备用。[`f769f19`](https://github.com/h3xwave/vk-display/commit/f769f192ce1e48e753ff32606bb9f1a4137ab326d5268b2f65b59d43e3b366ca) 双审及 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49817515065) 通过，含 Windows 干净配置恢复回归，已合入；实屏未验） | GPT‑6.3 Astra | persistent | 已完成 |
-| P1：主题包跨机恢复后续（主线现有 [`9f8d5c1`](https://github.com/h3xwave/vk-display/commit/9f8d5c1290603b9bc7fd2ce7df141e5cf5f78243ec33103cd0df2e978e924dc7) 可显式打包 GIF 主图，[`35cc82b`](https://github.com/h3xwave/vk-display/commit/35cc82bea98e4f4a95337163e249910d05544300760e4ab739fdd65541c84a3e) 可分别选择静态主备及 CPU/GPU 温度规则。字体仍待，未验实体） | — | — | 进行中 |
+| P1：主题包跨机恢复后续（主线现有 [`9f8d5c1`](https://github.com/h3xwave/vk-display/commit/9f8d5c1290603b9bc7fd2ce7df141e5cf5f78243ec33103cd0df2e978e924dc7) 可显式打包 GIF 主图，[`35cc82b`](https://github.com/h3xwave/vk-display/commit/35cc82bea98e4f4a95337163e249910d05544300760e4ab739fdd65541c84a3e) 可分别选择静态主备及 CPU/GPU 温度规则。字体可在明确授权后随主题恢复，未验实体） | — | — | 进行中 |
 | P1：[本地静态 PNG 图片组件](evidence/PNG_COMPONENT.md)（缩放、不透明度、核对实例与配置版本后同路径重导；主题不附带组件原图或路径。精确版本已双审及原生 CI，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：静态壁纸构图 · 铺满裁剪／完整显示（默认铺满，完整显示将选区居中留黑；路径为空时仍能切回铺满。[`2f18a4a`](https://github.com/h3xwave/vk-display/commit/2f18a4ad605a294b8deb6d980592e332fa9d6a450c7ee98908bb42ca89b7ebb0) 双审和 [Linux/Windows 原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49811779972) 通过并合入；未验实体屏） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：自定义文本卡（绑定现有实时指标，未知和缺测显示 --，不执行公式；精确组合已双审及[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49771122755)，已合入） | GPT‑6.3 Astra | persistent | 已完成 |
@@ -46,7 +46,9 @@
 | P1：字体形态匹配修正（整行及省略号沿用同一所选字体的形态；不改路径授权。[已合入的提交](https://github.com/h3xwave/vk-display/commit/480efc08c486d0defe347dc148f70207bd4e0e65084cb57b4f4567a40b234623)通过双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49887218638)，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：文字卡纯数值等宽一期（可选、默认关闭；只适用于整行 ASCII 数字及正负号、小数点，固定同位数间距并沿用原字形；混排保持原样，自选字体缺字仍走普通系统排版。[已合入的提交](https://github.com/h3xwave/vk-display/commit/daa26623465150b9b57aaccef65bf45df9fc8eae8a2af227821d072d1919041c)通过独立双审和[原生 CI](https://github.com/h3xwave/vk-display/actions/runs/49892729335)，未验实体） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：带单位及多脚本混排的数字等宽（[`8a0dc8a`](https://github.com/h3xwave/vk-display/commit/8a0dc8a087974c9d2f16b7b40f59cb9e91f2332426649872552cd3a96eba6a3f) 已合入识别单位的数字等宽；多脚本及更广混排仍待） | — | — | 进行中 |
-| P1：其余图层操作、MP4、自定义字体后续与通用素材库（[`97dd0a6`](https://github.com/h3xwave/vk-display/commit/97dd0a6ab5d1a9d521aa0bda477bbc119a3e122a11050157c582ea11083619a4) 已合入不移动卡片坐标的纯置底（自动布局将变时拒绝）；第七批候选只复用当前已保存画布的可见主图引用，不做目录库、素材导入导出或全局检索；视频、字体及通用素材库仍待） | — | — | 进行中 |
+| P1：其余图层操作、MP4、自定义字体后续与通用素材库（[`97dd0a6`](https://github.com/h3xwave/vk-display/commit/97dd0a6ab5d1a9d521aa0bda477bbc119a3e122a11050157c582ea11083619a4) 已合入不移动卡片坐标的纯置底（自动布局将变时拒绝）；之后已加入独立素材书签、短视频壁纸及明确授权的嵌入字体；全局扫描、跨机全库分享与其它图层操作不在本轮） | — | — | 进行中 |
+| P1：[本地素材库](evidence/LOCAL_MEDIA.md#素材库)（显式登记命名引用、跨画布复用。移除记录不删除文件；不做全局扫描或跨机素材仓库） | GPT‑6.3 Astra | persistent | 已实现 |
+| P1：[Windows 本地 MP4／WebM 动态壁纸](evidence/LOCAL_MEDIA.md#mp4webm-动态壁纸windows)（显式指定本机解码工具导入受限无声短片；无需解码器播放缓存，不进主题） | GPT‑6.3 Astra | persistent | 已实现软件路径，真机待验 |
 | P1：传感器校准（CPU/GPU 温度与功耗仅校准显示值；[`19776ba`](https://github.com/h3xwave/vk-display/commit/19776ba54e0e54ee97050b543db502cb91babc1ced95697244e630e0384e0ab6) 已合入，双审和 [CI](https://github.com/h3xwave/vk-display/actions/runs/49766762201) 通过） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：CPU/GPU 温度和功耗的本次运行极值（按真实通道记录校准后、未平滑的最小/最大值；不跨后台重启） | GPT‑6.3 Astra | persistent | 已完成 |
 | P1：可选显示平滑（默认关闭，沿用采样节奏；只改变上述四路显示值，不影响原始温度告警） | GPT‑6.3 Astra | persistent | 已完成 |
@@ -83,7 +85,7 @@
 | 优先级 | 依赖和验收 |
 |---|---|
 | P0 · 稳定基础 | 先保证现有模拟链路可复验；帧耗时区分实际渲染、实际编码、无样本和黑帧，不能把不同帧相加。布局和离线手势以回归测试验收。硬件验收单独固定构建、机型和驱动，记录点亮、方向、恢复及数据准确性。 |
-| P1 · 监控与素材 | 在现有稳定的数据和配置接口上添加。覆盖缺值、真实零值、旧配置、重复名称、导入导出和回退；素材缺失不能损坏配置，保存不能阻塞界面。PNG、GIF 和静态 SVG 已合入。SVG 已验证 Windows 固定盘普通文件、透明像素和同路径重导，实体 VK03M 待验。主题包跨机恢复：在没有源文件的干净第二配置中恢复打包的素材；纯布局和带素材均使用同一容器；本地路径、JSON 授权、设备设置不随包。MP4、状态驱动切图另列。 |
+| P1 · 监控与素材 | 在现有稳定的数据和配置接口上添加。覆盖缺值、真实零值、旧配置、重复名称、导入导出和回退；素材缺失不能损坏配置，保存不能阻塞界面。PNG、GIF 和静态 SVG 已合入。SVG 已验证 Windows 固定盘普通文件、透明像素和同路径重导，实体 VK03M 待验。主题包跨机恢复：在没有源文件的干净第二配置中恢复打包的素材；纯布局和带素材均使用同一容器；本地路径、JSON 授权、设备设置不随包。本地短视频播放不等同于将视频打包分享；状态驱动切图另列。 |
 | P2 · 真机交互与场景 | 先确认实体触控报告和坐标边界，再启用真实输入、手势或场景替换。验收包括不抢主屏焦点、合法操作只发生一次，以及断线、误触与锁定时都能安全退出。 |
 | P3 · 自动化与性能增强 | 等可控的输入和推流可观测后，再做系统事件、混音/频谱与突发帧率。用同一台架比较延迟、带宽和资源，再决定是否默认打开。 |
 
