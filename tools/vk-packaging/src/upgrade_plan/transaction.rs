@@ -181,6 +181,54 @@ fn failed_second_commit_restores_first_without_touching_later_files() -> Result<
 }
 
 #[test]
+fn real_persist_failure_rolls_back_and_cleans_stage() -> Result<()> {
+    let disk = seeded()?;
+    let blocked = disk.member("installed", FILES[1]);
+    let held = disk.root.path().join("second-file-before-obstruction");
+    let sentinel = blocked.join("fixture-sentinel");
+    let mut seen = Vec::new();
+    let error = disk
+        .apply(|phase, file| {
+            seen.push((phase, file));
+            if (phase, file) == (Phase::Replace, FILES[1]) {
+                // Prepare a genuine rename conflict after the staged bytes
+                // were written. The hook succeeds; persist must fail next.
+                fs::rename(&blocked, &held).expect("move only the old fixture file");
+                fs::create_dir(&blocked).expect("put a directory at the fixture target");
+                fs::write(&sentinel, b"keep obstruction").expect("make the directory non-empty");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    let failure = error.downcast_ref::<SwitchFailure>().unwrap();
+    assert_eq!(failure.replace.file, FILES[1]);
+    assert!(failure.restores.is_empty());
+    assert_eq!(
+        seen,
+        [
+            (Phase::Replace, FILES[0]),
+            (Phase::Replace, FILES[1]),
+            (Phase::Restore, FILES[0])
+        ]
+    );
+    assert!(blocked.is_dir());
+    assert_eq!(fs::read(&sentinel)?, b"keep obstruction");
+    assert_eq!(fs::read_dir(&blocked)?.count(), 1);
+    for (i, (name, old, new)) in contents().into_iter().enumerate() {
+        let surviving = if i == 1 {
+            held.clone()
+        } else {
+            disk.member("installed", name)
+        };
+        assert_eq!(fs::read(surviving)?, old);
+        assert_eq!(fs::read(disk.member("backup", name))?, old);
+        assert_eq!(fs::read(disk.member("candidate", name))?, new);
+    }
+    // Also counts installed/backup entries, so a leaked stage fails.
+    assert_untouched(&disk)
+}
+
+#[test]
 fn incomplete_candidate_does_not_start_the_switch() -> Result<()> {
     let disk = seeded()?;
     fs::remove_file(disk.member("candidate", FILES[2]))?;

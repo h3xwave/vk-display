@@ -23,4 +23,4 @@ cargo run --locked -p vk-packaging -- upgrade-plan --target "$env:LOCALAPPDATA\P
 
 ## 独立文件替换演练
 
-`cargo test --locked -p vk-packaging upgrade_plan::transaction` 只在测试自行创建的临时目录中运行。它使用固定的虚拟程序、许可证和配置哨兵，不调用上面的命令或安装器。演练先核对备份，再切换三个直接载荷文件；验证正常替换、第二个文件失败后恢复原字节，以及恢复本身失败时同时报告两种错误并保留备份。它不验证进程占用、崩溃持久性、安装登记或 Windows 实际升级。
+`cargo test --locked -p vk-packaging upgrade_plan::transaction` 只在测试自行创建的临时目录中运行。它使用固定的虚拟程序、许可证和配置哨兵，不调用上面的命令或安装器。演练先核对备份，再切换三个直接载荷文件；验证正常替换、第二个文件失败后恢复原字节，以及恢复本身失败时同时报告两种错误并保留备份。另用仅位于夹具中的非空目录挡住第二份文件的最终提交，检查实际文件系统拒绝、暂存清理及恢复。它不验证进程占用、崩溃持久性、安装登记或 Windows 实际升级。
