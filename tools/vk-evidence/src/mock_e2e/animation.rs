@@ -22,11 +22,20 @@ fn gif(repeat: bool, delay: u16) -> Vec<u8> {
 const CALIBRATED_RED: Rgb = [228, 82, 71];
 const CALIBRATED_BLUE: Rgb = [68, 113, 225];
 
+fn wait_for_gif_pixel(
+    expected: Rgb,
+    phase: &'static str,
+    mut pixel: impl FnMut() -> Result<Rgb>,
+) -> Result<()> {
+    until(5.0, 50, || {
+        Ok((pixel().context("capture GIF pixel")? == expected).then_some(()))
+    })
+    .context(phase)
+}
+
 impl Trial<'_> {
-    fn wait_gif(&self, expected: Rgb) -> Result<()> {
-        until(5.0, 50, || {
-            Ok((self.snap()?.pixel(130, 110) == expected).then_some(()))
-        })
+    fn wait_gif(&self, expected: Rgb, phase: &'static str) -> Result<()> {
+        wait_for_gif_pixel(expected, phase, || Ok(self.snap()?.pixel(130, 110)))
     }
 
     fn motion(&self, image: &Value) -> Result<Value> {
@@ -37,37 +46,61 @@ impl Trial<'_> {
         animated["display"]["fps"] = 5.into();
         animated["display"]["color"] = json!({"contrast_pct":75,"gamma_pct":150});
         animated["cards"][0]["image"]["path"] = "motion.gif".into();
-        self.apply(&animated)?;
-        ensure!(self.snap()?.pixel(130, 110) == CALIBRATED_RED);
-        self.wait_gif(CALIBRATED_BLUE)?;
+        self.apply(&animated)
+            .context("GIF motion: apply finite GIF")?;
+        ensure!(
+            self.snap()
+                .context("GIF motion: capture first finite frame")?
+                .pixel(130, 110)
+                == CALIBRATED_RED
+        );
+        self.wait_gif(CALIBRATED_BLUE, "GIF motion: wait for finite final frame")?;
         let terminal = self.state()?;
-        self.unchanged(&terminal, 350)?;
+        self.unchanged(&terminal, 350)
+            .context("GIF motion: verify final frame stays fixed")?;
         let looping = gif(true, 55);
         fs::write(&file, &looping[..looping.len() - 1])?;
-        self.reload(&terminal, false, false)?;
+        self.reload(&terminal, false, false)
+            .context("GIF motion: reject incomplete reload")?;
         ensure!(self.snap()?.pixel(130, 110) == CALIBRATED_BLUE);
         fs::write(&file, looping)?;
-        self.reload(&terminal, false, true)?;
-        self.wait_gif(CALIBRATED_RED)?;
-        self.action("pause")?;
-        let frozen = self.output()?;
+        self.reload(&terminal, false, true)
+            .context("GIF motion: accept looping reload")?;
+        self.wait_gif(CALIBRATED_RED, "GIF motion: wait for reloaded red frame")?;
+        self.action("pause")
+            .context("GIF motion: pause looping GIF")?;
+        let frozen = self.output().context("GIF motion: read paused output")?;
         sleep(Duration::from_millis(700));
-        ensure!(self.output()?.0 == frozen.0);
-        self.action("resume")?;
-        self.wait_gif(CALIBRATED_BLUE)?;
-        self.wait_gif(CALIBRATED_RED)?;
+        ensure!(
+            self.output()
+                .context("GIF motion: read output after pause")?
+                .0
+                == frozen.0
+        );
+        self.action("resume")
+            .context("GIF motion: resume looping GIF")?;
+        self.wait_gif(CALIBRATED_BLUE, "GIF motion: wait for resumed blue frame")?;
+        self.wait_gif(CALIBRATED_RED, "GIF motion: wait for resumed red frame")?;
         animated["cards"][0]["visible"] = false.into();
-        self.apply(&animated)?;
-        self.unchanged(&self.state()?, 850)?;
+        self.apply(&animated).context("GIF motion: hide GIF")?;
+        self.unchanged(
+            &self.state().context("GIF motion: read hidden GIF state")?,
+            850,
+        )
+        .context("GIF motion: verify hidden GIF stays fixed")?;
 
         // Both controls are queued before either reply is read. Keep the
         // pause shorter than a tick: time spent paused must not age the GIF.
         fs::write(&file, gif(false, 90))?;
         animated["cards"][0]["visible"] = true.into();
         animated["display"]["fps"] = 1.into();
-        self.apply(&animated)?;
+        self.apply(&animated)
+            .context("GIF motion: apply low-cadence GIF")?;
         let start = Instant::now();
-        let (paused, resumed) = self.ctl.queued("pause", "resume")?;
+        let (paused, resumed) = self
+            .ctl
+            .queued("pause", "resume")
+            .context("GIF motion: queue pause and resume before reading replies")?;
         ensure!(paused["ok"] == true && paused["state"]["paused"] == true);
         ensure!(resumed["ok"] == true && resumed["state"]["paused"] == false);
         ensure!(frame(&paused["state"])? == frame(&resumed["state"])?);
@@ -77,7 +110,10 @@ impl Trial<'_> {
         ensure!(self.action("resume")?["paused"] == false);
         sleep(Duration::from_millis(1180).saturating_sub(start.elapsed()));
         ensure!(self.snap()?.pixel(130, 110) == CALIBRATED_RED);
-        self.wait_gif(CALIBRATED_BLUE)?;
+        self.wait_gif(
+            CALIBRATED_BLUE,
+            "GIF motion: wait for final low-cadence frame",
+        )?;
         println!(
             "GIF calibrates shared pixels, holds its final frame and keeps good pixels on failed reload: PASS"
         );
@@ -133,18 +169,36 @@ impl Trial<'_> {
         rotation["page_rotation"] =
             json!({"enabled":true,"interval_secs":5,"pages":["GIF and media","Static"]});
         fs::write(self.p.root.path().join("motion.gif"), gif(false, 70))?;
-        let configured = self.apply(&rotation)?;
+        let configured = self
+            .apply(&rotation)
+            .context("GIF rotation: apply scheduled pages")?;
         ensure!(configured["page_rotation"]["ready"] == true);
         let revision = &configured["revision"];
-        let initial = self.ctl.accepted(json!({"op":"frame"}))?;
+        let initial = self
+            .ctl
+            .accepted(json!({"op":"frame"}))
+            .context("GIF rotation: read initial working frame")?;
         ensure!(initial.get("frame_page").is_none() && initial["frame_id"].is_string());
-        ensure!(self.state()?["reading"].get("music") == Some(&Value::Null));
-        self.wait(|s| s["persisted"] == true)?;
+        ensure!(
+            self.state()
+                .context("GIF rotation: read working page media state")?["reading"]
+                .get("music")
+                == Some(&Value::Null)
+        );
+        self.wait(|s| s["persisted"] == true)
+            .context("GIF rotation: wait for persisted configuration")?;
         let saved = fs::read(&self.p.cfg)?;
-        let shown = self.page(Some("GIF and media"))?;
+        let shown = self
+            .page(Some("GIF and media"))
+            .context("GIF rotation: wait for animated page")?;
         ensure!(shown["frame_id"] != initial["frame_id"] && shown["frame_id"].is_string());
-        self.wait_gif(CALIBRATED_BLUE.map(|n| n.div_ceil(2)))?;
-        let projected = self.state()?;
+        self.wait_gif(
+            CALIBRATED_BLUE.map(|n| n.div_ceil(2)),
+            "GIF rotation: wait for dimmed blue frame",
+        )?;
+        let projected = self
+            .state()
+            .context("GIF rotation: read animated page state")?;
         ensure!(
             projected["revision"] == *revision
                 && projected["reading"]["music"]["title"]
@@ -156,19 +210,31 @@ impl Trial<'_> {
                 && projected["config"]["display"]["night_dimming"] == *night
         );
         ensure!(fs::read(&self.p.cfg)? == saved);
-        self.action("pause")?;
-        ensure!(self.ctl.accepted(json!({"op":"output_frame"}))?["frame_page"] == "GIF and media");
-        self.action("resume")?;
-        let held=self.ctl.accepted(json!({"op":"hold_page_rotation","instance":configured["instance"],"base":revision,"hold":true}))?;
+        self.action("pause")
+            .context("GIF rotation: pause animated page")?;
+        ensure!(
+            self.ctl
+                .accepted(json!({"op":"output_frame"}))
+                .context("GIF rotation: read paused page output")?["frame_page"]
+                == "GIF and media"
+        );
+        self.action("resume")
+            .context("GIF rotation: resume animated page")?;
+        let held=self.ctl.accepted(json!({"op":"hold_page_rotation","instance":configured["instance"],"base":revision,"hold":true})).context("GIF rotation: hold scheduled pages")?;
         ensure!(held["state"]["page_rotation"]["held"] == true);
-        let restored = self.page(None)?;
+        let restored = self
+            .page(None)
+            .context("GIF rotation: wait for working page after hold")?;
         ensure!(
             restored["frame_id"].is_string()
                 && restored["frame_id"] != initial["frame_id"]
                 && restored["frame_id"] != shown["frame_id"]
         );
         ensure!(
-            self.state()?["reading"].get("music") == Some(&Value::Null)
+            self.state()
+                .context("GIF rotation: read working page media state")?["reading"]
+                .get("music")
+                == Some(&Value::Null)
                 && fs::read(&self.p.cfg)? == saved
         );
         println!(
@@ -181,6 +247,35 @@ impl Trial<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gif_poll_labels_snapshot_errors_and_preserves_the_timeout() {
+        let mut calls = 0;
+        let error = wait_for_gif_pixel(
+            CALIBRATED_BLUE,
+            "GIF rotation: wait for dimmed blue frame",
+            || {
+                calls += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1, "a failed snapshot must not be retried");
+        assert_eq!(
+            format!("{error:#}"),
+            "GIF rotation: wait for dimmed blue frame: capture GIF pixel: timed out"
+        );
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        wait_for_gif_pixel(
+            CALIBRATED_BLUE,
+            "GIF motion: wait for finite final frame",
+            || Ok(CALIBRATED_BLUE),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn finite_and_looping_gif_fixtures() {
         let finite = gif(false, 700);
