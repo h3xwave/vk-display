@@ -14,7 +14,7 @@
 
 [PR #30](https://github.com/h3xwave/vk-display/pull/30) 仅文档，已合入；[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50135547721) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50135588289) 均为 4/4，[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50138608808) 另计，已通过 4/4。
 
-「已有」只指当前主线的软件能力。2026-12-17 使用者有限观察仅记录了点亮和修改组件生效，未记录系统／驱动／构建号或 DPI；方向、拔插、休眠、读数、1 小时资源和 7 天长稳均未验。获准实测后，先按[首次连接向导](evidence/FIRST_USB_CONNECTION.md)只读检查，确认后才启动真实 USB；再按[实机验收指南](evidence/REAL_MACHINE_GUIDE.md#2-windowsvk03m-实测)核对冷启动、方向及实体屏回读，并记录至[统一验收表](evidence/ACCEPTANCE.md)。模拟、CI 和主机提交次数不能代替实体观察。
+「已有」只指当前主线的软件能力。2026-12-17 使用者有限观察仅记录了点亮和修改组件生效，未记录系统／驱动／构建号或 DPI；方向、拔插、休眠、读数、1 小时资源和 7 天长稳均未验。获准实测后，先按[首次连接向导](evidence/FIRST_USB_CONNECTION.md)只读检查，确认后才启动真实 USB；再按[实机验收指南](evidence/REAL_MACHINE_GUIDE.md#2-windowsvk03m-实测)核对冷启动、方向及目视核对实体屏实际画面，并记录至[统一验收表](evidence/ACCEPTANCE.md)。模拟、CI 和主机提交次数不能代替实体观察。
 
 | 类别 | 已有 | 缺口 |
 | --- | --- | --- |
