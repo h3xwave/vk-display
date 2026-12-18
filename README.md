@@ -73,7 +73,7 @@ CPU 只读取单个可识别的 AMD 或 Intel 封装温度／功耗；多 CPU �
 - CPU、GPU：`cpu_pct`、`cpu_temp`、`cpu_watts`、`cpu_mhz`；GPU 对应字段把 `cpu_` 改为 `gpu_`。整机功耗用 `system_watts`。
 - 「CPU + GPU 功耗估算 (W)」使用 `#{cpu_gpu_watts} W`：加总两路当前显示功耗，任一路缺测则显示 `--`，真实零照常显示。它不计其他部件、不是插座实测，也不作为 `system_watts` 的备援。
 - 「CPU / GPU 较高负载 (%)」使用 `#{cpu_gpu_max_load}%`：显示两路当前负载中的较高值，不是加总或历史峰值。缺任一路显示 `--`，两路均为零显示 `0`。
-- 内存和显存：`ram_pct`、`ram_used_gib`、`ram_total_gib`、`vram_used_gib`、`vram_total_gib`。
+- 内存和显存：`ram_pct`、`ram_used_gib`、`ram_total_gib`、`vram_used_gib`、`vram_total_gib`、`vram_free_gib`（同一已选 GPU 的当前采样中，报告的总显存减已用显存，以 GiB 显示；缺测或无效为 `--`，不是可分配预算。主题只保留文本占位符，旧版不认识时显示 `--`）。
 - 网络与全机磁盘速率（KiB/s）：`up_kib_s`、`down_kib_s`、`disk_read_kib_s`、`disk_write_kib_s`。
 - `fan_rpm` 和 `fan_pwm`（%）只在有唯一可识别的风扇通道时取值，不猜测多风扇归属。
 - 若已在当前画布的风扇卡明确分配 CPU／GPU 角色，可在文本卡「追加风扇指标」中插入 `#{cpu_fan_rpm}`、`#{gpu_fan_rpm}`（RPM）和 `#{cpu_fan_pwm}`、`#{gpu_fan_pwm}`（%）。每项只读该风扇已有的值；绑定冲突、通道不在当前来源、缺测或过期显示 `--`，不估算、不换风扇。分享主题只保留通用占位符，不携风扇标识或角色绑定；接收端须在该页明确绑定才显示。 旧版 Studio 不认识这些占位符，会显示 `--`。
