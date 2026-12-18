@@ -10,6 +10,7 @@ type Field = (&'static str, &'static str, fn(&Reading) -> Option<String>);
 pub const CPU_GPU_WATTS_KEY: &str = "cpu_gpu_watts";
 pub const CPU_GPU_MAX_TEMP_KEY: &str = "cpu_gpu_max_temp";
 pub const CPU_GPU_MAX_LOAD_KEY: &str = "cpu_gpu_max_load";
+pub const VRAM_FREE_KEY: &str = "vram_free_gib";
 pub const SUM_KEY: &str = "sum";
 
 fn number(value: Option<impl Display>) -> Option<String> {
@@ -126,6 +127,10 @@ const FIELDS: &[Field] = &[
         "本机成对数值 B",
         |r| number(r.local_number_pair.map(|pair| pair.b)),
     ),
+    (VRAM_FREE_KEY, "GPU 未用显存 (GiB)", |r| {
+        let total = r.vram_total.filter(|&total| total != 0)?;
+        gib(total.checked_sub(r.vram_used?))
+    }),
 ];
 
 const ROLE_FIELDS: &[(&str, &str, FanRole, bool)] = &[
@@ -1018,6 +1023,91 @@ mod tests {
             r.disk_write_bps = bad;
             assert_eq!(expand_card(&card, &r), "-- / -- / 298");
         }
+    }
+
+    #[test]
+    fn unused_vram_requires_a_valid_pair_and_subtracts_before_formatting() {
+        let sample = |total, used| Reading {
+            vram_total: total,
+            vram_used: used,
+            ..Reading::default()
+        };
+        let gib = 1_u64 << 30;
+        for (total, used, expected) in [
+            (Some(12 * gib), Some(4 * gib), "8.0"),
+            (Some(12 * gib), Some(12 * gib), "0.0"),
+            (Some(12 * gib), Some(0), "12.0"),
+            (Some(u64::MAX), Some(u64::MAX - gib), "1.0"),
+            (Some(u64::MAX), Some(u64::MAX - 1), "0.0"),
+            (Some(u64::MAX), Some(u64::MAX - gib / 20), "0.0"),
+            (Some(u64::MAX), Some(u64::MAX - gib / 20 - 1), "0.1"),
+            (Some(gib), Some(gib + 1), "--"),
+            (Some(0), Some(0), "--"),
+            (None, Some(0), "--"),
+            (Some(gib), None, "--"),
+        ] {
+            assert_eq!(expand("#{vram_free_gib}", &sample(total, used)), expected);
+        }
+        assert_eq!(
+            expand(
+                "#{vram_used_gib}/#{vram_total_gib}",
+                &sample(Some(12 * gib), Some(4 * gib))
+            ),
+            "4.0/12.0"
+        );
+        assert_eq!(fields().last(), Some((VRAM_FREE_KEY, "GPU 未用显存 (GiB)")));
+    }
+
+    #[test]
+    fn unused_vram_pixels_and_dirty_tracking_follow_existing_text_path() {
+        let mut cfg = Config {
+            cards: vec![Card {
+                text_template: "未用 #{vram_free_gib} GiB".into(),
+                ..Card::metric(Metric::Text)
+            }],
+            ..Config::default()
+        };
+        let sample = |used| Reading {
+            vram_total: Some(8 << 30),
+            vram_used: used,
+            ..Reading::default()
+        };
+        let some = sample(Some(5 << 30));
+        let same_text = sample(Some((5 << 30) + 1));
+        let full = sample(Some(8 << 30));
+        let missing = sample(None);
+        assert!(!visible_reading_changed(&cfg, &some, &same_text));
+        assert!(visible_reading_changed(&cfg, &some, &full));
+        assert!(visible_reading_changed(&cfg, &full, &missing));
+        let mut renderer = Renderer::new();
+        let root = Path::new(".");
+        let mut literal = cfg.clone();
+        for (r, value) in [(&some, "3.0"), (&full, "0.0"), (&missing, "--")] {
+            let actual = renderer.render(&cfg, r, root, 0).to_vec();
+            literal.cards[0].text_template = format!("未用 {value} GiB");
+            assert_eq!(actual, renderer.render(&literal, r, root, 0));
+        }
+        let serialized = cfg.to_toml().unwrap();
+        let back: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(back.cards[0].text_template, cfg.cards[0].text_template);
+        let theme_dir = std::env::temp_dir().join(crate::config::random_id().unwrap());
+        std::fs::create_dir(&theme_dir).unwrap();
+        let package = theme_dir.join("text.vktheme");
+        let preset = Preset::capture("显存".into(), &cfg);
+        crate::theme_package::export(&package, &theme_dir, preset, &[], &[]).unwrap();
+        let (packed, asset) = crate::theme_package::import(&package)
+            .unwrap()
+            .prepare(&theme_dir)
+            .unwrap();
+        assert!(asset.is_none());
+        assert_eq!(packed.cards[0], cfg.cards[0]);
+        assert_eq!(
+            expand_card(&packed.cards[0], &Reading::default()),
+            "未用 -- GiB"
+        );
+        std::fs::remove_dir_all(theme_dir).unwrap();
+        cfg.cards[0].text_template = "无绑定".into();
+        assert!(!visible_reading_changed(&cfg, &some, &missing));
     }
 
     #[test]

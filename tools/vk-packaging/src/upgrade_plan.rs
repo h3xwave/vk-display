@@ -22,6 +22,8 @@ pub(crate) struct Args {
 mod native;
 #[cfg(any(windows, test))]
 mod plan;
+#[cfg(test)]
+mod transaction;
 
 pub(crate) fn run(_args: Args) -> i32 {
     #[cfg(not(windows))]
