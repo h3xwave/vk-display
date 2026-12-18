@@ -30,6 +30,7 @@
 
 | 任务名 | 模型 | effort | 任务状态 |
 |---|---|---|---|
+| P0：REL-2 隔离升级与回滚演练（候选；在自建临时目录验证固定虚拟文件替换、失败回滚、双失败诊断及配置不变。沿用只读升级计划；此项不新增生产写入口，真实升级及卸载流程仍未实现） | GPT‑6.3 Astra | persistent | 进行中 |
 | 开发优先级、十分钟检查和双审流程 | — | — | 已完成 |
 | CI：Ubuntu 虚拟显示／CJK 依赖安装可观测与限时（[PR #26](https://github.com/h3xwave/vk-display/pull/26)；仅此步 25 分钟硬超时，保持三条阶段日志，不改命令、包、源、失败语义或 GUI/CJK 覆盖。五个健康样本 9–23 秒；[#25 的慢成功样本](https://github.com/h3xwave/vk-display/actions/runs/50109868901/job/154503649180) 下载 74.0 MB 用 19 分 17 秒，整步 19 分 25 秒，随后 GUI 通过；旧 5 分钟会误杀该成功，25 分钟多留 5 分 35 秒。下载慢的原因未确认；旧运行不受影响。通过正式双审，[分支 CI](https://github.com/h3xwave/vk-display/actions/runs/50116579967) 和 [PR CI](https://github.com/h3xwave/vk-display/actions/runs/50116596481) 各 4/4，已合入 `d496d2b`；[合入后主线 CI](https://github.com/h3xwave/vk-display/actions/runs/50120004457) 4/4） | GPT‑6.3 Astra | persistent | 已完成 |
 | P0：磁盘读写速率与实时双色渐变（[`5c868ce`](https://github.com/h3xwave/vk-display/commit/5c868cefcc5c7a5f3da171b78c410970579befdf8ab6ca1f434ae7a0fe663f22) 已双审，[CI](https://github.com/h3xwave/vk-display/actions/runs/49752848798) 已通过并合入） | GPT‑6.3 Astra | persistent | 已完成 |
