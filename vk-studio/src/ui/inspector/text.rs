@@ -165,6 +165,10 @@ fn append_picker(
                     button.on_hover_text(format!(
                         "{token}\n取 CPU 和 GPU 当前负载中较高的一项，单位 %；两路缺一显示 --，不是历史峰值。"
                     ))
+                } else if key == template::VRAM_FREE_KEY {
+                    button.on_hover_text(format!(
+                        "{token}\n同一 GPU 当前采样的总显存减已用显存；不是可分配预算。"
+                    ))
                 } else if template::is_role_fan_field(key) {
                     button.on_hover_text(format!(
                         "{token}\n读取当前画布明确分配的风扇角色。没有绑定、读数缺失或绑定冲突时显示 --。"
@@ -393,6 +397,111 @@ mod tests {
         assert!(jobs.try_recv().is_err());
         app.draft.cards[0].locked = true;
         assert!(locate(&mut app, "追加指标").is_none());
+    }
+
+    #[test]
+    fn vram_free_picker_scrolls_in_compact_workspace_and_undoes_insertion() {
+        let ctx = egui::Context::default();
+        Paint::from(true, 0).apply(&ctx, true);
+        let (tx, _jobs) = mpsc::sync_channel(8);
+        let (_backend, read) = mpsc::sync_channel(1);
+        let mut app = App::new(tx, read, Arc::default(), PathBuf::new(), None);
+        let mut state = super::super::super::tests::state("vram-free", 1);
+        state.config.cards = vec![Card {
+            text_template: "显存 ".into(),
+            ..Card::metric(Metric::Text)
+        }];
+        state.reading.vram_total = Some(12 << 30);
+        state.reading.vram_used = Some(4 << 30);
+        app.apply_status(state);
+        let time = std::cell::Cell::new(0.);
+        let draw = |app: &mut App, events| {
+            time.set(time.get() + 0.1);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(820., 480.),
+                    )),
+                    time: Some(time.get()),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_workspace(ctx),
+            )
+        };
+        let locate = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| {
+                find(&shape.shape, label).filter(|pos| shape.clip_rect.contains(*pos))
+            })
+        };
+        let click = |app: &mut App, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            draw(app, vec![button(false)]);
+            draw(app, vec![])
+        };
+        let scroll = |app: &mut App, pos, delta| {
+            draw(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., delta),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            for _ in 0..3 {
+                draw(app, vec![]);
+            }
+            draw(app, vec![])
+        };
+        let reveal = |app: &mut App, label| {
+            let mut output = draw(app, vec![]);
+            for delta in [-65., 65.] {
+                for _ in 0..16 {
+                    if let Some(pos) = locate(&output, label) {
+                        return pos;
+                    }
+                    output = scroll(app, egui::pos2(525., 310.), delta);
+                }
+            }
+            panic!("compact inspector could not scroll to {label}");
+        };
+        let menu = reveal(&mut app, "追加指标");
+        let mut opened = click(&mut app, menu);
+        let wheel_at = locate(&opened, "CPU 负载 (%)").expect("existing top item stays reachable");
+        let new_label = "GPU 未用显存 (GiB)";
+        assert!(locate(&opened, new_label).is_none());
+        for _ in 0..14 {
+            if locate(&opened, new_label).is_some() {
+                break;
+            }
+            opened = scroll(&mut app, wheel_at, -72.);
+        }
+        let option = locate(&opened, new_label).expect("new metric is reachable by wheel");
+        click(&mut app, option);
+        assert_eq!(app.draft.cards[0].text_template, "显存 #{vram_free_gib}");
+        reveal(&mut app, "预览：显存 8.0");
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(app.draft.cards[0].text_template, "显存 ");
+        assert!(app.draft.validate().is_ok());
     }
 
     #[test]
