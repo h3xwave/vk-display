@@ -186,13 +186,7 @@ impl Observation {
             self.policy.stop(reason);
             return (None, true);
         }
-        let event = match conclusion {
-            Conclusion::ReportedPanic => Exit::ConfirmedUnexpected,
-            Conclusion::NormalExit => Exit::Expected(StopReason::NormalExit),
-            Conclusion::UnknownExit => Exit::Unknown,
-        };
-        self.policy
-            .child_exited(self.generation, event, Instant::now());
+        self.record_exit(conclusion, Instant::now());
         // Keep the policy's conservative verdict, but never use its Backoff
         // as a scheduling trigger. Installer-wide maintenance isn't wired.
         let conclusion = match self.policy.status() {
@@ -208,23 +202,39 @@ impl Observation {
             true,
         )
     }
+
+    fn record_exit(&mut self, conclusion: Conclusion, now: Instant) {
+        let event = match conclusion {
+            Conclusion::ReportedPanic => Exit::ConfirmedUnexpected,
+            Conclusion::NormalExit => Exit::Expected(StopReason::NormalExit),
+            Conclusion::UnknownExit => Exit::Unknown,
+        };
+        self.policy.child_exited(self.generation, event, now);
+    }
 }
 
 fn conclude(status: ExitStatus, instance: &str, pipe: Option<&mut ChildStdout>) -> Conclusion {
-    if status.success() {
+    classify_exit(status.success(), status.code(), instance, || {
+        let pipe = pipe?;
+        // A descendant could still hold a copy of the write handle.
+        // Never block or parse a stream of logs to find a receipt.
+        let mut received = [0; RECEIPT_SIZE];
+        (available_bytes(pipe) == Some(RECEIPT_SIZE) && pipe.read_exact(&mut received).is_ok())
+            .then_some(received)
+    })
+}
+
+fn classify_exit(
+    success: bool,
+    code: Option<i32>,
+    instance: &str,
+    read_receipt: impl FnOnce() -> Option<[u8; RECEIPT_SIZE]>,
+) -> Conclusion {
+    if success {
         return Conclusion::NormalExit;
     }
-    let proved = status.code() == Some(i32::from(PANIC_CODE))
-        && panic_receipt(instance)
-            .zip(pipe)
-            .is_some_and(|(expected, pipe)| {
-                // A descendant could still hold a copy of the write handle.
-                // Never block or parse a stream of logs to find a receipt.
-                let mut received = [0; RECEIPT_SIZE];
-                available_bytes(pipe) == Some(RECEIPT_SIZE)
-                    && pipe.read_exact(&mut received).is_ok()
-                    && received == expected
-            });
+    let proved = code == Some(i32::from(PANIC_CODE))
+        && panic_receipt(instance).is_some_and(|expected| read_receipt() == Some(expected));
     if proved {
         Conclusion::ReportedPanic
     } else {
@@ -274,3 +284,7 @@ fn available_bytes(_pipe: &ChildStdout) -> Option<usize> {
 
 #[cfg(test)]
 mod tests;
+
+// Exercise the recovery bridge without adding any live launch call site.
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod synthetic_recovery;
